@@ -43,6 +43,12 @@ Chrome's custom-font use on the reply. W3COS registers the TTF as
 Run this as an ordinary user; do not turn off the Chrome sandbox to make the
 command work.
 
+Chrome is launched with `--hide-scrollbars`. Headless Linux Chrome otherwise
+reserves a 15px classic scrollbar, so `#chat` `clientWidth` is 705. W3COS
+`overflow: auto` keeps `clientWidth` 720 because scrollbars take no layout
+space. Hiding Chrome's scrollbars makes both engines wrap the reply in the
+same 704px content box (`padding: 2px 8px`).
+
 The JSON includes public follower Y and scrollTop at every step in Chromium,
 default W3COS and forced Legacy, with separate absolute viewport, scroll and
 relative movement errors. A default-mode mismatch exits 1 **after** writing

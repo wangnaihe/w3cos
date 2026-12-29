@@ -102,6 +102,21 @@ w3cos-vm = { workspace = true, optional = true }
 url = { workspace = true }
 base64 = { version = "0.22", optional = true }
 ring = "0.17"
+# Web Crypto algorithms that `ring` does not cover (RSA, P-256/384/521,
+# Ed25519/X25519, AES-CBC/CTR/KW, AES-192, variable-length AES-GCM).
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
+ghash = "0.6"
+rsa = { version = "0.9", default-features = false, features = ["std", "sha2"] }
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "ecdh", "pkcs8", "std"] }
+p384 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "ecdh", "pkcs8", "std"] }
+p521 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "ecdh", "pkcs8", "std"] }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "fast", "rand_core", "alloc"] }
+x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets"] }
+sha1 = { version = "0.10", default-features = false, features = ["oid"] }
+sha2 = { version = "0.10", default-features = false, features = ["oid"] }
+rand_core = "0.6"
+cipher = "0.5"
 # WebGL GLSL validation uses the same naga as wgpu (web-graphics-advanced).
 naga = { version = "28", features = ["glsl-in", "wgsl-out"], optional = true }
 w3cos-ai-bridge = { workspace = true, optional = true }

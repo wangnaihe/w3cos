@@ -8769,6 +8769,60 @@ export function canvasObjectShape() {
     (clonedPixels instanceof ImageData) + ":" + (clonedPixels.data !== pixels.data) + ":" +
     clonedPixels.data[0] + ":" + clonedPixels.colorSpace;
 }
+export function webgl2GapShape() {
+  const canvas = document.createElement("canvas");
+  canvas.width = 4;
+  canvas.height = 4;
+  const gl = canvas.getContext("webgl2");
+  if (!gl) return "no-context";
+  const vs = gl.createShader(gl.VERTEX_SHADER);
+  gl.shaderSource(vs, `#version 300 es
+in vec2 a_position;
+void main() { gl_Position = vec4(a_position, 0.0, 1.0); }`);
+  gl.compileShader(vs);
+  const fs = gl.createShader(gl.FRAGMENT_SHADER);
+  gl.shaderSource(fs, `#version 300 es
+precision mediump float;
+layout(std140) uniform Colors { vec4 u_color; };
+out vec4 fragColor;
+void main() { fragColor = u_color; }`);
+  gl.compileShader(fs);
+  const program = gl.createProgram();
+  gl.attachShader(program, vs);
+  gl.attachShader(program, fs);
+  gl.linkProgram(program);
+  const compiled = gl.getShaderParameter(vs, gl.COMPILE_STATUS) &&
+    gl.getShaderParameter(fs, gl.COMPILE_STATUS);
+  const linked = gl.getProgramParameter(program, gl.LINK_STATUS);
+  const block = gl.getUniformBlockIndex(program, "Colors");
+  gl.useProgram(program);
+  gl.uniformBlockBinding(program, block, 0);
+  const ubo = gl.createBuffer();
+  gl.bindBuffer(gl.UNIFORM_BUFFER, ubo);
+  gl.bufferData(gl.UNIFORM_BUFFER, new Float32Array([0, 1, 0, 1]), gl.STATIC_DRAW);
+  gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, ubo);
+  const attrib = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, attrib);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.clearColor(0, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const pixels = new Uint8Array(16);
+  gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  const err = gl.getError();
+  gl.beginTransformFeedback(gl.TRIANGLES);
+  const rejected = gl.getError() === gl.INVALID_OPERATION;
+  const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+  const wait = sync ? gl.clientWaitSync(sync, 0, 0) : -1;
+  if (!compiled) return "compile:" + gl.getShaderInfoLog(vs) + "|" + gl.getShaderInfoLog(fs);
+  if (!linked) return "link:" + gl.getProgramInfoLog(program);
+  if (err) return "gated:" + err + ":" + compiled + ":" + linked + ":" + block + ":" + rejected;
+  return "pixels:" + pixels[0] + ":" + pixels[1] + ":" + pixels[2] + ":" + pixels[3] +
+    ":" + linked + ":" + block + ":" + rejected + ":" +
+    (wait === gl.ALREADY_SIGNALED || wait === gl.CONDITION_SATISFIED);
+}
 let performanceObserverLog = "pending";
 let intersectionObserverLog = "pending";
 let resizeObserverLog = "pending";
@@ -9194,16 +9248,102 @@ export function cryptoIdentityShape() {
   let subtleError = "";
   try { new Crypto(); } catch (error) { cryptoError = error.name; }
   try { new SubtleCrypto(); } catch (error) { subtleError = error.name; }
-  // SHA-256 digest is implemented via ring; an unimplemented SubtleCrypto
-  // method still rejects with NotSupportedError.
-  crypto.subtle.sign("HMAC", {}, new Uint8Array()).catch((error) => {
+  // A non-CryptoKey rejects TypeError; a real HMAC key signs and verifies.
+  const message = new Uint8Array([1, 2, 3]);
+  crypto.subtle.sign("HMAC", {}, message).catch((error) => {
     subtleCryptoLog = error.name;
-  });
+    return crypto.subtle.importKey("raw", new Uint8Array([74, 101, 102, 101]),
+      { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+  }).then((key) => crypto.subtle.sign("HMAC", key, message).then((mac) =>
+    crypto.subtle.verify("HMAC", key, mac, message).then((ok) => {
+      subtleCryptoLog += ":" + mac.byteLength + ":" + ok;
+    })));
   return typeof Crypto + ":" + typeof SubtleCrypto + ":" +
     (crypto instanceof Crypto) + ":" + (crypto.subtle instanceof SubtleCrypto) + ":" +
     typeof crypto.subtle.digest + ":" + cryptoError + ":" + subtleError;
 }
 export function getSubtleCryptoLog() { return subtleCryptoLog; }
+let subtleAlgoLog = "";
+export function startSubtleCryptoAlgorithms() {
+  const msg = new Uint8Array([1, 2, 3, 4]);
+  const iv16 = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+  subtleAlgoLog = "";
+  crypto.subtle.generateKey({ name: "AES-CBC", length: 192 }, true, ["encrypt", "decrypt"]).then((cbcKey) =>
+    crypto.subtle.encrypt({ name: "AES-CBC", iv: iv16 }, cbcKey, msg).then((ct) =>
+      crypto.subtle.decrypt({ name: "AES-CBC", iv: iv16 }, cbcKey, ct).then((pt) => {
+        const out = new Uint8Array(pt);
+        subtleAlgoLog += "cbc:" + (out.length === 4 && out[0] === 1);
+        return crypto.subtle.generateKey({ name: "AES-CTR", length: 128 }, true, ["encrypt", "decrypt"]);
+      }))).then((ctrKey) => {
+    const ctr = { name: "AES-CTR", counter: iv16, length: 64 };
+    return crypto.subtle.encrypt(ctr, ctrKey, msg).then((ct) =>
+      crypto.subtle.decrypt(ctr, ctrKey, ct).then((pt) => {
+        subtleAlgoLog += ":ctr:" + (new Uint8Array(pt)[3] === 4);
+        return crypto.subtle.generateKey({ name: "AES-KW", length: 128 }, true, ["wrapKey", "unwrapKey"]);
+      }));
+  }).then((kwKey) =>
+    crypto.subtle.generateKey({ name: "AES-GCM", length: 128 }, true, ["encrypt", "decrypt"]).then((gcmKey) =>
+      crypto.subtle.wrapKey("raw", gcmKey, kwKey, "AES-KW").then((wrapped) =>
+        crypto.subtle.unwrapKey("raw", wrapped, kwKey, "AES-KW", { name: "AES-GCM" }, true, ["encrypt"]).then((unwrapped) =>
+          crypto.subtle.exportKey("raw", gcmKey).then((original) =>
+            crypto.subtle.exportKey("raw", unwrapped).then((restored) => {
+              subtleAlgoLog += ":kw:" + (new Uint8Array(original)[0] === new Uint8Array(restored)[0]);
+              return crypto.subtle.generateKey({ name: "AES-GCM", length: 192 }, true, ["encrypt", "decrypt"]);
+            })))))).then((aes192) => {
+    const gcm = { name: "AES-GCM", iv: iv16, tagLength: 64 };
+    return crypto.subtle.encrypt(gcm, aes192, msg).then((ct) =>
+      crypto.subtle.decrypt(gcm, aes192, ct).then((pt) => {
+        subtleAlgoLog += ":gcm192:" + (new Uint8Array(ct).length === 12 && new Uint8Array(pt)[1] === 2);
+        return crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+      }));
+  }).then((ed) =>
+    crypto.subtle.sign("Ed25519", ed.privateKey, msg).then((sig) =>
+      crypto.subtle.verify("Ed25519", ed.publicKey, sig, msg).then((ok) =>
+        crypto.subtle.exportKey("spki", ed.publicKey).then((spki) =>
+          crypto.subtle.importKey("spki", spki, "Ed25519", true, ["verify"]).then((imported) =>
+            crypto.subtle.exportKey("pkcs8", ed.privateKey).then((pkcs8) =>
+              crypto.subtle.importKey("pkcs8", pkcs8, "Ed25519", true, ["sign"]).then((importedPriv) => {
+                subtleAlgoLog += ":ed:" + ok + ":edspki:" + (imported.type === "public") + ":edpkcs8:" + (importedPriv.type === "private");
+                return crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+              }))))))).then((ec) =>
+    crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, ec.privateKey, msg).then((sig) =>
+      crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, ec.publicKey, sig, msg).then((ok) =>
+        crypto.subtle.exportKey("spki", ec.publicKey).then((spki) =>
+          crypto.subtle.importKey("spki", spki, { name: "ECDSA", namedCurve: "P-256" }, true, ["verify"]).then((imported) => {
+            subtleAlgoLog += ":ecdsa:" + ok + ":ecspki:" + (imported.type === "public");
+            return crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+          }))))).then((alice) =>
+    crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]).then((bob) =>
+      crypto.subtle.deriveBits({ name: "ECDH", public: bob.publicKey }, alice.privateKey, 256).then((left) =>
+        crypto.subtle.deriveBits({ name: "ECDH", public: alice.publicKey }, bob.privateKey, 256).then((right) => {
+          subtleAlgoLog += ":ecdh:" + (new Uint8Array(left).length === 32 && new Uint8Array(left)[0] === new Uint8Array(right)[0]);
+          return crypto.subtle.generateKey("X25519", true, ["deriveBits"]);
+        })))).then((xAlice) =>
+    crypto.subtle.generateKey("X25519", true, ["deriveBits"]).then((xBob) =>
+      crypto.subtle.deriveBits({ name: "X25519", public: xBob.publicKey }, xAlice.privateKey, null).then((left) =>
+        crypto.subtle.deriveBits({ name: "X25519", public: xAlice.publicKey }, xBob.privateKey, 256).then((right) => {
+          subtleAlgoLog += ":x25519:" + (new Uint8Array(left).length === 32 && new Uint8Array(left)[1] === new Uint8Array(right)[1]);
+          return crypto.subtle.generateKey({
+            name: "RSA-OAEP",
+            modulusLength: 2048,
+            publicExponent: new Uint8Array([1, 0, 1]),
+            hash: "SHA-256"
+          }, true, ["encrypt", "decrypt"]);
+        })))).then((rsa) =>
+    crypto.subtle.encrypt("RSA-OAEP", rsa.publicKey, msg).then((ct) =>
+      crypto.subtle.decrypt("RSA-OAEP", rsa.privateKey, ct).then((pt) =>
+        crypto.subtle.exportKey("spki", rsa.publicKey).then((spki) =>
+          crypto.subtle.importKey("spki", spki, { name: "RSA-OAEP", hash: "SHA-256" }, true, ["encrypt"]).then((imported) =>
+            crypto.subtle.exportKey("pkcs8", rsa.privateKey).then((pkcs8) =>
+              crypto.subtle.importKey("pkcs8", pkcs8, { name: "RSA-OAEP", hash: "SHA-256" }, true, ["decrypt"]).then((importedPriv) => {
+                subtleAlgoLog += ":oaep:" + (new Uint8Array(pt)[2] === 3) + ":rsaspki:" + (imported.type === "public") + ":rsapkcs8:" + (importedPriv.type === "private");
+                return crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "secp256k1" }, true, ["sign"]);
+              }))))))).catch((error) => {
+    subtleAlgoLog += ":bad:" + error.name;
+  });
+  return "started";
+}
+export function getSubtleAlgoLog() { return subtleAlgoLog; }
 export function domParserShape() {
   const parser = new DOMParser();
   const parsed = parser.parseFromString("<root><item id='x'>value</item></root>", "application/xml");
@@ -10485,6 +10625,25 @@ fn main() {
         matches_js_string!(&r, s, s == "function:function:function:true:true:24:3:true:true:4:5:function:image/png:4:5:255:0:0:255:true:true:255:srgb"),
         "ImageData clone, Path2D, OffscreenCanvas, and drawImage: {r:?}"
     );
+    let r = m0::m0_webgl2GapShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, {
+            s == "no-context"
+                || (s.starts_with("gated:") && s.contains("true:true:0:true"))
+                || s.strip_prefix("pixels:").is_some_and(|rest| {
+                    let parts: Vec<&str> = rest.split(':').collect();
+                    parts.len() >= 7
+                        && parts[0] == "0"
+                        && parts[1] == "255"
+                        && parts[2] == "0"
+                        && parts[3] == "255"
+                        && parts[4] == "true"
+                        && parts[5] == "0"
+                        && parts[6] == "true"
+                })
+        }),
+        "compiled WebGL 2 UBO draw is real pixels or truthful adapter gating: {r:?}"
+    );
     let r = m0::m0_observerShape(vec![]);
     assert!(
         matches_js_string!(&r, s, s == "function:function:function:function:true:true:function:true:1:attributes:data-state:true:true:true:2:0:true:-1:13"),
@@ -10678,8 +10837,19 @@ fn main() {
     w3cos_runtime::jsdom::drain_microtasks();
     let r = m0::m0_getSubtleCryptoLog(vec![]);
     assert!(
-        matches_js_string!(&r, s, s == "NotSupportedError"),
-        "SubtleCrypto unavailable provider rejects explicitly: {r:?}"
+        matches_js_string!(&r, s, s == "TypeError:32:true"),
+        "SubtleCrypto rejects non-keys and signs/verifies with HMAC: {r:?}"
+    );
+    let r = m0::m0_startSubtleCryptoAlgorithms(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "started"),
+        "SubtleCrypto algorithm suite starts: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getSubtleAlgoLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "cbc:true:ctr:true:kw:true:gcm192:true:ed:true:edspki:true:edpkcs8:true:ecdsa:true:ecspki:true:ecdh:true:x25519:true:oaep:true:rsaspki:true:rsapkcs8:true:bad:NotSupportedError"),
+        "SubtleCrypto compiled-JS coverage for AES-CBC/CTR/KW/192, Ed25519, ECDSA/ECDH, X25519, RSA-OAEP, spki/pkcs8: {r:?}"
     );
     let r = m0::m0_domParserShape(vec![]);
     assert!(

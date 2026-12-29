@@ -2,9 +2,10 @@
 //!
 //! Resource identity, state queries and standard constants are available.
 //! Shader compilation and program linking run through [`crate::webgl_program`]
-//! (GLSL ES → naga). Buffer, texture, uniform and draw calls run through
+//! (GLSL ES → naga). Buffer, texture, uniform, uniform-block, mipmap,
+//! cube/3D/2D-array, sampler-object and sync calls run through
 //! [`crate::webgl_draw`] on the wgpu compositor when an adapter is available.
-//! Transform feedback, uniform blocks, compressed textures and several WebGL 2
+//! Transform feedback, queries, compressed textures and several WebGL 2
 //! extensions are rejected with an explicit warning.
 
 use std::cell::{Cell, RefCell};
@@ -212,26 +213,14 @@ fn unsupported_method(name: &str) -> bool {
             | "getTransformFeedbackVarying"
             | "bindTransformFeedback"
             | "createTransformFeedback"
-            | "bindBufferBase"
-            | "bindBufferRange"
-            | "getUniformBlockIndex"
-            | "getActiveUniformBlockName"
-            | "getActiveUniformBlockParameter"
-            | "uniformBlockBinding"
             | "beginQuery"
             | "endQuery"
             | "createQuery"
             | "getQueryParameter"
-            | "fenceSync"
-            | "clientWaitSync"
-            | "waitSync"
-            | "getSyncParameter"
             | "compressedTexImage2D"
             | "compressedTexImage3D"
             | "compressedTexSubImage2D"
             | "compressedTexSubImage3D"
-            | "texImage3D"
-            | "texSubImage3D"
             | "texStorage3D"
             | "blitFramebuffer"
             | "drawBuffers"
