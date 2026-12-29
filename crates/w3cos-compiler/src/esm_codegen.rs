@@ -2582,11 +2582,16 @@ fn emit_w3ir_sync_symbol(
                 .collect::<std::collections::HashSet<_>>();
             crate::w3ir_aot::with_direct_call_targets(targets.clone(), || {
                 crate::w3ir_aot::with_string_params(function, &assumed, || {
-                    crate::w3ir_aot::generate_sync_function_from_module(
-                        w3ir_module,
-                        function,
-                        &string_factory,
-                    )
+                    let numeric = crate::w3ir_aot::numeric_companion_params(function, &assumed)
+                        .into_iter()
+                        .collect::<std::collections::HashSet<_>>();
+                    crate::w3ir_aot::with_number_param_ids(&numeric, || {
+                        crate::w3ir_aot::generate_sync_function_from_module(
+                            w3ir_module,
+                            function,
+                            &string_factory,
+                        )
+                    })
                 })
             })
             .ok()
@@ -2747,7 +2752,27 @@ fn direct_call_targets(
                             .map(|index| index.to_string())
                             .collect::<Vec<_>>()
                             .join(",");
-                        format!("{bundled}#s:{indexes}")
+                        let string_ids = params
+                            .iter()
+                            .copied()
+                            .collect::<std::collections::HashSet<_>>();
+                        let numeric =
+                            crate::w3ir_aot::numeric_companion_params(function, &string_ids)
+                                .iter()
+                                .filter_map(|id| {
+                                    function
+                                        .parameters
+                                        .iter()
+                                        .position(|binding| binding.0 == *id)
+                                })
+                                .map(|index| index.to_string())
+                                .collect::<Vec<_>>()
+                                .join(",");
+                        if numeric.is_empty() {
+                            format!("{bundled}#s:{indexes}")
+                        } else {
+                            format!("{bundled}#s:{indexes};n:{numeric}")
+                        }
                     } else if crate::w3ir_aot::number_specializable(function) {
                         format!("{bundled}#{}", function.parameters.len())
                     } else {
@@ -4548,6 +4573,46 @@ export function main() { return run("abc") + scan(1); }
         assert!(
             code.contains("num_bindings"),
             "string scan induction locals should live in num_bindings: {code}"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn string_entry_unboxes_numeric_companion_and_guards_it() {
+        let root = fixture_root("w3cos_esm_codegen_numeric_companion");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let source = r#"
+function fold(sum, text) {
+  for (var i = 0; i < text.length; i++) sum = (sum * 31 + text.charCodeAt(i)) % 1000000007;
+  return sum;
+}
+function callMissing() { return fold(1); }
+function callReady(text) { return fold(7, text); }
+function callBoxed(text) { return fold("x", text); }
+export function main() { return callReady("ab") + callMissing() + callBoxed("ab"); }
+"#;
+        std::fs::write(root.join("src/app.js"), source).unwrap();
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.js"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.js"));
+        let code = try_generate_with_bodies(&bundle).unwrap();
+        assert!(
+            code.contains("m0_fold_call_str("),
+            "numeric companion scan should use the String-parameter entry: {code}"
+        );
+        assert!(
+            code.contains("__w3cos_sarg_0.as_number().is_some()"),
+            "String entry must fall back unless the numeric companion is a Number: {code}"
+        );
+        assert!(
+            code.contains("__w3cos_sarg_1.as_js_string().is_some()"),
+            "String entry must still prove the string parameter: {code}"
+        );
+        assert!(
+            code.contains("num_bindings"),
+            "numeric companion and scan locals should live in num_bindings: {code}"
         );
         std::fs::remove_dir_all(root).ok();
     }

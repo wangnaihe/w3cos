@@ -146,6 +146,21 @@ pub(crate) fn with_number_params<T>(function: &Function, f: impl FnOnce() -> T) 
     f()
 }
 
+/// Run `f` with the selected parameter bindings assumed to be Numbers.
+pub(crate) fn with_number_param_ids<T>(assumed: &HashSet<u32>, f: impl FnOnce() -> T) -> T {
+    struct Restore(HashSet<u32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = std::mem::take(&mut self.0);
+            ASSUMED_NUMBER_PARAMS.with(|params| *params.borrow_mut() = previous);
+        }
+    }
+    let previous = ASSUMED_NUMBER_PARAMS
+        .with(|params| std::mem::replace(&mut *params.borrow_mut(), assumed.clone()));
+    let _restore = Restore(previous);
+    f()
+}
+
 /// Run `f` with the selected parameter bindings assumed to be Strings.
 pub(crate) fn with_string_params<T>(
     function: &Function,
@@ -289,6 +304,41 @@ pub(crate) fn string_specializable_params(function: &Function) -> Vec<u32> {
         .map(|binding| binding.0)
         .filter(|id| used_as_string.contains(id) && !disqualified.contains(id))
         .collect()
+}
+
+/// Non-string parameters that stay unboxed Numbers in a `__str` entry.
+///
+/// A scanner such as `fold(sum, text)` keeps `text` as a String and `sum` as a
+/// Number. The String entry may assume those numeric companions only when
+/// every store to them is a Number under that mixed assumption.
+pub(crate) fn numeric_companion_params(function: &Function, string_ids: &HashSet<u32>) -> Vec<u32> {
+    if function.is_async
+        || function.is_generator
+        || function.arguments_binding.is_some()
+        || function.rest_parameter.is_some()
+    {
+        return Vec::new();
+    }
+    let candidates = function
+        .parameters
+        .iter()
+        .map(|binding| binding.0)
+        .filter(|id| !string_ids.contains(id))
+        .collect::<HashSet<_>>();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    with_string_params(function, string_ids, || {
+        with_number_param_ids(&candidates, || {
+            let numeric = numeric_local_bindings(function, string_ids, &HashMap::new());
+            function
+                .parameters
+                .iter()
+                .map(|binding| binding.0)
+                .filter(|id| candidates.contains(id) && numeric.contains(id))
+                .collect()
+        })
+    })
 }
 
 /// Whether a Number-parameter entry of `function` keeps every parameter as a
@@ -1664,6 +1714,9 @@ fn apply_register_def(
             let both_number = class_of(classes, *lhs) == RegClass::Number
                 && class_of(classes, *rhs) == RegClass::Number;
             let class = match operator {
+                // Keep the result unboxed only when both operands are already
+                // Numbers. BigInt arithmetic and bitwise ops return BigInt, so
+                // an untyped operand must stay boxed.
                 BinaryOperator::Subtract
                 | BinaryOperator::Multiply
                 | BinaryOperator::Divide
@@ -7368,16 +7421,30 @@ fn emit_instruction(
             // `name#arity`: the target also has a Number-parameter entry.
             // `name#s:i,j`: the target also has a String-parameter entry for
             // those argument indexes.
-            let (target, number_arity, string_params) = match target.split_once('#') {
+            let (target, number_arity, string_params, number_params) = match target.split_once('#')
+            {
                 Some((name, spec)) if spec.starts_with("s:") => {
-                    let indexes = spec[2..]
+                    let (string_spec, number_spec) = spec[2..]
+                        .split_once(";n:")
+                        .map(|(strings, numbers)| (strings, numbers))
+                        .unwrap_or((&spec[2..], ""));
+                    let indexes = string_spec
                         .split(',')
                         .filter_map(|part| part.parse::<usize>().ok())
                         .collect::<Vec<_>>();
-                    (name.to_string(), None, indexes)
+                    let numbers = number_spec
+                        .split(',')
+                        .filter_map(|part| part.parse::<usize>().ok())
+                        .collect::<Vec<_>>();
+                    (name.to_string(), None, indexes, numbers)
                 }
-                Some((name, arity)) => (name.to_string(), arity.parse::<usize>().ok(), Vec::new()),
-                None => (target, None, Vec::new()),
+                Some((name, arity)) => (
+                    name.to_string(),
+                    arity.parse::<usize>().ok(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                None => (target, None, Vec::new(), Vec::new()),
             };
             let entry = if number_arity == Some(arguments.len())
                 && arguments
@@ -7398,13 +7465,19 @@ fn emit_instruction(
             let call = if entry == "call_result"
                 && !string_params.is_empty()
                 && string_params.iter().all(|index| *index < arguments.len())
+                && number_params.iter().all(|index| *index < arguments.len())
             {
                 // Every specialized index must be present. A missing argument
                 // is `undefined`, and the String entry would treat that
-                // parameter as a proven string.
+                // parameter as a proven string or Number.
                 let checks = string_params
                     .iter()
                     .map(|index| format!("__w3cos_sarg_{index}.as_js_string().is_some()"))
+                    .chain(
+                        number_params
+                            .iter()
+                            .map(|index| format!("__w3cos_sarg_{index}.as_number().is_some()")),
+                    )
                     .collect::<Vec<_>>()
                     .join(" && ");
                 let binds = arguments
@@ -7867,7 +7940,11 @@ fn emit_binary_operator(
             };
             write_f64(plan, dst, &format!("{left} {op} {right}"))
         }
-        BinaryOperator::Remainder if both => write_f64(plan, dst, &format!("{left} % {right}")),
+        BinaryOperator::Remainder if both => write_f64(
+            plan,
+            dst,
+            &format!("w3cos_core::intrinsics::remainder_number({left}, {right})"),
+        ),
         BinaryOperator::Exponentiate if both => {
             write_f64(plan, dst, &format!("{left}.powf({right})"))
         }
@@ -7887,7 +7964,12 @@ fn emit_binary_operator(
                     format!("(({left} as i32) >> (({right} as i32) as u32 & 31)) as f64")
                 }
                 BinaryOperator::UnsignedRightShift => {
-                    format!("(({left} as u32) >> (({right} as i32) as u32 & 31)) as f64")
+                    // `as u32` saturates outside 0..2^32. JS `>>>` wraps with
+                    // ToUint32, including checksums whose intermediate product
+                    // exceeds 2^32.
+                    format!(
+                        "((w3cos_core::intrinsics::to_uint32_number({left}) >> (w3cos_core::intrinsics::to_uint32_number({right}) & 31)) as f64)"
+                    )
                 }
                 BinaryOperator::BitwiseOr => {
                     format!("(({left} as i32) | ({right} as i32)) as f64")
