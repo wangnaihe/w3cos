@@ -177,9 +177,49 @@ const POLYGON_OFFSET_FILL: u32 = 0x8037;
 const SAMPLE_ALPHA_TO_COVERAGE: u32 = 0x809E;
 const VERTEX_ARRAY_BINDING: u32 = 0x85B5;
 const SAMPLER_2D: u32 = 0x8B5E;
+const SAMPLER_3D: u32 = 0x8B5F;
+const SAMPLER_CUBE: u32 = 0x8B60;
+const SAMPLER_2D_ARRAY: u32 = 0x8DC1;
 const RGBA8: u32 = 0x8058;
 const RGB8: u32 = 0x8051;
 const DEPTH_COMPONENT16: u32 = 0x81A5;
+const TEXTURE_CUBE_MAP: u32 = 0x8513;
+const TEXTURE_CUBE_MAP_POSITIVE_X: u32 = 0x8515;
+const TEXTURE_CUBE_MAP_NEGATIVE_Z: u32 = 0x851A;
+const TEXTURE_BINDING_CUBE_MAP: u32 = 0x8514;
+const TEXTURE_3D: u32 = 0x806F;
+const TEXTURE_2D_ARRAY: u32 = 0x8C1A;
+const TEXTURE_BINDING_3D: u32 = 0x806A;
+const TEXTURE_BINDING_2D_ARRAY: u32 = 0x8C1D;
+const TEXTURE_WRAP_R: u32 = 0x8072;
+const MAX_CUBE_MAP_TEXTURE_SIZE: u32 = 0x851C;
+const MAX_3D_TEXTURE_SIZE: u32 = 0x8073;
+const MAX_ARRAY_TEXTURE_LAYERS: u32 = 0x88FF;
+const UNPACK_SKIP_IMAGES: u32 = 0x806D;
+const UNPACK_IMAGE_HEIGHT: u32 = 0x806E;
+const UNIFORM_BUFFER: u32 = 0x8A11;
+const UNIFORM_BUFFER_BINDING: u32 = 0x8A28;
+const UNIFORM_BUFFER_START: u32 = 0x8A29;
+const UNIFORM_BUFFER_SIZE: u32 = 0x8A2A;
+const MAX_UNIFORM_BUFFER_BINDINGS_PNAME: u32 = 0x8A2F;
+const MAX_UNIFORM_BLOCK_SIZE: u32 = 0x8A30;
+const UNIFORM_BUFFER_OFFSET_ALIGNMENT: u32 = 0x8A34;
+const SAMPLER_BINDING: u32 = 0x8919;
+const SYNC_FENCE: u32 = 0x9116;
+const SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+const ALREADY_SIGNALED: u32 = 0x911A;
+const _TIMEOUT_EXPIRED: u32 = 0x911B;
+const CONDITION_SATISFIED: u32 = 0x911C;
+const WAIT_FAILED: u32 = 0x911D;
+const OBJECT_TYPE: u32 = 0x9112;
+const SYNC_CONDITION: u32 = 0x9113;
+const SYNC_STATUS: u32 = 0x9114;
+const SYNC_FLAGS: u32 = 0x9115;
+const SIGNALED: u32 = 0x9119;
+const UNSIGNALED: u32 = 0x9118;
+const TIMEOUT_IGNORED: i32 = -1;
+const MAX_UBO_BINDINGS: usize = 24;
+const UBO_OFFSET_ALIGN: u32 = 256;
 
 const ID_KEY: &str = "__w3cos_gl_id";
 const CTX_KEY: &str = "__w3cos_gl_ctx";
@@ -282,29 +322,105 @@ struct Buffer {
 }
 
 struct Texture {
+    target: u32,
     width: u32,
     height: u32,
+    depth: u32,
+    /// Level-0 RGBA. Cube maps store 6 faces; 3D/array store `depth` slices.
     pixels: Vec<u8>,
+    extra_mips: Vec<Vec<u8>>,
     min_filter: u32,
     mag_filter: u32,
     wrap_s: u32,
     wrap_t: u32,
+    wrap_r: u32,
     mips_requested: bool,
     gpu_dirty: bool,
+    defined_faces: u8,
 }
 
 impl Default for Texture {
     fn default() -> Self {
         Self {
+            target: 0,
             width: 0,
             height: 0,
+            depth: 1,
             pixels: Vec::new(),
+            extra_mips: Vec::new(),
             min_filter: NEAREST_MIPMAP_LINEAR,
             mag_filter: LINEAR,
             wrap_s: REPEAT,
             wrap_t: REPEAT,
+            wrap_r: REPEAT,
             mips_requested: false,
             gpu_dirty: true,
+            defined_faces: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TextureUnit {
+    tex_2d: Value,
+    cube: Value,
+    tex_3d: Value,
+    tex_2d_array: Value,
+    sampler: Value,
+}
+
+impl Default for TextureUnit {
+    fn default() -> Self {
+        Self {
+            tex_2d: Value::Null,
+            cube: Value::Null,
+            tex_3d: Value::Null,
+            tex_2d_array: Value::Null,
+            sampler: Value::Null,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SamplerObj {
+    min_filter: u32,
+    mag_filter: u32,
+    wrap_s: u32,
+    wrap_t: u32,
+    wrap_r: u32,
+}
+
+impl Default for SamplerObj {
+    fn default() -> Self {
+        Self {
+            min_filter: NEAREST_MIPMAP_LINEAR,
+            mag_filter: LINEAR,
+            wrap_s: REPEAT,
+            wrap_t: REPEAT,
+            wrap_r: REPEAT,
+        }
+    }
+}
+
+struct SyncObj {
+    condition: u32,
+    flags: u32,
+    signaled: bool,
+}
+
+#[derive(Clone)]
+struct IndexedBuffer {
+    object: Value,
+    offset: u64,
+    size: u64,
+}
+
+impl Default for IndexedBuffer {
+    fn default() -> Self {
+        Self {
+            object: Value::Null,
+            offset: 0,
+            size: 0,
         }
     }
 }
@@ -343,7 +459,11 @@ struct DrawState {
     default_vao: Vao,
     vao: Value,
     array_buffer: Value,
-    textures_bound: Vec<Value>,
+    uniform_buffer: Value,
+    ubo_bindings: Vec<IndexedBuffer>,
+    units: Vec<TextureUnit>,
+    samplers: HashMap<u64, SamplerObj>,
+    syncs: HashMap<u64, SyncObj>,
     active_unit: usize,
     draw_fbo: Value,
     read_fbo: Value,
@@ -380,6 +500,8 @@ struct DrawState {
     unpack_row_length: u32,
     unpack_skip_rows: u32,
     unpack_skip_pixels: u32,
+    unpack_skip_images: u32,
+    unpack_image_height: u32,
     pack_row_length: u32,
     uniforms: HashMap<(u64, String), StoredUniform>,
     snapshot: Option<crate::canvas2d::CanvasSnapshot>,
@@ -569,7 +691,11 @@ pub fn install(
         default_vao: Vao::default(),
         vao: Value::Null,
         array_buffer: Value::Null,
-        textures_bound: vec![Value::Null; MAX_TEXTURE_UNITS],
+        uniform_buffer: Value::Null,
+        ubo_bindings: vec![IndexedBuffer::default(); MAX_UBO_BINDINGS],
+        units: vec![TextureUnit::default(); MAX_TEXTURE_UNITS],
+        samplers: HashMap::new(),
+        syncs: HashMap::new(),
         active_unit: 0,
         draw_fbo: Value::Null,
         read_fbo: Value::Null,
@@ -606,6 +732,8 @@ pub fn install(
         unpack_row_length: 0,
         unpack_skip_rows: 0,
         unpack_skip_pixels: 0,
+        unpack_skip_images: 0,
+        unpack_image_height: 0,
         pack_row_length: 0,
         uniforms: HashMap::new(),
         snapshot: None,
@@ -686,6 +814,14 @@ pub fn install(
                         if bound_id(&draw.array_buffer) == Some(id) {
                             draw.array_buffer = Value::Null;
                         }
+                        if bound_id(&draw.uniform_buffer) == Some(id) {
+                            draw.uniform_buffer = Value::Null;
+                        }
+                        for slot in &mut draw.ubo_bindings {
+                            if bound_id(&slot.object) == Some(id) {
+                                *slot = IndexedBuffer::default();
+                            }
+                        }
                         let vao = draw.vao_mut();
                         if bound_id(&vao.element) == Some(id) {
                             vao.element = Value::Null;
@@ -693,9 +829,18 @@ pub fn install(
                     }
                     "WebGLTexture" => {
                         draw.textures.remove(&id);
-                        for slot in &mut draw.textures_bound {
-                            if bound_id(slot) == Some(id) {
-                                *slot = Value::Null;
+                        for unit in &mut draw.units {
+                            if bound_id(&unit.tex_2d) == Some(id) {
+                                unit.tex_2d = Value::Null;
+                            }
+                            if bound_id(&unit.cube) == Some(id) {
+                                unit.cube = Value::Null;
+                            }
+                            if bound_id(&unit.tex_3d) == Some(id) {
+                                unit.tex_3d = Value::Null;
+                            }
+                            if bound_id(&unit.tex_2d_array) == Some(id) {
+                                unit.tex_2d_array = Value::Null;
                             }
                         }
                     }
@@ -738,6 +883,7 @@ pub fn install(
                 match target {
                     ARRAY_BUFFER => draw.array_buffer = object,
                     ELEMENT_ARRAY_BUFFER => draw.vao_mut().element = object,
+                    UNIFORM_BUFFER if draw.webgl2 => draw.uniform_buffer = object,
                     _ => draw.record(INVALID_ENUM),
                 }
             }
@@ -888,10 +1034,11 @@ pub fn install(
         Value::Undefined
     });
     set_method(context, "bindTexture", &draw, |draw, args| {
-        if arg_u32(args, 0) != TEXTURE_2D {
+        let target = arg_u32(args, 0);
+        if !texture_bind_target_ok(target, draw.webgl2) {
             warn_once(
                 "texture-target",
-                "WebGL bindTexture only executes GL_TEXTURE_2D on the wgpu compositor",
+                "WebGL bindTexture only executes TEXTURE_2D, TEXTURE_CUBE_MAP, TEXTURE_3D and TEXTURE_2D_ARRAY on the wgpu compositor",
             );
             draw.record(INVALID_ENUM);
             return Value::Undefined;
@@ -899,9 +1046,15 @@ pub fn install(
         let object = args.get(1).cloned().unwrap_or(Value::Null);
         match classify(&object, "WebGLTexture", draw.ctx) {
             Ok(Some(id)) if draw.textures.contains_key(&id) => {
-                draw.textures_bound[draw.active_unit] = object;
+                let texture = draw.textures.get_mut(&id).expect("texture");
+                if texture.target != 0 && texture.target != target {
+                    draw.record(INVALID_OPERATION);
+                    return Value::Undefined;
+                }
+                texture.target = target;
+                *draw.unit_slot(target) = object;
             }
-            Ok(None) => draw.textures_bound[draw.active_unit] = Value::Null,
+            Ok(None) => *draw.unit_slot(target) = Value::Null,
             Ok(Some(_)) | Err(_) => draw.record(INVALID_OPERATION),
         }
         Value::Undefined
@@ -916,27 +1069,15 @@ pub fn install(
     });
     for name in ["texParameteri", "texParameterf"] {
         set_method(context, name, &draw, |draw, args| {
-            draw.tex_parameter(arg_u32(args, 1), arg_u32(args, 2));
+            draw.tex_parameter(arg_u32(args, 0), arg_u32(args, 1), arg_u32(args, 2));
             Value::Undefined
         });
     }
     set_method(context, "getTexParameter", &draw, |draw, args| {
-        draw.tex_parameter_get(arg_u32(args, 1))
+        draw.tex_parameter_get(arg_u32(args, 0), arg_u32(args, 1))
     });
-    set_method(context, "generateMipmap", &draw, |draw, _| {
-        warn_once(
-            "mipmap",
-            "WebGL generateMipmap does not build extra levels; sampling uses level 0",
-        );
-        if let Some(texture) = draw.bound_texture_mut() {
-            if texture.width == 0 || texture.height == 0 {
-                draw.record(INVALID_OPERATION);
-            } else {
-                texture.mips_requested = true;
-            }
-        } else {
-            draw.record(INVALID_OPERATION);
-        }
+    set_method(context, "generateMipmap", &draw, |draw, args| {
+        draw.generate_mipmap(arg_u32(args, 0));
         Value::Undefined
     });
     set_method(context, "pixelStorei", &draw, |draw, args| {
@@ -1241,6 +1382,96 @@ pub fn install(
     set_method(context, "getParameter", &draw, |draw, args| {
         draw.parameter(arg_u32(args, 0))
     });
+    if webgl2 {
+        set_method(context, "texImage3D", &draw, |draw, args| {
+            draw.tex_image_3d(args, false);
+            Value::Undefined
+        });
+        set_method(context, "texSubImage3D", &draw, |draw, args| {
+            draw.tex_image_3d(args, true);
+            Value::Undefined
+        });
+        set_method(context, "createSampler", &draw, |draw, _| {
+            draw.next_id += 1;
+            let id = draw.next_id;
+            draw.samplers.insert(id, SamplerObj::default());
+            new_object(draw.ctx, id, "WebGLSampler")
+        });
+        set_method(context, "deleteSampler", &draw, |draw, args| {
+            let Some(object) = args.first() else {
+                return Value::Undefined;
+            };
+            object.set_property("__w3cos_deleted", Value::Bool(true));
+            if let Ok(Some(id)) = classify(object, "WebGLSampler", draw.ctx) {
+                draw.samplers.remove(&id);
+                for unit in &mut draw.units {
+                    if bound_id(&unit.sampler) == Some(id) {
+                        unit.sampler = Value::Null;
+                    }
+                }
+            }
+            Value::Undefined
+        });
+        set_method(context, "bindSampler", &draw, |draw, args| {
+            let unit = arg_u32(args, 0) as usize;
+            if unit >= MAX_TEXTURE_UNITS {
+                draw.record(INVALID_VALUE);
+                return Value::Undefined;
+            }
+            let object = args.get(1).cloned().unwrap_or(Value::Null);
+            match classify(&object, "WebGLSampler", draw.ctx) {
+                Ok(Some(id)) if draw.samplers.contains_key(&id) => {
+                    draw.units[unit].sampler = object;
+                }
+                Ok(None) => draw.units[unit].sampler = Value::Null,
+                Ok(Some(_)) | Err(_) => draw.record(INVALID_OPERATION),
+            }
+            Value::Undefined
+        });
+        for name in ["samplerParameteri", "samplerParameterf"] {
+            set_method(context, name, &draw, |draw, args| {
+                draw.sampler_parameter(args);
+                Value::Undefined
+            });
+        }
+        set_method(context, "getSamplerParameter", &draw, |draw, args| {
+            draw.sampler_parameter_get(args)
+        });
+        set_method(context, "bindBufferBase", &draw, |draw, args| {
+            draw.bind_buffer_indexed(args, false);
+            Value::Undefined
+        });
+        set_method(context, "bindBufferRange", &draw, |draw, args| {
+            draw.bind_buffer_indexed(args, true);
+            Value::Undefined
+        });
+        set_method(context, "getIndexedParameter", &draw, |draw, args| {
+            draw.indexed_parameter(arg_u32(args, 0), arg_u32(args, 1))
+        });
+        set_method(context, "fenceSync", &draw, |draw, args| {
+            draw.fence_sync(args)
+        });
+        set_method(context, "clientWaitSync", &draw, |draw, args| {
+            draw.client_wait_sync(args)
+        });
+        set_method(context, "waitSync", &draw, |draw, args| {
+            draw.wait_sync(args);
+            Value::Undefined
+        });
+        set_method(context, "getSyncParameter", &draw, |draw, args| {
+            draw.sync_parameter(args)
+        });
+        set_method(context, "deleteSync", &draw, |draw, args| {
+            let Some(object) = args.first() else {
+                return Value::Undefined;
+            };
+            object.set_property("__w3cos_deleted", Value::Bool(true));
+            if let Ok(Some(id)) = classify(object, "WebGLSync", draw.ctx) {
+                draw.syncs.remove(&id);
+            }
+            Value::Undefined
+        });
+    }
     for name in ["copyTexImage2D", "copyTexSubImage2D", "texStorage2D"] {
         set_method(context, name, &draw, move |draw, _| {
             warn_once(
@@ -1308,9 +1539,31 @@ impl DrawState {
         let value = match target {
             ARRAY_BUFFER => self.array_buffer.clone(),
             ELEMENT_ARRAY_BUFFER => self.vao_mut().element.clone(),
+            UNIFORM_BUFFER if self.webgl2 => self.uniform_buffer.clone(),
             _ => return Err(INVALID_ENUM),
         };
         bound_id(&value).ok_or(INVALID_OPERATION)
+    }
+
+    fn unit_slot(&mut self, target: u32) -> &mut Value {
+        let unit = &mut self.units[self.active_unit];
+        match target {
+            TEXTURE_CUBE_MAP => &mut unit.cube,
+            TEXTURE_3D => &mut unit.tex_3d,
+            TEXTURE_2D_ARRAY => &mut unit.tex_2d_array,
+            _ => &mut unit.tex_2d,
+        }
+    }
+
+    fn bound_texture_id(&self, target: u32) -> Option<u64> {
+        let unit = self.units.get(self.active_unit)?;
+        let value = match target {
+            TEXTURE_CUBE_MAP => &unit.cube,
+            TEXTURE_3D => &unit.tex_3d,
+            TEXTURE_2D_ARRAY => &unit.tex_2d_array,
+            _ => &unit.tex_2d,
+        };
+        bound_id(value)
     }
 
     fn buffer_data(&mut self, args: &[Value]) {
@@ -1740,12 +1993,20 @@ impl DrawState {
     }
 
     fn bound_texture_mut(&mut self) -> Option<&mut Texture> {
-        let id = bound_id(&self.textures_bound[self.active_unit])?;
+        self.bound_texture_mut_for(TEXTURE_2D)
+    }
+
+    fn bound_texture_mut_for(&mut self, target: u32) -> Option<&mut Texture> {
+        let id = self.bound_texture_id(target)?;
         self.textures.get_mut(&id)
     }
 
-    fn tex_parameter(&mut self, pname: u32, value: u32) {
-        let Some(texture) = self.bound_texture_mut() else {
+    fn tex_parameter(&mut self, target: u32, pname: u32, value: u32) {
+        if !texture_bind_target_ok(target, self.webgl2) {
+            self.record(INVALID_ENUM);
+            return;
+        }
+        let Some(texture) = self.bound_texture_mut_for(target) else {
             self.record(INVALID_OPERATION);
             return;
         };
@@ -1790,18 +2051,30 @@ impl DrawState {
                     self.record(INVALID_ENUM);
                 }
             }
+            TEXTURE_WRAP_R => {
+                if matches!(value, REPEAT | CLAMP_TO_EDGE | MIRRORED_REPEAT) {
+                    texture.wrap_r = value;
+                    texture.gpu_dirty = true;
+                } else {
+                    self.record(INVALID_ENUM);
+                }
+            }
             _ => {
                 warn_once(
                     "tex-parameter",
-                    "WebGL texParameter only executes min/mag filter and wrap S/T",
+                    "WebGL texParameter only executes min/mag filter and wrap S/T/R",
                 );
                 self.record(INVALID_ENUM);
             }
         }
     }
 
-    fn tex_parameter_get(&mut self, pname: u32) -> Value {
-        let Some(id) = bound_id(&self.textures_bound[self.active_unit]) else {
+    fn tex_parameter_get(&mut self, target: u32, pname: u32) -> Value {
+        if !texture_bind_target_ok(target, self.webgl2) {
+            self.record(INVALID_ENUM);
+            return Value::Null;
+        }
+        let Some(id) = self.bound_texture_id(target) else {
             self.record(INVALID_OPERATION);
             return Value::Null;
         };
@@ -1814,6 +2087,7 @@ impl DrawState {
             TEXTURE_MAG_FILTER => Value::Number(texture.mag_filter as f64),
             TEXTURE_WRAP_S => Value::Number(texture.wrap_s as f64),
             TEXTURE_WRAP_T => Value::Number(texture.wrap_t as f64),
+            TEXTURE_WRAP_R => Value::Number(texture.wrap_r as f64),
             _ => {
                 self.record(INVALID_ENUM);
                 Value::Null
@@ -1864,20 +2138,40 @@ impl DrawState {
                     self.pack_row_length = value as u32;
                 }
             }
+            UNPACK_SKIP_IMAGES => {
+                if value < 0 {
+                    self.record(INVALID_VALUE);
+                } else {
+                    self.unpack_skip_images = value as u32;
+                }
+            }
+            UNPACK_IMAGE_HEIGHT => {
+                if value < 0 {
+                    self.record(INVALID_VALUE);
+                } else {
+                    self.unpack_image_height = value as u32;
+                }
+            }
             _ => self.record(INVALID_ENUM),
         }
     }
 
     fn tex_image(&mut self, args: &[Value], sub: bool) {
-        if arg_u32(args, 0) != TEXTURE_2D {
+        let target = arg_u32(args, 0);
+        let bind_target = if is_cube_face(target) {
+            TEXTURE_CUBE_MAP
+        } else {
+            target
+        };
+        if bind_target != TEXTURE_2D && !is_cube_face(target) {
             warn_once(
                 "tex-image-target",
-                "WebGL texImage2D only executes GL_TEXTURE_2D on the wgpu compositor",
+                "WebGL texImage2D only executes TEXTURE_2D and cube-map faces on the wgpu compositor",
             );
             self.record(INVALID_ENUM);
             return;
         }
-        let Some(id) = bound_id(&self.textures_bound[self.active_unit]) else {
+        let Some(id) = self.bound_texture_id(bind_target) else {
             self.record(INVALID_OPERATION);
             return;
         };
@@ -1886,11 +2180,8 @@ impl DrawState {
             return;
         }
         let level = arg_i32(args, 1);
-        if level != 0 {
-            warn_once(
-                "tex-level",
-                "WebGL texture uploads above level 0 are ignored; sampling uses level 0",
-            );
+        if level < 0 {
+            self.record(INVALID_VALUE);
             return;
         }
         let pixels_form = if sub {
@@ -2031,28 +2322,485 @@ impl DrawState {
             premultiply(&mut rgba);
         }
         let texture = self.textures.get_mut(&id).expect("texture");
+        let face = cube_face_index(target).unwrap_or(0);
+        let layers = if bind_target == TEXTURE_CUBE_MAP {
+            6
+        } else {
+            1
+        };
         if sub {
-            if x as u32 + width as u32 > texture.width || y as u32 + height as u32 > texture.height
-            {
+            if texture.width == 0 || texture.height == 0 {
+                self.record(INVALID_OPERATION);
+                return;
+            }
+            let (dest_w, dest_h) = mip_size(texture.width, texture.height, level as u32);
+            if x as u32 + width as u32 > dest_w || y as u32 + height as u32 > dest_h {
                 self.record(INVALID_VALUE);
                 return;
             }
+            let dest = texture_level_pixels(texture, level as u32, layers);
+            let layer_stride = dest_w as usize * dest_h as usize * 4;
+            let dest_slice =
+                &mut dest[face as usize * layer_stride..(face as usize + 1) * layer_stride];
             blit_rgba(
-                &mut texture.pixels,
-                texture.width,
+                dest_slice,
+                dest_w,
                 &rgba,
                 width as u32,
                 height as u32,
                 x as u32,
                 y as u32,
             );
-        } else {
-            texture.width = width as u32;
-            texture.height = height as u32;
-            texture.pixels = rgba;
+        } else if level == 0 {
+            if texture.width != 0
+                && bind_target == TEXTURE_CUBE_MAP
+                && (texture.width != width as u32 || texture.height != height as u32)
+            {
+                self.record(INVALID_VALUE);
+                return;
+            }
+            if texture.width == 0 {
+                texture.width = width as u32;
+                texture.height = height as u32;
+                texture.depth = layers;
+                texture.pixels = vec![0u8; width as usize * height as usize * 4 * layers as usize];
+            }
+            let layer_stride = texture.width as usize * texture.height as usize * 4;
+            let dest = &mut texture.pixels
+                [face as usize * layer_stride..(face as usize + 1) * layer_stride];
+            dest.copy_from_slice(&rgba);
+            texture.extra_mips.clear();
             texture.mips_requested = false;
+            if bind_target == TEXTURE_CUBE_MAP {
+                texture.defined_faces |= 1 << face;
+            } else {
+                texture.defined_faces = 1;
+            }
+            texture.target = bind_target;
+        } else {
+            if texture.width == 0 || texture.height == 0 {
+                self.record(INVALID_OPERATION);
+                return;
+            }
+            let (mip_w, mip_h) = mip_size(texture.width, texture.height, level as u32);
+            if width as u32 != mip_w || height as u32 != mip_h {
+                self.record(INVALID_VALUE);
+                return;
+            }
+            let dest = texture_level_pixels(texture, level as u32, layers);
+            let layer_stride = mip_w as usize * mip_h as usize * 4;
+            dest[face as usize * layer_stride..(face as usize + 1) * layer_stride]
+                .copy_from_slice(&rgba);
         }
         texture.gpu_dirty = true;
+    }
+
+    fn generate_mipmap(&mut self, target: u32) {
+        if !texture_bind_target_ok(target, self.webgl2) {
+            self.record(INVALID_ENUM);
+            return;
+        }
+        let Some(id) = self.bound_texture_id(target) else {
+            self.record(INVALID_OPERATION);
+            return;
+        };
+        let Some(texture) = self.textures.get_mut(&id) else {
+            self.record(INVALID_OPERATION);
+            return;
+        };
+        if texture.width == 0 || texture.height == 0 {
+            self.record(INVALID_OPERATION);
+            return;
+        }
+        if target == TEXTURE_CUBE_MAP && texture.defined_faces != 0b0011_1111 {
+            self.record(INVALID_OPERATION);
+            return;
+        }
+        if texture.width != texture.height && target == TEXTURE_CUBE_MAP {
+            self.record(INVALID_OPERATION);
+            return;
+        }
+        texture.extra_mips = build_mip_chain(
+            &texture.pixels,
+            texture.width,
+            texture.height,
+            texture.depth.max(1),
+            target == TEXTURE_3D,
+        );
+        texture.mips_requested = true;
+        texture.gpu_dirty = true;
+    }
+
+    fn tex_image_3d(&mut self, args: &[Value], sub: bool) {
+        let target = arg_u32(args, 0);
+        if !matches!(target, TEXTURE_3D | TEXTURE_2D_ARRAY) {
+            self.record(INVALID_ENUM);
+            return;
+        }
+        let Some(id) = self.bound_texture_id(target) else {
+            self.record(INVALID_OPERATION);
+            return;
+        };
+        if !self.textures.contains_key(&id) {
+            self.record(INVALID_OPERATION);
+            return;
+        }
+        let level = arg_i32(args, 1);
+        if level != 0 {
+            warn_once(
+                "tex-level-3d",
+                "WebGL texImage3D uploads above level 0 are ignored; generateMipmap builds extra levels",
+            );
+            return;
+        }
+        let (x, y, z, width, height, depth, format, type_, source) = if sub {
+            (
+                arg_i32(args, 2),
+                arg_i32(args, 3),
+                arg_i32(args, 4),
+                arg_i32(args, 5),
+                arg_i32(args, 6),
+                arg_i32(args, 7),
+                arg_u32(args, 8),
+                arg_u32(args, 9),
+                args.get(10).cloned().unwrap_or(Value::Null),
+            )
+        } else {
+            if arg_i32(args, 6) != 0 {
+                self.record(INVALID_VALUE);
+                return;
+            }
+            (
+                0,
+                0,
+                0,
+                arg_i32(args, 3),
+                arg_i32(args, 4),
+                arg_i32(args, 5),
+                arg_u32(args, 7),
+                arg_u32(args, 8),
+                args.get(9).cloned().unwrap_or(Value::Null),
+            )
+        };
+        if x < 0 || y < 0 || z < 0 || width < 0 || height < 0 || depth < 0 {
+            self.record(INVALID_VALUE);
+            return;
+        }
+        if type_ != UNSIGNED_BYTE {
+            warn_once(
+                "tex-type-3d",
+                "WebGL texImage3D only executes UNSIGNED_BYTE uploads on the wgpu compositor",
+            );
+            self.record(INVALID_ENUM);
+            return;
+        }
+        let components = match format {
+            RGBA => 4,
+            RGB => 3,
+            LUMINANCE_ALPHA => 2,
+            LUMINANCE | ALPHA => 1,
+            _ => {
+                self.record(INVALID_ENUM);
+                return;
+            }
+        };
+        if !sub {
+            let internal = arg_u32(args, 2);
+            if !format_compatible(internal, format) {
+                self.record(INVALID_OPERATION);
+                return;
+            }
+        }
+        let pixels = if source.is_null() || source.is_undefined() {
+            if sub {
+                self.record(INVALID_VALUE);
+                return;
+            }
+            vec![0u8; width as usize * height as usize * depth as usize * 4]
+        } else {
+            let Some(bytes) = w3cos_core::binary::bytes_of(&source) else {
+                self.record(INVALID_VALUE);
+                return;
+            };
+            match unpack_rgba_3d(
+                &bytes,
+                width as u32,
+                height as u32,
+                depth as u32,
+                components,
+                self.unpack_alignment,
+                self.unpack_row_length,
+                self.unpack_image_height,
+                self.unpack_skip_pixels,
+                self.unpack_skip_rows,
+                self.unpack_skip_images,
+                format == ALPHA,
+            ) {
+                Ok(pixels) => pixels,
+                Err(error) => {
+                    self.record(error);
+                    return;
+                }
+            }
+        };
+        let texture = self.textures.get_mut(&id).expect("texture");
+        if sub {
+            if z as u32 + depth as u32 > texture.depth
+                || x as u32 + width as u32 > texture.width
+                || y as u32 + height as u32 > texture.height
+            {
+                self.record(INVALID_VALUE);
+                return;
+            }
+            blit_rgba_3d(
+                &mut texture.pixels,
+                texture.width,
+                texture.height,
+                &pixels,
+                width as u32,
+                height as u32,
+                depth as u32,
+                x as u32,
+                y as u32,
+                z as u32,
+            );
+        } else {
+            texture.target = target;
+            texture.width = width as u32;
+            texture.height = height as u32;
+            texture.depth = depth as u32;
+            texture.pixels = pixels;
+            texture.extra_mips.clear();
+            texture.mips_requested = false;
+            texture.defined_faces = 1;
+        }
+        texture.gpu_dirty = true;
+    }
+
+    fn sampler_parameter(&mut self, args: &[Value]) {
+        let object = args.first().cloned().unwrap_or(Value::Null);
+        let Ok(Some(id)) = classify(&object, "WebGLSampler", self.ctx) else {
+            self.record(INVALID_OPERATION);
+            return;
+        };
+        let Some(sampler) = self.samplers.get_mut(&id) else {
+            self.record(INVALID_OPERATION);
+            return;
+        };
+        let pname = arg_u32(args, 1);
+        let value = arg_u32(args, 2);
+        match pname {
+            TEXTURE_MIN_FILTER
+                if matches!(
+                    value,
+                    NEAREST
+                        | LINEAR
+                        | NEAREST_MIPMAP_NEAREST
+                        | LINEAR_MIPMAP_NEAREST
+                        | NEAREST_MIPMAP_LINEAR
+                        | LINEAR_MIPMAP_LINEAR
+                ) =>
+            {
+                sampler.min_filter = value;
+            }
+            TEXTURE_MAG_FILTER if matches!(value, NEAREST | LINEAR) => sampler.mag_filter = value,
+            TEXTURE_WRAP_S | TEXTURE_WRAP_T | TEXTURE_WRAP_R
+                if matches!(value, REPEAT | CLAMP_TO_EDGE | MIRRORED_REPEAT) =>
+            {
+                match pname {
+                    TEXTURE_WRAP_S => sampler.wrap_s = value,
+                    TEXTURE_WRAP_T => sampler.wrap_t = value,
+                    _ => sampler.wrap_r = value,
+                }
+            }
+            _ => self.record(INVALID_ENUM),
+        }
+    }
+
+    fn sampler_parameter_get(&mut self, args: &[Value]) -> Value {
+        let object = args.first().cloned().unwrap_or(Value::Null);
+        let Ok(Some(id)) = classify(&object, "WebGLSampler", self.ctx) else {
+            self.record(INVALID_OPERATION);
+            return Value::Null;
+        };
+        let Some(sampler) = self.samplers.get(&id) else {
+            self.record(INVALID_OPERATION);
+            return Value::Null;
+        };
+        match arg_u32(args, 1) {
+            TEXTURE_MIN_FILTER => Value::Number(sampler.min_filter as f64),
+            TEXTURE_MAG_FILTER => Value::Number(sampler.mag_filter as f64),
+            TEXTURE_WRAP_S => Value::Number(sampler.wrap_s as f64),
+            TEXTURE_WRAP_T => Value::Number(sampler.wrap_t as f64),
+            TEXTURE_WRAP_R => Value::Number(sampler.wrap_r as f64),
+            _ => {
+                self.record(INVALID_ENUM);
+                Value::Null
+            }
+        }
+    }
+
+    fn bind_buffer_indexed(&mut self, args: &[Value], ranged: bool) {
+        let target = arg_u32(args, 0);
+        if target != UNIFORM_BUFFER {
+            warn_once(
+                "bind-buffer-indexed",
+                "WebGL bindBufferBase/Range only executes UNIFORM_BUFFER; transform-feedback targets are rejected",
+            );
+            self.record(INVALID_ENUM);
+            return;
+        }
+        let index = arg_u32(args, 1) as usize;
+        if index >= MAX_UBO_BINDINGS {
+            self.record(INVALID_VALUE);
+            return;
+        }
+        let object = args.get(2).cloned().unwrap_or(Value::Null);
+        match classify(&object, "WebGLBuffer", self.ctx) {
+            Ok(Some(id)) if self.buffers.contains_key(&id) => {
+                let (offset, size) = if ranged {
+                    let offset = arg_i32(args, 3);
+                    let size = arg_i32(args, 4);
+                    if offset < 0 || size <= 0 {
+                        self.record(INVALID_VALUE);
+                        return;
+                    }
+                    if offset as u32 % UBO_OFFSET_ALIGN != 0 {
+                        self.record(INVALID_VALUE);
+                        return;
+                    }
+                    (offset as u64, size as u64)
+                } else {
+                    (0, 0)
+                };
+                self.ubo_bindings[index] = IndexedBuffer {
+                    object: object.clone(),
+                    offset,
+                    size,
+                };
+                self.uniform_buffer = object;
+            }
+            Ok(None) => {
+                self.ubo_bindings[index] = IndexedBuffer::default();
+                self.uniform_buffer = Value::Null;
+            }
+            Ok(Some(_)) | Err(_) => self.record(INVALID_OPERATION),
+        }
+    }
+
+    fn indexed_parameter(&mut self, pname: u32, index: u32) -> Value {
+        if index as usize >= MAX_UBO_BINDINGS {
+            self.record(INVALID_VALUE);
+            return Value::Null;
+        }
+        let slot = &self.ubo_bindings[index as usize];
+        match pname {
+            UNIFORM_BUFFER_BINDING => null_or(&slot.object),
+            UNIFORM_BUFFER_START => Value::Number(slot.offset as f64),
+            UNIFORM_BUFFER_SIZE => {
+                if bound_id(&slot.object).is_none() {
+                    Value::Number(0.0)
+                } else if slot.size == 0 {
+                    let size = bound_id(&slot.object)
+                        .and_then(|id| self.buffers.get(&id))
+                        .map(|buffer| buffer.bytes.len() as u64)
+                        .unwrap_or(0)
+                        .saturating_sub(slot.offset);
+                    Value::Number(size as f64)
+                } else {
+                    Value::Number(slot.size as f64)
+                }
+            }
+            _ => {
+                self.record(INVALID_ENUM);
+                Value::Null
+            }
+        }
+    }
+
+    fn fence_sync(&mut self, args: &[Value]) -> Value {
+        let condition = arg_u32(args, 0);
+        let flags = arg_u32(args, 1);
+        if condition != SYNC_GPU_COMMANDS_COMPLETE || flags != 0 {
+            self.record(INVALID_ENUM);
+            return Value::Null;
+        }
+        #[cfg(all(feature = "gpu", feature = "web-graphics-advanced"))]
+        gpu::finish();
+        self.next_id += 1;
+        let id = self.next_id;
+        self.syncs.insert(
+            id,
+            SyncObj {
+                condition,
+                flags,
+                signaled: true,
+            },
+        );
+        new_object(self.ctx, id, "WebGLSync")
+    }
+
+    fn client_wait_sync(&mut self, args: &[Value]) -> Value {
+        let object = args.first().cloned().unwrap_or(Value::Null);
+        let Ok(Some(id)) = classify(&object, "WebGLSync", self.ctx) else {
+            self.record(INVALID_OPERATION);
+            return Value::Number(WAIT_FAILED as f64);
+        };
+        let Some(sync) = self.syncs.get(&id) else {
+            self.record(INVALID_OPERATION);
+            return Value::Number(WAIT_FAILED as f64);
+        };
+        if sync.signaled {
+            Value::Number(ALREADY_SIGNALED as f64)
+        } else {
+            #[cfg(all(feature = "gpu", feature = "web-graphics-advanced"))]
+            gpu::finish();
+            if let Some(sync) = self.syncs.get_mut(&id) {
+                sync.signaled = true;
+            }
+            Value::Number(CONDITION_SATISFIED as f64)
+        }
+    }
+
+    fn wait_sync(&mut self, args: &[Value]) {
+        let object = args.first().cloned().unwrap_or(Value::Null);
+        let timeout = args.get(2).map(Value::to_i32).unwrap_or(0);
+        if timeout != TIMEOUT_IGNORED {
+            self.record(INVALID_VALUE);
+            return;
+        }
+        if classify(&object, "WebGLSync", self.ctx)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            self.record(INVALID_OPERATION);
+            return;
+        }
+        #[cfg(all(feature = "gpu", feature = "web-graphics-advanced"))]
+        gpu::finish();
+    }
+
+    fn sync_parameter(&mut self, args: &[Value]) -> Value {
+        let object = args.first().cloned().unwrap_or(Value::Null);
+        let Ok(Some(id)) = classify(&object, "WebGLSync", self.ctx) else {
+            self.record(INVALID_OPERATION);
+            return Value::Null;
+        };
+        let Some(sync) = self.syncs.get(&id) else {
+            self.record(INVALID_OPERATION);
+            return Value::Null;
+        };
+        match arg_u32(args, 1) {
+            OBJECT_TYPE => Value::Number(SYNC_FENCE as f64),
+            SYNC_CONDITION => Value::Number(sync.condition as f64),
+            SYNC_STATUS => Value::Number(if sync.signaled { SIGNALED } else { UNSIGNALED } as f64),
+            SYNC_FLAGS => Value::Number(sync.flags as f64),
+            _ => {
+                self.record(INVALID_ENUM);
+                Value::Null
+            }
+        }
     }
 
     fn pixels_from_source(&self, source: Option<&Value>) -> Result<(u32, u32, Value), u32> {
@@ -2308,7 +3056,17 @@ impl DrawState {
             ELEMENT_ARRAY_BUFFER_BINDING => null_or(&self.vao_mut().element),
             FRAMEBUFFER_BINDING => null_or(&self.draw_fbo),
             RENDERBUFFER_BINDING => null_or(&self.renderbuffer),
-            TEXTURE_BINDING_2D => null_or(&self.textures_bound[self.active_unit]),
+            TEXTURE_BINDING_2D => null_or(&self.units[self.active_unit].tex_2d),
+            TEXTURE_BINDING_CUBE_MAP => null_or(&self.units[self.active_unit].cube),
+            TEXTURE_BINDING_3D => null_or(&self.units[self.active_unit].tex_3d),
+            TEXTURE_BINDING_2D_ARRAY => null_or(&self.units[self.active_unit].tex_2d_array),
+            SAMPLER_BINDING => null_or(&self.units[self.active_unit].sampler),
+            UNIFORM_BUFFER_BINDING => null_or(&self.uniform_buffer),
+            MAX_UNIFORM_BUFFER_BINDINGS_PNAME => Value::Number(MAX_UBO_BINDINGS as f64),
+            MAX_UNIFORM_BLOCK_SIZE => Value::Number(16384.0),
+            UNIFORM_BUFFER_OFFSET_ALIGNMENT => Value::Number(UBO_OFFSET_ALIGN as f64),
+            MAX_CUBE_MAP_TEXTURE_SIZE | MAX_3D_TEXTURE_SIZE => Value::Number(4096.0),
+            MAX_ARRAY_TEXTURE_LAYERS => Value::Number(256.0),
             ACTIVE_TEXTURE => Value::Number((TEXTURE0 + self.active_unit as u32) as f64),
             DEPTH_WRITEMASK => Value::Bool(self.depth_mask),
             DEPTH_FUNC => Value::Number(self.depth_func as f64),
@@ -2457,8 +3215,70 @@ fn null_or(value: &Value) -> Value {
 fn is_sampler(gl_type: u32) -> bool {
     matches!(
         gl_type,
-        SAMPLER_2D | 0x8B5F | 0x8B60 | 0x8B62 | 0x8DC1 | 0x8DC4 | 0x8DC5
+        SAMPLER_2D
+            | SAMPLER_3D
+            | SAMPLER_CUBE
+            | SAMPLER_2D_ARRAY
+            | 0x8B62
+            | 0x8DC4
+            | 0x8DC5
+            | 0x8DCA
+            | 0x8DCB
+            | 0x8DCC
+            | 0x8DCF
+            | 0x8DD2
+            | 0x8DD3
+            | 0x8DD4
+            | 0x8DD7
     )
+}
+
+fn sampler_supported(gl_type: u32) -> bool {
+    matches!(
+        gl_type,
+        SAMPLER_2D | SAMPLER_3D | SAMPLER_CUBE | SAMPLER_2D_ARRAY
+    )
+}
+
+fn sampler_texture_target(gl_type: u32) -> u32 {
+    match gl_type {
+        SAMPLER_CUBE => TEXTURE_CUBE_MAP,
+        SAMPLER_3D => TEXTURE_3D,
+        SAMPLER_2D_ARRAY => TEXTURE_2D_ARRAY,
+        _ => TEXTURE_2D,
+    }
+}
+
+fn mip_filter(min: u32) -> bool {
+    matches!(
+        min,
+        NEAREST_MIPMAP_NEAREST
+            | LINEAR_MIPMAP_NEAREST
+            | NEAREST_MIPMAP_LINEAR
+            | LINEAR_MIPMAP_LINEAR
+    )
+}
+
+fn texture_complete(texture: &Texture, target: u32, sampler: Option<&SamplerObj>) -> bool {
+    if texture.width == 0 || texture.height == 0 {
+        return false;
+    }
+    if target == TEXTURE_CUBE_MAP
+        && (texture.defined_faces != 0b0011_1111 || texture.width != texture.height)
+    {
+        return false;
+    }
+    if matches!(target, TEXTURE_3D | TEXTURE_2D_ARRAY) && texture.depth == 0 {
+        return false;
+    }
+    let min = sampler
+        .map(|sampler| sampler.min_filter)
+        .unwrap_or(texture.min_filter);
+    if mip_filter(min) {
+        texture.mips_requested || !texture.extra_mips.is_empty()
+    } else {
+        true
+    }
 }
 
 fn format_compatible(internal: u32, format: u32) -> bool {
@@ -2578,6 +3398,225 @@ fn premultiply(pixels: &mut [u8]) {
         let alpha = pixel[3] as u16;
         for channel in &mut pixel[..3] {
             *channel = ((*channel as u16 * alpha + 127) / 255) as u8;
+        }
+    }
+}
+
+fn texture_bind_target_ok(target: u32, webgl2: bool) -> bool {
+    matches!(target, TEXTURE_2D | TEXTURE_CUBE_MAP)
+        || (webgl2 && matches!(target, TEXTURE_3D | TEXTURE_2D_ARRAY))
+}
+
+fn is_cube_face(target: u32) -> bool {
+    (TEXTURE_CUBE_MAP_POSITIVE_X..=TEXTURE_CUBE_MAP_NEGATIVE_Z).contains(&target)
+}
+
+fn cube_face_index(target: u32) -> Option<u32> {
+    is_cube_face(target).then(|| target - TEXTURE_CUBE_MAP_POSITIVE_X)
+}
+
+fn mip_size(width: u32, height: u32, level: u32) -> (u32, u32) {
+    ((width >> level).max(1), (height >> level).max(1))
+}
+
+fn texture_level_pixels(texture: &mut Texture, level: u32, layers: u32) -> &mut Vec<u8> {
+    if level == 0 {
+        return &mut texture.pixels;
+    }
+    let index = (level - 1) as usize;
+    while texture.extra_mips.len() <= index {
+        let mip = texture.extra_mips.len() as u32 + 1;
+        let (width, height) = mip_size(texture.width, texture.height, mip);
+        texture.extra_mips.push(vec![
+            0u8;
+            width as usize * height as usize * 4 * layers as usize
+        ]);
+    }
+    &mut texture.extra_mips[index]
+}
+
+fn average_pixel(pixels: &[&[u8]]) -> [u8; 4] {
+    let mut acc = [0u32; 4];
+    for pixel in pixels {
+        for channel in 0..4 {
+            acc[channel] += pixel[channel] as u32;
+        }
+    }
+    let count = pixels.len().max(1) as u32;
+    [
+        (acc[0] / count) as u8,
+        (acc[1] / count) as u8,
+        (acc[2] / count) as u8,
+        (acc[3] / count) as u8,
+    ]
+}
+
+fn build_mip_chain(
+    level0: &[u8],
+    width: u32,
+    height: u32,
+    layers: u32,
+    halve_depth: bool,
+) -> Vec<Vec<u8>> {
+    let mut mips = Vec::new();
+    let mut src = level0.to_vec();
+    let mut src_w = width;
+    let mut src_h = height;
+    let mut src_d = layers;
+    while src_w > 1 || src_h > 1 || (halve_depth && src_d > 1) {
+        let dst_w = (src_w / 2).max(1);
+        let dst_h = (src_h / 2).max(1);
+        let dst_d = if halve_depth {
+            (src_d / 2).max(1)
+        } else {
+            src_d
+        };
+        let layer_src = src_w as usize * src_h as usize * 4;
+        let layer_dst = dst_w as usize * dst_h as usize * 4;
+        let mut dest = vec![0u8; layer_dst * dst_d as usize];
+        for layer in 0..dst_d as usize {
+            let z0 = if halve_depth {
+                (layer * 2).min(src_d as usize - 1)
+            } else {
+                layer
+            };
+            let z1 = if halve_depth {
+                (z0 + 1).min(src_d as usize - 1)
+            } else {
+                z0
+            };
+            let src_layer0 = &src[z0 * layer_src..(z0 + 1) * layer_src];
+            let src_layer1 = &src[z1 * layer_src..(z1 + 1) * layer_src];
+            let dest_layer = &mut dest[layer * layer_dst..(layer + 1) * layer_dst];
+            for y in 0..dst_h as usize {
+                for x in 0..dst_w as usize {
+                    let x0 = (x * 2).min(src_w as usize - 1);
+                    let y0 = (y * 2).min(src_h as usize - 1);
+                    let x1 = (x0 + 1).min(src_w as usize - 1);
+                    let y1 = (y0 + 1).min(src_h as usize - 1);
+                    let at = |slice: &[u8], px: usize, py: usize| {
+                        let index = (py * src_w as usize + px) * 4;
+                        [
+                            slice[index],
+                            slice[index + 1],
+                            slice[index + 2],
+                            slice[index + 3],
+                        ]
+                    };
+                    let samples = [
+                        at(src_layer0, x0, y0),
+                        at(src_layer0, x1, y0),
+                        at(src_layer0, x0, y1),
+                        at(src_layer0, x1, y1),
+                        at(src_layer1, x0, y0),
+                        at(src_layer1, x1, y0),
+                        at(src_layer1, x0, y1),
+                        at(src_layer1, x1, y1),
+                    ];
+                    let pixel = average_pixel(&[
+                        &samples[0],
+                        &samples[1],
+                        &samples[2],
+                        &samples[3],
+                        &samples[4],
+                        &samples[5],
+                        &samples[6],
+                        &samples[7],
+                    ]);
+                    let dest_index = (y * dst_w as usize + x) * 4;
+                    dest_layer[dest_index..dest_index + 4].copy_from_slice(&pixel);
+                }
+            }
+        }
+        mips.push(dest.clone());
+        src = dest;
+        src_w = dst_w;
+        src_h = dst_h;
+        src_d = dst_d;
+    }
+    mips
+}
+
+fn unpack_rgba_3d(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    depth: u32,
+    components: usize,
+    alignment: u32,
+    row_length: u32,
+    image_height: u32,
+    skip_pixels: u32,
+    skip_rows: u32,
+    skip_images: u32,
+    alpha_only: bool,
+) -> Result<Vec<u8>, u32> {
+    let mut rgba = vec![0u8; width as usize * height as usize * depth as usize * 4];
+    let row_pixels = if row_length == 0 { width } else { row_length };
+    let image_rows = if image_height == 0 {
+        height
+    } else {
+        image_height
+    };
+    let stride = align_up(row_pixels as usize * components, alignment.max(1) as usize);
+    let image_stride = stride * image_rows as usize;
+    for layer in 0..depth as usize {
+        let src_image = (skip_images as usize + layer) * image_stride;
+        for row in 0..height as usize {
+            let src_row = src_image + (skip_rows as usize + row) * stride;
+            for col in 0..width as usize {
+                let src = src_row + (skip_pixels as usize + col) * components;
+                if src + components > bytes.len() {
+                    return Err(INVALID_OPERATION);
+                }
+                let dst = ((layer * height as usize + row) * width as usize + col) * 4;
+                match components {
+                    4 => rgba[dst..dst + 4].copy_from_slice(&bytes[src..src + 4]),
+                    3 => {
+                        rgba[dst..dst + 3].copy_from_slice(&bytes[src..src + 3]);
+                        rgba[dst + 3] = 255;
+                    }
+                    2 => {
+                        rgba[dst] = bytes[src];
+                        rgba[dst + 1] = bytes[src];
+                        rgba[dst + 2] = bytes[src];
+                        rgba[dst + 3] = bytes[src + 1];
+                    }
+                    _ if alpha_only => rgba[dst + 3] = bytes[src],
+                    _ => {
+                        rgba[dst] = bytes[src];
+                        rgba[dst + 1] = bytes[src];
+                        rgba[dst + 2] = bytes[src];
+                        rgba[dst + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+    Ok(rgba)
+}
+
+fn blit_rgba_3d(
+    dest: &mut [u8],
+    dest_width: u32,
+    dest_height: u32,
+    src: &[u8],
+    width: u32,
+    height: u32,
+    depth: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+) {
+    for layer in 0..depth as usize {
+        for row in 0..height as usize {
+            let src_off = ((layer * height as usize + row) * width as usize) * 4;
+            let dst_off = ((((z as usize + layer) * dest_height as usize + y as usize + row)
+                * dest_width as usize)
+                + x as usize)
+                * 4;
+            let len = width as usize * 4;
+            dest[dst_off..dst_off + len].copy_from_slice(&src[src_off..src_off + len]);
         }
     }
 }
@@ -2926,11 +3965,17 @@ mod gpu {
         queue: wgpu::Queue,
         depth_format: wgpu::TextureFormat,
         fallback_view: wgpu::TextureView,
+        fallback_cube_view: wgpu::TextureView,
+        fallback_3d_view: wgpu::TextureView,
+        fallback_array_view: wgpu::TextureView,
         fallback_sampler: wgpu::Sampler,
         clear_layout: wgpu::BindGroupLayout,
         clear_shader: wgpu::ShaderModule,
         clear_pipelines: Mutex<HashMap<(u8, bool, bool), wgpu::RenderPipeline>>,
         _fallback_texture: wgpu::Texture,
+        _fallback_cube: wgpu::Texture,
+        _fallback_3d: wgpu::Texture,
+        _fallback_array: wgpu::Texture,
     }
 
     pub(super) struct GpuResources {
@@ -2940,6 +3985,7 @@ mod gpu {
         modules: HashMap<u64, ProgramGpu>,
         pipelines: HashMap<PipeKey, wgpu::RenderPipeline>,
         uniforms: HashMap<(u64, String), wgpu::Buffer>,
+        samplers: HashMap<(u32, u32, u32, u32, u32, u32), wgpu::Sampler>,
         clear_uniform: Option<wgpu::Buffer>,
         depth_targets: HashMap<u64, Target>,
     }
@@ -2952,6 +3998,7 @@ mod gpu {
                 && self.modules.is_empty()
                 && self.pipelines.is_empty()
                 && self.uniforms.is_empty()
+                && self.samplers.is_empty()
                 && self.clear_uniform.is_none()
                 && self.depth_targets.is_empty()
         }
@@ -2966,6 +4013,7 @@ mod gpu {
                 modules: HashMap::new(),
                 pipelines: HashMap::new(),
                 uniforms: HashMap::new(),
+                samplers: HashMap::new(),
                 clear_uniform: None,
                 depth_targets: HashMap::new(),
             }
@@ -3111,8 +4159,8 @@ mod gpu {
     struct GpuTexture {
         texture: wgpu::Texture,
         view: wgpu::TextureView,
-        sampler: wgpu::Sampler,
-        key: (u32, u32, u32, u32, u32, u32),
+        key: (u32, u32, u32, u32, u32),
+        kind: u32,
     }
 
     struct ProgramGpu {
@@ -3196,42 +4244,93 @@ mod gpu {
         } else {
             wgpu::TextureFormat::Depth32Float
         };
-        let fallback = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("webgl incomplete"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let mut pixel = vec![0u8; 256];
-        pixel[3] = 255;
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &fallback,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &pixel,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(256),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
+        fn make_fallback(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            dimension: wgpu::TextureDimension,
+            layers: u32,
+            label: &'static str,
+        ) -> wgpu::Texture {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: layers,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let mut pixel = vec![0u8; 256 * layers as usize];
+            for layer in 0..layers as usize {
+                pixel[layer * 256 + 3] = 255;
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &pixel,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: layers,
+                },
+            );
+            texture
+        }
+        let fallback = make_fallback(
+            &device,
+            &queue,
+            wgpu::TextureDimension::D2,
+            1,
+            "webgl incomplete",
+        );
+        let fallback_cube = make_fallback(
+            &device,
+            &queue,
+            wgpu::TextureDimension::D2,
+            6,
+            "webgl incomplete cube",
+        );
+        let fallback_3d = make_fallback(
+            &device,
+            &queue,
+            wgpu::TextureDimension::D3,
+            1,
+            "webgl incomplete 3d",
+        );
+        let fallback_array = make_fallback(
+            &device,
+            &queue,
+            wgpu::TextureDimension::D2,
+            1,
+            "webgl incomplete array",
         );
         let fallback_view = fallback.create_view(&wgpu::TextureViewDescriptor::default());
+        let fallback_cube_view = fallback_cube.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            ..Default::default()
+        });
+        let fallback_3d_view = fallback_3d.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D3),
+            ..Default::default()
+        });
+        let fallback_array_view = fallback_array.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
         let fallback_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("webgl incomplete sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -3267,11 +4366,17 @@ mod gpu {
             queue,
             depth_format,
             fallback_view,
+            fallback_cube_view,
+            fallback_3d_view,
+            fallback_array_view,
             fallback_sampler,
             clear_layout,
             clear_shader,
             clear_pipelines: Mutex::new(HashMap::new()),
             _fallback_texture: fallback,
+            _fallback_cube: fallback_cube,
+            _fallback_3d: fallback_3d,
+            _fallback_array: fallback_array,
         }))
     }
 
@@ -3690,6 +4795,10 @@ fn fs() -> @location(0) vec4<f32> {
         };
         let uniform_entries = write_uniforms(draw, &gpu, program_id, &linked)?;
         let sampler_entries = sampler_entries(draw, &gpu, &linked)?;
+        let mut samplers = Vec::new();
+        for entry in &sampler_entries {
+            samplers.push(cached_sampler(draw, &gpu, entry.filter));
+        }
         let pipeline = draw.gpu.pipelines.get(&key).expect("pipeline").clone();
         let vertex_wgsl = draw.gpu.modules[&program_id].vertex_wgsl.clone();
         let fragment_wgsl = draw.gpu.modules[&program_id].fragment_wgsl.clone();
@@ -3742,11 +4851,26 @@ fn fs() -> @location(0) vec4<f32> {
             }
             if has_group(&fragment_wgsl, 1) || has_group(&vertex_wgsl, 1) {
                 let layout = pipeline.get_bind_group_layout(1);
-                let entries = sampler_bind_entries(&gpu, &sampler_entries, &draw.gpu.textures);
+                let mut bind_entries = Vec::new();
+                for (index, entry) in sampler_entries.iter().enumerate() {
+                    let view = entry
+                        .view_id
+                        .and_then(|id| draw.gpu.textures.get(&id))
+                        .map(|texture| &texture.view)
+                        .unwrap_or_else(|| fallback_view(&gpu, entry.kind));
+                    bind_entries.push(wgpu::BindGroupEntry {
+                        binding: entry.binding_texture,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    });
+                    bind_entries.push(wgpu::BindGroupEntry {
+                        binding: entry.binding_sampler,
+                        resource: wgpu::BindingResource::Sampler(&samplers[index]),
+                    });
+                }
                 let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("webgl samplers"),
                     layout: &layout,
-                    entries: &entries,
+                    entries: &bind_entries,
                 });
                 pass.set_bind_group(1, &bind, &[]);
             }
@@ -4435,6 +5559,55 @@ fn fs() -> @location(0) vec4<f32> {
             gpu.queue.write_buffer(&buffer, 0, &bytes);
             entries.push((index as u32, uniform.name.clone()));
         }
+        for (block_index, block) in linked.uniform_blocks.iter().enumerate() {
+            if !group_binding(&wgsl, 0, block.wgpu_binding) {
+                continue;
+            }
+            let point = linked.block_bindings.get(block_index).copied().unwrap_or(0) as usize;
+            let slot = draw.ubo_bindings.get(point).cloned().unwrap_or_default();
+            let Some(buffer_id) = bound_id(&slot.object) else {
+                warn_once(
+                    "ubo-missing",
+                    "WebGL uniform block has no UNIFORM_BUFFER bound; the draw was rejected",
+                );
+                return Err(INVALID_OPERATION);
+            };
+            let Some(cpu) = draw.buffers.get(&buffer_id) else {
+                return Err(INVALID_OPERATION);
+            };
+            let start = slot.offset as usize;
+            let available = cpu.bytes.len().saturating_sub(start);
+            let take = if slot.size == 0 {
+                available
+            } else {
+                slot.size as usize
+            };
+            if start > cpu.bytes.len() || take > available {
+                return Err(INVALID_OPERATION);
+            }
+            let mut bytes = cpu.bytes[start..start + take].to_vec();
+            if bytes.len() < block.data_size as usize {
+                bytes.resize(block.data_size as usize, 0);
+            }
+            let size = (bytes.len().max(16) as u64).next_multiple_of(16);
+            let key = (program, format!("__block{}", block.wgpu_binding));
+            let buffer = if let Some(buffer) = draw.gpu.uniforms.get(&key)
+                && buffer.size() >= size
+            {
+                buffer.clone()
+            } else {
+                let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("webgl ubo"),
+                    size,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                draw.gpu.uniforms.insert(key.clone(), buffer.clone());
+                buffer
+            };
+            gpu.queue.write_buffer(&buffer, 0, &bytes);
+            entries.push((block.wgpu_binding, key.1));
+        }
         Ok(entries)
     }
 
@@ -4442,7 +5615,8 @@ fn fs() -> @location(0) vec4<f32> {
         binding_texture: u32,
         binding_sampler: u32,
         view_id: Option<u64>,
-        filter: (u32, u32, u32, u32),
+        filter: (u32, u32, u32, u32, u32),
+        kind: u32,
     }
 
     fn sampler_entries(
@@ -4457,14 +5631,7 @@ fn fs() -> @location(0) vec4<f32> {
         let wgsl = format!("{}{}", module.fragment_wgsl, module.vertex_wgsl);
         let mut entries = Vec::new();
         for (index, uniform) in linked.uniforms.iter().enumerate() {
-            if uniform.gl_type != SAMPLER_2D {
-                if is_sampler(uniform.gl_type) && group_binding(&wgsl, 1, (index as u32) * 2) {
-                    warn_once(
-                        "sampler",
-                        "WebGL sampler uniforms other than sampler2D are rejected on the wgpu compositor",
-                    );
-                    return Err(INVALID_OPERATION);
-                }
+            if !is_sampler(uniform.gl_type) {
                 continue;
             }
             let texture_binding = (index as u32) * 2;
@@ -4472,59 +5639,78 @@ fn fs() -> @location(0) vec4<f32> {
             if !group_binding(&wgsl, 1, texture_binding) {
                 continue;
             }
+            if !sampler_supported(uniform.gl_type) {
+                warn_once(
+                    "sampler",
+                    "WebGL shadow and integer sampler uniforms are rejected on the wgpu compositor",
+                );
+                return Err(INVALID_OPERATION);
+            }
             let unit = draw
                 .uniforms
                 .get(&(program, uniform.name.clone()))
                 .and_then(|stored| stored.sampler_units.first().copied())
                 .unwrap_or(0) as usize;
-            let texture_id = draw
-                .textures_bound
-                .get(unit)
-                .and_then(bound_id)
-                .filter(|id| {
-                    draw.textures.get(id).is_some_and(|texture| {
-                        texture.width > 0
-                            && texture.height > 0
-                            && (texture.mips_requested
-                                || matches!(texture.min_filter, NEAREST | LINEAR))
-                    })
-                });
+            let bind_target = sampler_texture_target(uniform.gl_type);
+            let unit_state = draw.units.get(unit).cloned().unwrap_or_default();
+            let bound = match bind_target {
+                TEXTURE_CUBE_MAP => &unit_state.cube,
+                TEXTURE_3D => &unit_state.tex_3d,
+                TEXTURE_2D_ARRAY => &unit_state.tex_2d_array,
+                _ => &unit_state.tex_2d,
+            };
+            let sampler_obj = bound_id(&unit_state.sampler)
+                .and_then(|id| draw.samplers.get(&id))
+                .cloned();
+            let texture_id = bound_id(bound).filter(|id| {
+                draw.textures.get(id).is_some_and(|texture| {
+                    texture_complete(texture, bind_target, sampler_obj.as_ref())
+                })
+            });
             if let Some(id) = texture_id {
                 upload_texture(draw, gpu, id)?;
-            } else if draw
-                .textures
-                .get(
-                    &draw
-                        .textures_bound
-                        .get(unit)
-                        .and_then(bound_id)
-                        .unwrap_or(0),
-                )
-                .is_some_and(|texture| {
-                    !matches!(texture.min_filter, NEAREST | LINEAR) && !texture.mips_requested
-                })
-            {
+            } else if bound_id(bound).is_some() {
                 warn_once(
                     "incomplete-texture",
-                    "WebGL sampled an incomplete mipmapped texture; the sample is (0,0,0,1)",
+                    "WebGL sampled an incomplete texture; the sample is (0,0,0,1)",
                 );
             }
-            let filter = texture_id
-                .and_then(|id| draw.textures.get(&id))
-                .map(|texture| {
+            let filter = sampler_obj
+                .map(|sampler| {
                     (
-                        texture.min_filter,
-                        texture.mag_filter,
-                        texture.wrap_s,
-                        texture.wrap_t,
+                        sampler.min_filter,
+                        sampler.mag_filter,
+                        sampler.wrap_s,
+                        sampler.wrap_t,
+                        sampler.wrap_r,
                     )
                 })
-                .unwrap_or((NEAREST, NEAREST, CLAMP_TO_EDGE, CLAMP_TO_EDGE));
+                .or_else(|| {
+                    texture_id
+                        .and_then(|id| draw.textures.get(&id))
+                        .map(|texture| {
+                            (
+                                texture.min_filter,
+                                texture.mag_filter,
+                                texture.wrap_s,
+                                texture.wrap_t,
+                                texture.wrap_r,
+                            )
+                        })
+                })
+                .unwrap_or((
+                    NEAREST,
+                    NEAREST,
+                    CLAMP_TO_EDGE,
+                    CLAMP_TO_EDGE,
+                    CLAMP_TO_EDGE,
+                ));
             entries.push(SamplerBind {
                 binding_texture: texture_binding,
                 binding_sampler: sampler_binding,
                 view_id: texture_id,
                 filter,
+                kind: bind_target,
             });
         }
         Ok(entries)
@@ -4532,13 +5718,13 @@ fn fs() -> @location(0) vec4<f32> {
 
     fn upload_texture(draw: &mut DrawState, gpu: &SharedGpu, id: u64) -> Result<(), u32> {
         let texture = draw.textures.get(&id).ok_or(INVALID_OPERATION)?;
+        let mip_count = (1 + texture.extra_mips.len() as u32).max(1);
         let key = (
+            texture.target,
             texture.width,
             texture.height,
-            texture.min_filter,
-            texture.mag_filter,
-            texture.wrap_s,
-            texture.wrap_t,
+            texture.depth,
+            mip_count,
         );
         let dirty = texture.gpu_dirty
             || draw
@@ -4549,77 +5735,108 @@ fn fs() -> @location(0) vec4<f32> {
         if !dirty {
             return Ok(());
         }
-        if matches!(
-            texture.min_filter,
-            NEAREST_MIPMAP_NEAREST
-                | LINEAR_MIPMAP_NEAREST
-                | NEAREST_MIPMAP_LINEAR
-                | LINEAR_MIPMAP_LINEAR
-        ) {
-            warn_once(
-                "mip-sample",
-                "WebGL mipmapped sampling uses level 0; mipmap chains are not built",
-            );
-        }
         let pixels = texture.pixels.clone();
-        let (width, height) = (texture.width.max(1), texture.height.max(1));
+        let extra_mips = texture.extra_mips.clone();
+        let target = texture.target;
+        let (width, height, depth) = (
+            texture.width.max(1),
+            texture.height.max(1),
+            texture.depth.max(1),
+        );
+        let (dimension, layers, view_dim) = match target {
+            TEXTURE_CUBE_MAP => (
+                wgpu::TextureDimension::D2,
+                6u32,
+                wgpu::TextureViewDimension::Cube,
+            ),
+            TEXTURE_3D => (
+                wgpu::TextureDimension::D3,
+                depth,
+                wgpu::TextureViewDimension::D3,
+            ),
+            TEXTURE_2D_ARRAY => (
+                wgpu::TextureDimension::D2,
+                depth,
+                wgpu::TextureViewDimension::D2Array,
+            ),
+            _ => (
+                wgpu::TextureDimension::D2,
+                1u32,
+                wgpu::TextureViewDimension::D2,
+            ),
+        };
+        let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        if target == TEXTURE_2D || target == 0 {
+            usage |= wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT;
+        }
         let gpu_texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("webgl texture"),
             size: wgpu::Extent3d {
                 width,
                 height,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: layers,
             },
-            mip_level_count: 1,
+            mip_level_count: mip_count,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage,
             view_formats: &[],
         });
-        let padded = padded_bytes(width);
-        let mut upload = vec![0u8; padded as usize * height as usize];
-        for row in 0..height as usize {
-            let src = row * width as usize * 4;
-            let dst = row * padded as usize;
-            let len = width as usize * 4;
-            if src + len <= pixels.len() {
-                upload[dst..dst + len].copy_from_slice(&pixels[src..src + len]);
+        let mut levels = vec![pixels];
+        levels.extend(extra_mips);
+        for (mip, level_pixels) in levels.iter().enumerate() {
+            let mip = mip as u32;
+            let (mip_w, mip_h) = mip_size(width, height, mip);
+            let mip_d = if target == TEXTURE_3D {
+                (depth >> mip).max(1)
+            } else {
+                layers
+            };
+            let padded = padded_bytes(mip_w);
+            let mut upload = vec![0u8; padded as usize * mip_h as usize * mip_d as usize];
+            let src_stride = mip_w as usize * 4;
+            for layer in 0..mip_d as usize {
+                for row in 0..mip_h as usize {
+                    let src = (layer * mip_h as usize + row) * src_stride;
+                    let dst = (layer * mip_h as usize + row) * padded as usize;
+                    if src + src_stride <= level_pixels.len() {
+                        upload[dst..dst + src_stride]
+                            .copy_from_slice(&level_pixels[src..src + src_stride]);
+                    }
+                }
             }
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &gpu_texture,
+                    mip_level: mip,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &upload,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(mip_h),
+                },
+                wgpu::Extent3d {
+                    width: mip_w,
+                    height: mip_h,
+                    depth_or_array_layers: mip_d,
+                },
+            );
         }
-        gpu.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &gpu_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &upload,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        let view = gpu_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = gpu
-            .device
-            .create_sampler(&sampler_desc(key.2, key.3, key.4, key.5));
+        let view = gpu_texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(view_dim),
+            ..Default::default()
+        });
         draw.gpu.textures.insert(
             id,
             GpuTexture {
                 texture: gpu_texture,
                 view,
-                sampler,
                 key,
+                kind: target,
             },
         );
         if let Some(texture) = draw.textures.get_mut(&id) {
@@ -4633,11 +5850,13 @@ fn fs() -> @location(0) vec4<f32> {
         mag: u32,
         wrap_s: u32,
         wrap_t: u32,
+        wrap_r: u32,
     ) -> wgpu::SamplerDescriptor<'static> {
         wgpu::SamplerDescriptor {
             label: Some("webgl sampler"),
             address_mode_u: address(wrap_s),
             address_mode_v: address(wrap_t),
+            address_mode_w: address(wrap_r),
             mag_filter: if mag == LINEAR {
                 wgpu::FilterMode::Linear
             } else {
@@ -4648,9 +5867,34 @@ fn fs() -> @location(0) vec4<f32> {
             } else {
                 wgpu::FilterMode::Nearest
             },
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            mipmap_filter: if matches!(min, NEAREST_MIPMAP_LINEAR | LINEAR_MIPMAP_LINEAR) {
+                wgpu::MipmapFilterMode::Linear
+            } else {
+                wgpu::MipmapFilterMode::Nearest
+            },
             ..Default::default()
         }
+    }
+
+    fn cached_sampler(
+        draw: &mut DrawState,
+        gpu: &SharedGpu,
+        filter: (u32, u32, u32, u32, u32),
+    ) -> wgpu::Sampler {
+        let mip = if matches!(filter.0, NEAREST_MIPMAP_LINEAR | LINEAR_MIPMAP_LINEAR) {
+            1
+        } else {
+            0
+        };
+        let key = (filter.0, filter.1, filter.2, filter.3, filter.4, mip);
+        if let Some(sampler) = draw.gpu.samplers.get(&key) {
+            return sampler.clone();
+        }
+        let sampler = gpu.device.create_sampler(&sampler_desc(
+            filter.0, filter.1, filter.2, filter.3, filter.4,
+        ));
+        draw.gpu.samplers.insert(key, sampler.clone());
+        sampler
     }
 
     fn address(mode: u32) -> wgpu::AddressMode {
@@ -4678,30 +5922,13 @@ fn fs() -> @location(0) vec4<f32> {
             .collect()
     }
 
-    fn sampler_bind_entries<'a>(
-        gpu: &'a SharedGpu,
-        entries: &'a [SamplerBind],
-        draw_views: &'a HashMap<u64, GpuTexture>,
-    ) -> Vec<wgpu::BindGroupEntry<'a>> {
-        let mut out = Vec::new();
-        for entry in entries {
-            let (view, sampler) = if let Some(id) = entry.view_id.and_then(|id| draw_views.get(&id))
-            {
-                (&id.view, &id.sampler)
-            } else {
-                (&gpu.fallback_view, &gpu.fallback_sampler)
-            };
-            let _ = entry.filter;
-            out.push(wgpu::BindGroupEntry {
-                binding: entry.binding_texture,
-                resource: wgpu::BindingResource::TextureView(view),
-            });
-            out.push(wgpu::BindGroupEntry {
-                binding: entry.binding_sampler,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            });
+    fn fallback_view(gpu: &SharedGpu, kind: u32) -> &wgpu::TextureView {
+        match kind {
+            TEXTURE_CUBE_MAP => &gpu.fallback_cube_view,
+            TEXTURE_3D => &gpu.fallback_3d_view,
+            TEXTURE_2D_ARRAY => &gpu.fallback_array_view,
+            _ => &gpu.fallback_view,
         }
-        out
     }
 
     fn group_binding(wgsl: &str, group: u32, binding: u32) -> bool {
@@ -5821,6 +7048,515 @@ mod tests {
             vec![c(&gl, "TRIANGLES"), num(0.0), num(3.0)],
         );
         expect_near(pixel(&read(&gl, 8, 8), 4, 4, 8), [0, 128, 128, 191], 12);
+    }
+
+    #[test]
+    fn uniform_block_sampler_sync_and_mipmap_state() {
+        let gl = context(4.0, 4.0, true);
+        let vs = "#version 300 es\nin vec2 a_position;\nvoid main(){ gl_Position = vec4(a_position, 0.0, 1.0); }\n";
+        let fs = "#version 300 es\nprecision mediump float;\nlayout(std140) uniform Colors { vec4 u_color; };\nout vec4 fragColor;\nvoid main(){ fragColor = u_color; }\n";
+        let program = link_program(&gl, vs, fs);
+        assert_eq!(
+            call(
+                &gl,
+                "getProgramParameter",
+                vec![program.clone(), c(&gl, "ACTIVE_UNIFORM_BLOCKS")]
+            )
+            .to_number(),
+            1.0
+        );
+        let index = call(
+            &gl,
+            "getUniformBlockIndex",
+            vec![program.clone(), Value::string("Colors")],
+        );
+        assert_eq!(index.to_number(), 0.0);
+        assert_eq!(
+            call(
+                &gl,
+                "getActiveUniformBlockName",
+                vec![program.clone(), index.clone()]
+            )
+            .to_js_string(),
+            "Colors"
+        );
+        assert_eq!(
+            call(
+                &gl,
+                "getActiveUniformBlockParameter",
+                vec![
+                    program.clone(),
+                    index.clone(),
+                    c(&gl, "UNIFORM_BLOCK_DATA_SIZE")
+                ]
+            )
+            .to_number(),
+            16.0
+        );
+        call(
+            &gl,
+            "uniformBlockBinding",
+            vec![program.clone(), index, num(1.0)],
+        );
+        let ubo = call(&gl, "createBuffer", vec![]);
+        call(
+            &gl,
+            "bindBuffer",
+            vec![c(&gl, "UNIFORM_BUFFER"), ubo.clone()],
+        );
+        call(
+            &gl,
+            "bufferData",
+            vec![
+                c(&gl, "UNIFORM_BUFFER"),
+                f32s(&[1.0, 0.0, 0.0, 1.0]),
+                c(&gl, "STATIC_DRAW"),
+            ],
+        );
+        call(
+            &gl,
+            "bindBufferBase",
+            vec![c(&gl, "UNIFORM_BUFFER"), num(1.0), ubo],
+        );
+        assert!(
+            call(
+                &gl,
+                "getIndexedParameter",
+                vec![c(&gl, "UNIFORM_BUFFER_BINDING"), num(1.0)]
+            )
+            .is_object()
+        );
+
+        let texture = call(&gl, "createTexture", vec![]);
+        call(&gl, "bindTexture", vec![c(&gl, "TEXTURE_2D"), texture]);
+        call(
+            &gl,
+            "texImage2D",
+            vec![
+                c(&gl, "TEXTURE_2D"),
+                num(0.0),
+                c(&gl, "RGBA"),
+                num(2.0),
+                num(2.0),
+                num(0.0),
+                c(&gl, "RGBA"),
+                c(&gl, "UNSIGNED_BYTE"),
+                u8s(&[
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+                ]),
+            ],
+        );
+        call(&gl, "generateMipmap", vec![c(&gl, "TEXTURE_2D")]);
+        assert_eq!(error(&gl), 0.0);
+        let sampler = call(&gl, "createSampler", vec![]);
+        call(
+            &gl,
+            "samplerParameteri",
+            vec![
+                sampler.clone(),
+                c(&gl, "TEXTURE_MIN_FILTER"),
+                c(&gl, "NEAREST"),
+            ],
+        );
+        call(&gl, "bindSampler", vec![num(0.0), sampler.clone()]);
+        assert!(call(&gl, "isSampler", vec![sampler]).to_bool());
+
+        let sync = call(
+            &gl,
+            "fenceSync",
+            vec![c(&gl, "SYNC_GPU_COMMANDS_COMPLETE"), num(0.0)],
+        );
+        assert!(call(&gl, "isSync", vec![sync.clone()]).to_bool());
+        let wait = call(
+            &gl,
+            "clientWaitSync",
+            vec![sync.clone(), num(0.0), num(0.0)],
+        );
+        assert!(
+            wait.to_number() == c(&gl, "ALREADY_SIGNALED").to_number()
+                || wait.to_number() == c(&gl, "CONDITION_SATISFIED").to_number()
+        );
+        assert_eq!(
+            call(&gl, "getSyncParameter", vec![sync, c(&gl, "SYNC_STATUS")]).to_number(),
+            c(&gl, "SIGNALED").to_number()
+        );
+        call(&gl, "beginTransformFeedback", vec![c(&gl, "TRIANGLES")]);
+        assert_eq!(error(&gl), c(&gl, "INVALID_OPERATION").to_number());
+    }
+
+    #[test]
+    fn gpu_ubo_mipmap_cube_3d_and_sampler_write_pixels() {
+        if !gpu_tests_enabled() {
+            return;
+        }
+        let gl = context(4.0, 4.0, true);
+        let quad = |gl: &Value| {
+            let buffer = call(gl, "createBuffer", vec![]);
+            call(gl, "bindBuffer", vec![c(gl, "ARRAY_BUFFER"), buffer]);
+            call(
+                gl,
+                "bufferData",
+                vec![
+                    c(gl, "ARRAY_BUFFER"),
+                    f32s(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]),
+                    c(gl, "STATIC_DRAW"),
+                ],
+            );
+            call(gl, "enableVertexAttribArray", vec![num(0.0)]);
+            call(
+                gl,
+                "vertexAttribPointer",
+                vec![
+                    num(0.0),
+                    num(2.0),
+                    c(gl, "FLOAT"),
+                    Value::Bool(false),
+                    num(0.0),
+                    num(0.0),
+                ],
+            );
+        };
+
+        let ubo_program = link_program(
+            &gl,
+            "#version 300 es\nin vec2 a_position;\nvoid main(){ gl_Position = vec4(a_position, 0.0, 1.0); }\n",
+            "#version 300 es\nprecision mediump float;\nlayout(std140) uniform Colors { vec4 u_color; };\nout vec4 fragColor;\nvoid main(){ fragColor = u_color; }\n",
+        );
+        let block = call(
+            &gl,
+            "getUniformBlockIndex",
+            vec![ubo_program.clone(), Value::string("Colors")],
+        );
+        call(
+            &gl,
+            "uniformBlockBinding",
+            vec![ubo_program, block, num(0.0)],
+        );
+        let ubo = call(&gl, "createBuffer", vec![]);
+        call(
+            &gl,
+            "bindBuffer",
+            vec![c(&gl, "UNIFORM_BUFFER"), ubo.clone()],
+        );
+        call(
+            &gl,
+            "bufferData",
+            vec![
+                c(&gl, "UNIFORM_BUFFER"),
+                f32s(&[0.0, 1.0, 0.0, 1.0]),
+                c(&gl, "STATIC_DRAW"),
+            ],
+        );
+        call(
+            &gl,
+            "bindBufferBase",
+            vec![c(&gl, "UNIFORM_BUFFER"), num(0.0), ubo],
+        );
+        quad(&gl);
+        call(
+            &gl,
+            "clearColor",
+            vec![num(0.0), num(0.0), num(0.0), num(1.0)],
+        );
+        call(&gl, "clear", vec![c(&gl, "COLOR_BUFFER_BIT")]);
+        call(
+            &gl,
+            "drawArrays",
+            vec![c(&gl, "TRIANGLES"), num(0.0), num(3.0)],
+        );
+        expect_near(pixel(&read(&gl, 4, 4), 1, 1, 4), [0, 255, 0, 255], 8);
+
+        let mip_program = link_program(
+            &gl,
+            "#version 300 es\nin vec2 a_position;\nout vec2 v_uv;\nvoid main(){ v_uv = a_position * 0.5 + 0.5; gl_Position = vec4(a_position, 0.0, 1.0); }\n",
+            "#version 300 es\nprecision mediump float;\nuniform sampler2D u_tex;\nin vec2 v_uv;\nout vec4 fragColor;\nvoid main(){ fragColor = textureLod(u_tex, v_uv, 1.0); }\n",
+        );
+        let texture = call(&gl, "createTexture", vec![]);
+        call(&gl, "bindTexture", vec![c(&gl, "TEXTURE_2D"), texture]);
+        call(
+            &gl,
+            "texParameteri",
+            vec![
+                c(&gl, "TEXTURE_2D"),
+                c(&gl, "TEXTURE_MIN_FILTER"),
+                c(&gl, "NEAREST_MIPMAP_NEAREST"),
+            ],
+        );
+        call(
+            &gl,
+            "texParameteri",
+            vec![
+                c(&gl, "TEXTURE_2D"),
+                c(&gl, "TEXTURE_MAG_FILTER"),
+                c(&gl, "NEAREST"),
+            ],
+        );
+        call(
+            &gl,
+            "texImage2D",
+            vec![
+                c(&gl, "TEXTURE_2D"),
+                num(0.0),
+                c(&gl, "RGBA"),
+                num(2.0),
+                num(2.0),
+                num(0.0),
+                c(&gl, "RGBA"),
+                c(&gl, "UNSIGNED_BYTE"),
+                u8s(&[
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+                ]),
+            ],
+        );
+        call(&gl, "generateMipmap", vec![c(&gl, "TEXTURE_2D")]);
+        let loc = call(
+            &gl,
+            "getUniformLocation",
+            vec![mip_program, Value::string("u_tex")],
+        );
+        call(&gl, "uniform1i", vec![loc, num(0.0)]);
+        call(
+            &gl,
+            "drawArrays",
+            vec![c(&gl, "TRIANGLES"), num(0.0), num(3.0)],
+        );
+        expect_near(pixel(&read(&gl, 4, 4), 1, 1, 4), [127, 127, 63, 255], 20);
+
+        let cube_program = link_program(
+            &gl,
+            "#version 300 es\nin vec2 a_position;\nvoid main(){ gl_Position = vec4(a_position, 0.0, 1.0); }\n",
+            "#version 300 es\nprecision mediump float;\nuniform samplerCube u_tex;\nout vec4 fragColor;\nvoid main(){ fragColor = texture(u_tex, vec3(0.0, 0.0, 1.0)); }\n",
+        );
+        let cube = call(&gl, "createTexture", vec![]);
+        call(&gl, "bindTexture", vec![c(&gl, "TEXTURE_CUBE_MAP"), cube]);
+        call(
+            &gl,
+            "texParameteri",
+            vec![
+                c(&gl, "TEXTURE_CUBE_MAP"),
+                c(&gl, "TEXTURE_MIN_FILTER"),
+                c(&gl, "NEAREST"),
+            ],
+        );
+        call(
+            &gl,
+            "texParameteri",
+            vec![
+                c(&gl, "TEXTURE_CUBE_MAP"),
+                c(&gl, "TEXTURE_MAG_FILTER"),
+                c(&gl, "NEAREST"),
+            ],
+        );
+        let faces = [
+            ("TEXTURE_CUBE_MAP_POSITIVE_X", [255u8, 0, 0, 255]),
+            ("TEXTURE_CUBE_MAP_NEGATIVE_X", [0, 255, 0, 255]),
+            ("TEXTURE_CUBE_MAP_POSITIVE_Y", [0, 0, 255, 255]),
+            ("TEXTURE_CUBE_MAP_NEGATIVE_Y", [255, 255, 0, 255]),
+            ("TEXTURE_CUBE_MAP_POSITIVE_Z", [0, 255, 255, 255]),
+            ("TEXTURE_CUBE_MAP_NEGATIVE_Z", [255, 0, 255, 255]),
+        ];
+        for (face, color) in faces {
+            call(
+                &gl,
+                "texImage2D",
+                vec![
+                    c(&gl, face),
+                    num(0.0),
+                    c(&gl, "RGBA"),
+                    num(1.0),
+                    num(1.0),
+                    num(0.0),
+                    c(&gl, "RGBA"),
+                    c(&gl, "UNSIGNED_BYTE"),
+                    u8s(&color),
+                ],
+            );
+        }
+        let cube_loc = call(
+            &gl,
+            "getUniformLocation",
+            vec![cube_program, Value::string("u_tex")],
+        );
+        call(&gl, "uniform1i", vec![cube_loc, num(0.0)]);
+        call(
+            &gl,
+            "drawArrays",
+            vec![c(&gl, "TRIANGLES"), num(0.0), num(3.0)],
+        );
+        expect_near(pixel(&read(&gl, 4, 4), 1, 1, 4), [0, 255, 255, 255], 8);
+
+        let array_program = link_program(
+            &gl,
+            "#version 300 es\nin vec2 a_position;\nvoid main(){ gl_Position = vec4(a_position, 0.0, 1.0); }\n",
+            "#version 300 es\nprecision mediump float;\nuniform sampler2DArray u_tex;\nout vec4 fragColor;\nvoid main(){ fragColor = texture(u_tex, vec3(0.5, 0.5, 1.0)); }\n",
+        );
+        let array = call(&gl, "createTexture", vec![]);
+        call(&gl, "bindTexture", vec![c(&gl, "TEXTURE_2D_ARRAY"), array]);
+        call(
+            &gl,
+            "texParameteri",
+            vec![
+                c(&gl, "TEXTURE_2D_ARRAY"),
+                c(&gl, "TEXTURE_MIN_FILTER"),
+                c(&gl, "NEAREST"),
+            ],
+        );
+        call(
+            &gl,
+            "texParameteri",
+            vec![
+                c(&gl, "TEXTURE_2D_ARRAY"),
+                c(&gl, "TEXTURE_MAG_FILTER"),
+                c(&gl, "NEAREST"),
+            ],
+        );
+        call(
+            &gl,
+            "texImage3D",
+            vec![
+                c(&gl, "TEXTURE_2D_ARRAY"),
+                num(0.0),
+                c(&gl, "RGBA"),
+                num(1.0),
+                num(1.0),
+                num(2.0),
+                num(0.0),
+                c(&gl, "RGBA"),
+                c(&gl, "UNSIGNED_BYTE"),
+                u8s(&[255, 0, 0, 255, 0, 0, 255, 255]),
+            ],
+        );
+        let array_loc = call(
+            &gl,
+            "getUniformLocation",
+            vec![array_program, Value::string("u_tex")],
+        );
+        call(&gl, "uniform1i", vec![array_loc, num(0.0)]);
+        call(
+            &gl,
+            "drawArrays",
+            vec![c(&gl, "TRIANGLES"), num(0.0), num(3.0)],
+        );
+        expect_near(pixel(&read(&gl, 4, 4), 1, 1, 4), [0, 0, 255, 255], 8);
+
+        let vol_program = link_program(
+            &gl,
+            "#version 300 es\nin vec2 a_position;\nvoid main(){ gl_Position = vec4(a_position, 0.0, 1.0); }\n",
+            "#version 300 es\nprecision mediump float;\nuniform sampler3D u_tex;\nout vec4 fragColor;\nvoid main(){ fragColor = texture(u_tex, vec3(0.5)); }\n",
+        );
+        let volume = call(&gl, "createTexture", vec![]);
+        call(&gl, "bindTexture", vec![c(&gl, "TEXTURE_3D"), volume]);
+        call(
+            &gl,
+            "texParameteri",
+            vec![
+                c(&gl, "TEXTURE_3D"),
+                c(&gl, "TEXTURE_MIN_FILTER"),
+                c(&gl, "NEAREST"),
+            ],
+        );
+        call(
+            &gl,
+            "texParameteri",
+            vec![
+                c(&gl, "TEXTURE_3D"),
+                c(&gl, "TEXTURE_MAG_FILTER"),
+                c(&gl, "NEAREST"),
+            ],
+        );
+        call(
+            &gl,
+            "texImage3D",
+            vec![
+                c(&gl, "TEXTURE_3D"),
+                num(0.0),
+                c(&gl, "RGBA"),
+                num(1.0),
+                num(1.0),
+                num(1.0),
+                num(0.0),
+                c(&gl, "RGBA"),
+                c(&gl, "UNSIGNED_BYTE"),
+                u8s(&[255, 0, 255, 255]),
+            ],
+        );
+        let vol_loc = call(
+            &gl,
+            "getUniformLocation",
+            vec![vol_program, Value::string("u_tex")],
+        );
+        call(&gl, "uniform1i", vec![vol_loc, num(0.0)]);
+        call(
+            &gl,
+            "drawArrays",
+            vec![c(&gl, "TRIANGLES"), num(0.0), num(3.0)],
+        );
+        expect_near(pixel(&read(&gl, 4, 4), 1, 1, 4), [255, 0, 255, 255], 8);
+
+        let sampler = call(&gl, "createSampler", vec![]);
+        call(
+            &gl,
+            "samplerParameteri",
+            vec![
+                sampler.clone(),
+                c(&gl, "TEXTURE_MIN_FILTER"),
+                c(&gl, "NEAREST"),
+            ],
+        );
+        call(
+            &gl,
+            "samplerParameteri",
+            vec![
+                sampler.clone(),
+                c(&gl, "TEXTURE_MAG_FILTER"),
+                c(&gl, "NEAREST"),
+            ],
+        );
+        call(&gl, "bindSampler", vec![num(0.0), sampler]);
+        let sampled = link_program(
+            &gl,
+            "#version 300 es\nin vec2 a_position;\nout vec2 v_uv;\nvoid main(){ v_uv = vec2(0.5); gl_Position = vec4(a_position, 0.0, 1.0); }\n",
+            "#version 300 es\nprecision mediump float;\nuniform sampler2D u_tex;\nin vec2 v_uv;\nout vec4 fragColor;\nvoid main(){ fragColor = texture(u_tex, v_uv); }\n",
+        );
+        let tex2 = call(&gl, "createTexture", vec![]);
+        call(&gl, "bindTexture", vec![c(&gl, "TEXTURE_2D"), tex2]);
+        call(
+            &gl,
+            "texParameteri",
+            vec![
+                c(&gl, "TEXTURE_2D"),
+                c(&gl, "TEXTURE_MIN_FILTER"),
+                c(&gl, "LINEAR"),
+            ],
+        );
+        call(
+            &gl,
+            "texImage2D",
+            vec![
+                c(&gl, "TEXTURE_2D"),
+                num(0.0),
+                c(&gl, "RGBA"),
+                num(1.0),
+                num(1.0),
+                num(0.0),
+                c(&gl, "RGBA"),
+                c(&gl, "UNSIGNED_BYTE"),
+                u8s(&[10, 20, 30, 255]),
+            ],
+        );
+        let sampled_loc = call(
+            &gl,
+            "getUniformLocation",
+            vec![sampled, Value::string("u_tex")],
+        );
+        call(&gl, "uniform1i", vec![sampled_loc, num(0.0)]);
+        call(
+            &gl,
+            "drawArrays",
+            vec![c(&gl, "TRIANGLES"), num(0.0), num(3.0)],
+        );
+        expect_near(pixel(&read(&gl, 4, 4), 1, 1, 4), [10, 20, 30, 255], 2);
+        assert_eq!(error(&gl), 0.0);
     }
 
     #[test]

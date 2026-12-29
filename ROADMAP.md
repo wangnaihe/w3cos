@@ -346,10 +346,15 @@ suite is red.
   Linked GLSL 450 is lowered to WGSL with naga. Pipelines are cached by
   program generation and draw state. With no adapter, draw and
   `readPixels` return `INVALID_OPERATION` and leave the destination
-  untouched. Transform feedback, uniform blocks, queries, sync, 3D and
-  compressed textures, and non-`sampler2D` samplers are rejected.
-- [ ] WebGL uniform-block introspection, unused-uniform elimination,
-  mipmap generation, `copyTexImage2D`, and extension objects.
+  untouched. Uniform buffer objects (`getUniformBlockIndex` /
+  `uniformBlockBinding` / `bindBufferBase`/`Range`, std140), `generateMipmap`,
+  cube/3D/2D-array textures, `WebGLSampler`, and `fenceSync`/`clientWaitSync`
+  execute on wgpu when an adapter is available. Transform feedback, queries,
+  and compressed textures are rejected.
+- [x] WebGL uniform-block introspection, `generateMipmap`, cube/3D/2D-array
+  textures, `WebGLSampler`, and sync objects on the wgpu compositor.
+- [ ] WebGL unused-uniform elimination, `copyTexImage2D`, compressed
+  textures, queries, transform feedback, and extension objects.
 - [x] Brand the host-backed Web Bluetooth device/GATT server/service/
   characteristic graph with all Chrome identities, capability records,
   descriptor and notification facades, plus standard `BluetoothUUID`
