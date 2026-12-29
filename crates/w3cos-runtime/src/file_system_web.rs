@@ -662,17 +662,21 @@ fn observer_value(callback: Value) -> Value {
 }
 
 fn quota_exceeded(path: &Path, len: usize) -> Option<Value> {
-    let quota = NATIVE_QUOTA.with(Cell::get)?;
-    let root = NATIVE_ROOT.with(|slot| slot.borrow().clone())?;
-    if !path.starts_with(&root) {
-        return None;
+    if let (Some(quota), Some(root)) = (
+        NATIVE_QUOTA.with(Cell::get),
+        NATIVE_ROOT.with(|slot| slot.borrow().clone()),
+    ) {
+        if path.starts_with(&root) && len as u64 > quota {
+            return Some(error(
+                "QuotaExceededError",
+                "the write exceeds the granted native file-system quota",
+            ));
+        }
     }
-    (len as u64 > quota).then(|| {
-        error(
-            "QuotaExceededError",
-            "the write exceeds the granted native file-system quota",
-        )
-    })
+    match crate::storage_buckets::check_write(path, len as u64) {
+        Ok(()) => None,
+        Err(error) => Some(self::error(error.name(), error.message())),
+    }
 }
 
 pub fn set_native_directory(path: Option<PathBuf>) {
@@ -1144,6 +1148,11 @@ pub fn show_save_file_picker(options: Value) -> Value {
 pub fn opfs_root_value() -> Result<Value, Value> {
     warning();
     let path = opfs_root_path();
+    directory_handle_at(path)
+}
+
+/// Directory handle rooted at `path`. Create failure is `NotAllowedError`.
+pub(crate) fn directory_handle_at(path: PathBuf) -> Result<Value, Value> {
     std::fs::create_dir_all(&path)
         .map(|_| directory_value(path))
         .map_err(|err| error("NotAllowedError", &err.to_string()))
