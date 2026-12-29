@@ -272,6 +272,11 @@ pub(crate) fn active_document_url_if_set() -> Option<String> {
     ACTIVE_URL.with(|url| url.borrow().clone())
 }
 
+/// Path of the persistent cookie file, if the embedder bound one.
+pub(crate) fn persistence_path() -> Option<PathBuf> {
+    PERSISTENCE_CONFIG.with(|slot| slot.borrow().as_ref().map(|config| config.path.clone()))
+}
+
 /// Binds persistent cookies to an embedder-owned data directory and loads the
 /// current jar. Session cookies are intentionally not serialized.
 pub fn set_persistence_dir(directory: PathBuf) -> std::io::Result<()> {

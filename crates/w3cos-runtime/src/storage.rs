@@ -58,6 +58,17 @@ pub fn set_base_dir(dir: PathBuf) {
     *guard = Some(WebStorage::new(Some(dir.join("local.json"))));
 }
 
+/// Path of the persistent `localStorage` JSON file.
+///
+/// This does not create the file or initialize the in-memory store.
+pub fn persist_path() -> PathBuf {
+    STORAGE
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().and_then(|storage| storage.path.clone()))
+        .unwrap_or_else(storage_path)
+}
+
 fn with_storage<F, R>(f: F) -> R
 where
     F: FnOnce(&mut WebStorage) -> R,
