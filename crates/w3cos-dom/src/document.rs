@@ -1081,6 +1081,14 @@ pub struct Document {
     style_for_memo: RefCell<StyleForMemo>,
     matched_properties_cache: RefCell<MatchedPropertiesCache>,
     style_write_epoch: u64,
+    /// Bumped whenever an element's inline declaration block can change: an
+    /// inline style write, a cloned subtree's copied declarations, or a
+    /// builder that installs a declared style. Node allocation alone installs
+    /// the UA declaration and does not bump it. Used to memoize
+    /// Document::any_inline_animation.
+    inline_style_epoch: Cell<u64>,
+    /// (serial, inline_style_epoch, any inline animation) memo.
+    inline_animation_memo: Cell<Option<(u64, u64, bool)>>,
     /// MatchedPropertiesCache epoch. Inline declarations are part of the MPC
     /// key, so an inline edit never makes an entry wrong; edits that change
     /// what descendants inherit still flush it so stale parent slots do not
@@ -1275,6 +1283,34 @@ impl DoubleEndedIterator for ChildIds<'_> {
 }
 
 impl Document {
+    fn note_inline_style_change(&self) {
+        self.inline_style_epoch
+            .set(self.inline_style_epoch.get().wrapping_add(1));
+    }
+
+    /// Whether any element's own inline style declares an animation property.
+    /// Memoized until an inline declaration block can change, so text edits
+    /// and plain node allocation keep the memo valid.
+    pub fn any_inline_animation(&self) -> bool {
+        let key = (self.serial, self.inline_style_epoch.get());
+        if let Some((serial, epoch, any)) = self.inline_animation_memo.get()
+            && (serial, epoch) == key
+        {
+            return any;
+        }
+        let any = self.styles.iter().any(|style| {
+            style.inner.animation().is_some()
+                || style.inline_declarations.iter().any(|(property, _)| {
+                    property
+                        .trim()
+                        .to_ascii_lowercase()
+                        .starts_with("animation")
+                })
+        });
+        self.inline_animation_memo.set(Some((key.0, key.1, any)));
+        any
+    }
+
     /// The element's own inline style sets a transition.
     pub fn inline_declares_transition(&self, id: NodeId) -> bool {
         self.styles.get(id.0 as usize).is_some_and(|style| {
@@ -1400,6 +1436,8 @@ impl Document {
             style_for_memo: RefCell::new(StyleForMemo::default()),
             matched_properties_cache: RefCell::new(MatchedPropertiesCache::default()),
             style_write_epoch: 0,
+            inline_style_epoch: Cell::new(0),
+            inline_animation_memo: Cell::new(None),
             mpc_epoch: 0,
             selector_context_cache: RefCell::new(SelectorContextCache {
                 style_clock: 0,
@@ -1809,6 +1847,7 @@ impl Document {
         let source_style = Arc::clone(&self.styles[source.0 as usize]);
         let new_id = self.alloc_node(new_node);
         self.styles[new_id.0 as usize] = source_style;
+        self.note_inline_style_change();
 
         if deep {
             let child_ids = self.children_ids(source);
@@ -2210,6 +2249,7 @@ impl Document {
         let tag_atom = resolve_name_atom(tag, tag_atom);
         let element = self.alloc_node(DomNode::new_element_atom(NodeId(0), tag_atom));
         self.styles[element.0 as usize] = style;
+        self.note_inline_style_change();
         if !text.is_empty() {
             let text_id = self.alloc_node(DomNode::new_text(NodeId(0), text));
             self.link_fresh_child(element, text_id);
@@ -2275,6 +2315,7 @@ impl Document {
         let tag_atom = resolve_name_atom(tag, tag_atom);
         let element = self.alloc_node(DomNode::new_element_atom(NodeId(0), tag_atom));
         self.styles[element.0 as usize] = style;
+        self.note_inline_style_change();
         if !text.is_empty() {
             let text_id = self.alloc_node(DomNode::new_text(NodeId(0), text));
             self.link_fresh_child(element, text_id);
@@ -2803,6 +2844,7 @@ impl Document {
     }
 
     pub fn get_style_mut(&mut self, id: NodeId) -> &mut CSSStyleDeclaration {
+        self.note_inline_style_change();
         self.style_write_epoch = self.style_write_epoch.wrapping_add(1);
         self.mpc_epoch = self.mpc_epoch.wrapping_add(1);
         Arc::make_mut(&mut self.styles[id.0 as usize])
@@ -2816,6 +2858,7 @@ impl Document {
         id: NodeId,
         property: &str,
     ) -> &mut CSSStyleDeclaration {
+        self.note_inline_style_change();
         self.style_write_epoch = self.style_write_epoch.wrapping_add(1);
         if !is_known_non_inherited_property(property) {
             self.mpc_epoch = self.mpc_epoch.wrapping_add(1);
