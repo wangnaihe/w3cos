@@ -15,6 +15,8 @@
 //! desktop `speechSynthesis` (or empty voices / `synthesis-unavailable`),
 //! Compute Pressure live CPU telemetry (or the host-injection path when
 //! this platform has no `/proc` / host_statistics / GetSystemTimes source),
+//! Network Information live connection type (or the static snapshot when
+//! this platform has no `/sys/class/net` / getifaddrs / GetIfEntry source),
 //! a TCP echo, a WebNN add, and Gamepad enumeration through the
 //! desktop adapter (or the host snapshot path).
 //! Rasterizes with the CPU renderer.
@@ -114,6 +116,33 @@ fn speech_synthesis_probe() -> (String, bool) {
         ),
         true,
     )
+}
+
+fn network_information_probe() -> (String, bool) {
+    w3cos_runtime::network_information_web::reset_realm();
+    let connection = w3cos_runtime::network_information_web::network_information_value();
+    for _ in 0..20 {
+        jsdom::drain_microtasks();
+        let kind = connection.get_property("type").to_js_string();
+        if kind != "unknown" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let backend = w3cos_runtime::network_information_web::platform_backend_name();
+    let kind = connection.get_property("type").to_js_string();
+    let downlink_max = connection.get_property("downlinkMax").to_number();
+    w3cos_runtime::network_information_web::reset_realm();
+    let valid = matches!(
+        kind.as_str(),
+        "bluetooth" | "cellular" | "ethernet" | "none" | "wifi" | "wimax" | "other" | "unknown"
+    );
+    let max = if downlink_max.is_infinite() {
+        "inf".to_string()
+    } else {
+        downlink_max.to_string()
+    };
+    (format!("{backend} {kind} max {max}"), valid)
 }
 
 fn pressure_probe() -> (String, bool) {
@@ -658,6 +687,7 @@ fn main() {
     let hid = device_probe("hid");
     let usb = device_probe("usb");
     let pressure = pressure_probe();
+    let netinfo = network_information_probe();
 
     dom::set_style_property(dom::body_id(), "margin", "0");
     dom::set_style_property(dom::body_id(), "background", "#101418");
@@ -713,6 +743,7 @@ fn main() {
     };
     row("battery", &battery_text, battery_ok);
     row("cpu pressure", &pressure.0, pressure.1);
+    row("netinfo", &netinfo.0, netinfo.1);
     let shortcut_text = format!("hits {}", hits.borrow());
     row("shortcut", &shortcut_text, *hits.borrow() == 1);
     let tray_text = match &tray {

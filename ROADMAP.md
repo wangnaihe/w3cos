@@ -532,6 +532,13 @@ precede ecosystem breadth or migration tooling.
   aliases and `NetworkInformation`) as an EventTarget-compatible static
   snapshot. Live connection type, quality sampling and change delivery remain
   pending on a host adapter and emit a warning.
+- [x] Sample desktop Network Information from Linux `/sys/class/net` and the
+  default route, macOS `getifaddrs` / routing `sysctl`, and Windows
+  `GetBestInterface` / `GetIfEntry`. Report live `type` and `downlinkMax`
+  when the platform exposes them; do not invent `downlink`, `rtt`, or
+  `effectiveType`. Missing sources keep the static snapshot and warning.
+  Unit tests stay on host injection unless
+  `W3COS_NETWORK_INFORMATION_DEVICE_TESTS=1`.
 - [x] Expose the Storage Manager API (`navigator.storage`, `StorageManager`)
   with Promise-shaped estimates and persistence checks. Until a platform
   quota/persistence/OPFS adapter exists, estimates return explicit zero values,
@@ -648,6 +655,10 @@ precede ecosystem breadth or migration tooling.
 - [x] Sample desktop Compute Pressure CPU telemetry from Linux `/proc/stat`
   and PSI (`/proc/pressure/cpu`), macOS `host_statistics`, and Windows
   `GetSystemTimes`. Missing sources keep host injection and the warning.
+- [x] Sample desktop Network Information from Linux `/sys/class/net` and the
+  default route, macOS `getifaddrs` / routing `sysctl`, and Windows
+  `GetBestInterface` / `GetIfEntry`. Missing sources keep the static
+  snapshot and warning.
 - [x] Expose Media Capabilities (`navigator.mediaCapabilities`,
   `MediaCapabilities`) with validated decode/encode Promise queries backed by
   a host-registerable MIME codec table. Unknown formats report unsupported;
@@ -1364,6 +1375,9 @@ generic JavaScript/Web-platform coverage.
 - [x] Desktop Compute Pressure CPU telemetry (`/proc/stat` and PSI on Linux,
   `host_statistics` on macOS, `GetSystemTimes` on Windows). Mobile keeps
   host injection.
+- [x] Desktop Network Information live type and `downlinkMax` (`/sys/class/net`
+  on Linux, `getifaddrs` on macOS, `GetIfEntry` on Windows). Mobile keeps
+  the static snapshot.
 
 ### Remaining
 
