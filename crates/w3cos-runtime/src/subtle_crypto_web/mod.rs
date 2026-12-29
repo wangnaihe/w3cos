@@ -1,24 +1,19 @@
-//! Web Crypto `SubtleCrypto` backed by `ring`.
+//! Web Crypto `SubtleCrypto`.
 //!
-//! Implemented algorithms (pure Rust/asm via `ring`, identical on every
-//! platform):
+//! Symmetric primitives already backed by `ring` stay on `ring` (SHA digest,
+//! HMAC, HKDF, PBKDF2). AES-CBC/CTR/GCM/KW, RSA, ECDSA/ECDH, Ed25519 and
+//! X25519 use pure-Rust crates (`aes`/`rsa`/`p256`/`p384`/`p521`/
+//! `ed25519-dalek`/`x25519-dalek`) so the same code runs on every target.
 //!
-//! - `digest`: SHA-1, SHA-256, SHA-384, SHA-512.
-//! - HMAC (SHA-1/256/384/512): `generateKey`, `importKey`/`exportKey` in
-//!   `raw` and `jwk`, `sign`, `verify`.
-//! - AES-GCM (128/256-bit keys, 96-bit IV, 128-bit tag): `generateKey`,
-//!   `importKey`/`exportKey` in `raw` and `jwk`, `encrypt`, `decrypt`,
-//!   `wrapKey`, `unwrapKey`.
-//! - HKDF and PBKDF2 (SHA-1/256/384/512): `importKey` (`raw`), `deriveBits`,
-//!   `deriveKey` into HMAC or AES-GCM keys.
-//!
-//! Everything else (RSA, ECDSA/ECDH, Ed25519/X25519, AES-CBC/CTR/KW,
-//! AES-192, non-96-bit IVs, truncated GCM tags, `spki`/`pkcs8`) rejects
-//! `NotSupportedError` instead of returning a fake result.
+//! Unsupported combinations still reject `NotSupportedError` instead of
+//! returning a fake result.
 //!
 //! Key material lives in a per-realm registry. A `CryptoKey` object carries
 //! only an unguessable handle in a `__w3cos_` slot, so the secret bytes are
 //! never reachable as a JavaScript property.
+
+mod aes;
+mod asymmetric;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -43,7 +38,7 @@ const USAGE_ORDER: [&str; 8] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Hash {
+pub(super) enum Hash {
     Sha1,
     Sha256,
     Sha384,
@@ -115,11 +110,55 @@ impl Hash {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum KeyType {
+    Secret,
+    Private,
+    Public,
+}
+
+impl KeyType {
+    fn as_str(self) -> &'static str {
+        match self {
+            KeyType::Secret => "secret",
+            KeyType::Private => "private",
+            KeyType::Public => "public",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EcCurve {
+    P256,
+    P384,
+    P521,
+}
+
+impl EcCurve {
+    fn name(self) -> &'static str {
+        match self {
+            EcCurve::P256 => "P-256",
+            EcCurve::P384 => "P-384",
+            EcCurve::P521 => "P-521",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
     Hmac(Hash),
     AesGcm,
+    AesCbc,
+    AesCtr,
+    AesKw,
     Hkdf,
     Pbkdf2,
+    RsaPkcs1 { hash: Hash, modulus_bits: u32 },
+    RsaPss { hash: Hash, modulus_bits: u32 },
+    RsaOaep { hash: Hash, modulus_bits: u32 },
+    Ecdsa { curve: EcCurve },
+    Ecdh { curve: EcCurve },
+    Ed25519,
+    X25519,
 }
 
 impl Kind {
@@ -127,23 +166,70 @@ impl Kind {
         match self {
             Kind::Hmac(_) => "HMAC",
             Kind::AesGcm => "AES-GCM",
+            Kind::AesCbc => "AES-CBC",
+            Kind::AesCtr => "AES-CTR",
+            Kind::AesKw => "AES-KW",
             Kind::Hkdf => "HKDF",
             Kind::Pbkdf2 => "PBKDF2",
+            Kind::RsaPkcs1 { .. } => "RSASSA-PKCS1-v1_5",
+            Kind::RsaPss { .. } => "RSA-PSS",
+            Kind::RsaOaep { .. } => "RSA-OAEP",
+            Kind::Ecdsa { .. } => "ECDSA",
+            Kind::Ecdh { .. } => "ECDH",
+            Kind::Ed25519 => "Ed25519",
+            Kind::X25519 => "X25519",
         }
     }
 
-    fn allowed_usages(self) -> &'static [&'static str] {
-        match self {
-            Kind::Hmac(_) => &["sign", "verify"],
-            Kind::AesGcm => &["encrypt", "decrypt", "wrapKey", "unwrapKey"],
-            Kind::Hkdf | Kind::Pbkdf2 => &["deriveKey", "deriveBits"],
+    fn is_asymmetric(self) -> bool {
+        matches!(
+            self,
+            Kind::RsaPkcs1 { .. }
+                | Kind::RsaPss { .. }
+                | Kind::RsaOaep { .. }
+                | Kind::Ecdsa { .. }
+                | Kind::Ecdh { .. }
+                | Kind::Ed25519
+                | Kind::X25519
+        )
+    }
+
+    fn is_aes(self) -> bool {
+        matches!(
+            self,
+            Kind::AesGcm | Kind::AesCbc | Kind::AesCtr | Kind::AesKw
+        )
+    }
+
+    fn allowed_usages(self, key_type: KeyType) -> &'static [&'static str] {
+        match (self, key_type) {
+            (Kind::Hmac(_), _) => &["sign", "verify"],
+            (Kind::AesGcm | Kind::AesCbc | Kind::AesCtr, _) => {
+                &["encrypt", "decrypt", "wrapKey", "unwrapKey"]
+            }
+            (Kind::AesKw, _) => &["wrapKey", "unwrapKey"],
+            (Kind::Hkdf | Kind::Pbkdf2, _) => &["deriveKey", "deriveBits"],
+            (
+                Kind::RsaPkcs1 { .. } | Kind::RsaPss { .. } | Kind::Ecdsa { .. } | Kind::Ed25519,
+                KeyType::Private,
+            ) => &["sign"],
+            (
+                Kind::RsaPkcs1 { .. } | Kind::RsaPss { .. } | Kind::Ecdsa { .. } | Kind::Ed25519,
+                KeyType::Public,
+            ) => &["verify"],
+            (Kind::RsaOaep { .. }, KeyType::Private) => &["decrypt", "unwrapKey"],
+            (Kind::RsaOaep { .. }, KeyType::Public) => &["encrypt", "wrapKey"],
+            (Kind::Ecdh { .. } | Kind::X25519, KeyType::Private) => &["deriveKey", "deriveBits"],
+            (Kind::Ecdh { .. } | Kind::X25519, KeyType::Public) => &[],
+            _ => &[],
         }
     }
 }
 
 #[derive(Clone)]
-struct KeyRecord {
+pub(super) struct KeyRecord {
     kind: Kind,
+    key_type: KeyType,
     secret: Vec<u8>,
     extractable: bool,
     usages: Vec<&'static str>,
@@ -160,15 +246,15 @@ pub fn reset_realm() {
 
 // ── Errors ────────────────────────────────────────────────────────────────
 
-fn dom(name: &str, message: &str) -> Value {
+pub(super) fn dom(name: &str, message: &str) -> Value {
     w3cos_core::web::dom_exception_instance(message, name)
 }
 
-fn type_error(message: &str) -> Value {
+pub(super) fn type_error(message: &str) -> Value {
     w3cos_core::error_instance("TypeError", vec![Value::string(message)])
 }
 
-fn not_supported(message: &str) -> Value {
+pub(super) fn not_supported(message: &str) -> Value {
     dom("NotSupportedError", message)
 }
 
@@ -178,7 +264,7 @@ fn arg(args: &[Value], index: usize) -> Value {
     args.get(index).cloned().unwrap_or(Value::Undefined)
 }
 
-fn buffer_source(value: &Value, what: &str) -> Result<Vec<u8>, Value> {
+pub(super) fn buffer_source(value: &Value, what: &str) -> Result<Vec<u8>, Value> {
     if let Some(bytes) = w3cos_core::binary::bytes_of(value) {
         return Ok(bytes);
     }
@@ -187,7 +273,7 @@ fn buffer_source(value: &Value, what: &str) -> Result<Vec<u8>, Value> {
     )))
 }
 
-fn required_member(dict: &Value, member: &str, algorithm: &str) -> Result<Value, Value> {
+pub(super) fn required_member(dict: &Value, member: &str, algorithm: &str) -> Result<Value, Value> {
     let value = dict.get_property(member);
     if value.is_undefined() {
         Err(type_error(&format!(
@@ -199,7 +285,7 @@ fn required_member(dict: &Value, member: &str, algorithm: &str) -> Result<Value,
 }
 
 /// WebIDL `[EnforceRange] unsigned long` conversion for optional members.
-fn optional_unsigned(dict: &Value, member: &str) -> Result<Option<u32>, Value> {
+pub(super) fn optional_unsigned(dict: &Value, member: &str) -> Result<Option<u32>, Value> {
     let value = dict.get_property(member);
     if value.is_undefined() {
         return Ok(None);
@@ -214,7 +300,7 @@ fn optional_unsigned(dict: &Value, member: &str) -> Result<Option<u32>, Value> {
 }
 
 /// Returns the algorithm dictionary and its upper-cased name.
-fn algorithm_identifier(value: &Value) -> Result<(Value, String), Value> {
+pub(super) fn algorithm_identifier(value: &Value) -> Result<(Value, String), Value> {
     if value.is_string() {
         let name = value.to_js_string();
         let mut dict = HashMap::new();
@@ -247,18 +333,18 @@ fn normalize_hash(value: &Value) -> Result<Hash, Value> {
         .ok_or_else(|| not_supported(&format!("Unrecognized hash algorithm: {name}")))
 }
 
-fn hash_member(dict: &Value, algorithm: &str) -> Result<Hash, Value> {
+pub(super) fn hash_member(dict: &Value, algorithm: &str) -> Result<Hash, Value> {
     normalize_hash(&required_member(dict, "hash", algorithm)?)
 }
 
-fn unsupported_algorithm(name: &str, operation: &str) -> Value {
+pub(super) fn unsupported_algorithm(name: &str, operation: &str) -> Value {
     not_supported(&format!(
         "crypto.subtle.{operation}() does not support algorithm '{name}' in this runtime"
     ))
 }
 
 /// Parses a `sequence<KeyUsage>` into canonical order without duplicates.
-fn parse_usages(value: &Value) -> Result<Vec<&'static str>, Value> {
+pub(super) fn parse_usages(value: &Value) -> Result<Vec<&'static str>, Value> {
     if !value.is_array() && !value.is_object() {
         return Err(type_error(
             "keyUsages must be a sequence of KeyUsage strings",
@@ -287,23 +373,27 @@ fn parse_usages(value: &Value) -> Result<Vec<&'static str>, Value> {
         .collect())
 }
 
-fn check_usages(kind: Kind, usages: &[&'static str]) -> Result<(), Value> {
+fn check_usages(kind: Kind, key_type: KeyType, usages: &[&'static str]) -> Result<(), Value> {
     if let Some(bad) = usages
         .iter()
-        .find(|usage| !kind.allowed_usages().contains(usage))
+        .find(|usage| !kind.allowed_usages(key_type).contains(usage))
     {
         return Err(dom(
             "SyntaxError",
             &format!("Cannot create a {} key with usage '{bad}'", kind.name()),
         ));
     }
-    if usages.is_empty() {
+    if usages.is_empty() && key_type != KeyType::Public {
         return Err(dom(
             "SyntaxError",
-            "Usages cannot be empty when creating a secret key",
+            "Usages cannot be empty when creating a secret or private key",
         ));
     }
     Ok(())
+}
+
+pub(super) fn digest_bytes(hash: Hash, data: &[u8]) -> Vec<u8> {
+    ring::digest::digest(hash.digest(), data).as_ref().to_vec()
 }
 
 // ── CryptoKey objects ─────────────────────────────────────────────────────
@@ -319,26 +409,53 @@ fn new_handle() -> Result<String, Value> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+fn hash_object(hash: Hash) -> Value {
+    let mut hash_props = HashMap::new();
+    hash_props.insert("name".to_string(), Value::string(hash.name()));
+    Value::object(hash_props)
+}
+
 fn algorithm_value(record: &KeyRecord) -> Value {
     let mut props = HashMap::new();
     props.insert("name".to_string(), Value::string(record.kind.name()));
     match record.kind {
         Kind::Hmac(hash) => {
-            let mut hash_props = HashMap::new();
-            hash_props.insert("name".to_string(), Value::string(hash.name()));
-            props.insert("hash".to_string(), Value::object(hash_props));
+            props.insert("hash".to_string(), hash_object(hash));
             props.insert(
                 "length".to_string(),
                 Value::Number((record.secret.len() * 8) as f64),
             );
         }
-        Kind::AesGcm => {
+        Kind::AesGcm | Kind::AesCbc | Kind::AesCtr | Kind::AesKw => {
             props.insert(
                 "length".to_string(),
                 Value::Number((record.secret.len() * 8) as f64),
             );
         }
-        Kind::Hkdf | Kind::Pbkdf2 => {}
+        Kind::RsaPkcs1 { hash, modulus_bits }
+        | Kind::RsaPss { hash, modulus_bits }
+        | Kind::RsaOaep { hash, modulus_bits } => {
+            props.insert(
+                "modulusLength".to_string(),
+                Value::Number(modulus_bits as f64),
+            );
+            props.insert("hash".to_string(), hash_object(hash));
+            if let Ok(exponent) = asymmetric::rsa_public_exponent(record) {
+                props.insert(
+                    "publicExponent".to_string(),
+                    w3cos_core::binary::typed_array_value(
+                        exponent
+                            .iter()
+                            .map(|byte| Value::Number(*byte as f64))
+                            .collect(),
+                    ),
+                );
+            }
+        }
+        Kind::Ecdsa { curve } | Kind::Ecdh { curve } => {
+            props.insert("namedCurve".to_string(), Value::string(curve.name()));
+        }
+        Kind::Hkdf | Kind::Pbkdf2 | Kind::Ed25519 | Kind::X25519 => {}
     }
     Value::object(props)
 }
@@ -346,7 +463,7 @@ fn algorithm_value(record: &KeyRecord) -> Value {
 fn crypto_key_value(record: KeyRecord) -> Outcome {
     let handle = new_handle()?;
     let mut props = HashMap::new();
-    props.insert("type".to_string(), Value::string("secret"));
+    props.insert("type".to_string(), Value::string(record.key_type.as_str()));
     props.insert("extractable".to_string(), Value::Bool(record.extractable));
     props.insert("algorithm".to_string(), algorithm_value(&record));
     props.insert(
@@ -369,7 +486,14 @@ fn crypto_key_value(record: KeyRecord) -> Outcome {
     Ok(value)
 }
 
-fn key_record(value: &Value, what: &str) -> Result<KeyRecord, Value> {
+fn crypto_key_pair_value(public: KeyRecord, private: KeyRecord) -> Outcome {
+    let mut props = HashMap::new();
+    props.insert("publicKey".to_string(), crypto_key_value(public)?);
+    props.insert("privateKey".to_string(), crypto_key_value(private)?);
+    Ok(Value::object(props))
+}
+
+pub(super) fn key_record(value: &Value, what: &str) -> Result<KeyRecord, Value> {
     if value.is_object() {
         let handle = value.get_property(KEY_SLOT);
         if handle.is_string() {
@@ -411,7 +535,7 @@ fn require_key(
 
 const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-fn base64url_encode(bytes: &[u8]) -> String {
+pub(super) fn base64url_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let n = (chunk[0] as u32) << 16
@@ -425,7 +549,7 @@ fn base64url_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn base64url_decode(text: &str) -> Option<Vec<u8>> {
+pub(super) fn base64url_decode(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     let mut buffer = 0u32;
     let mut bits = 0u32;
@@ -454,24 +578,34 @@ fn import_kind(algorithm: &Value, operation: &str) -> Result<(Kind, Value), Valu
     let kind = match name.as_str() {
         "HMAC" => Kind::Hmac(hash_member(&dict, "HMAC")?),
         "AES-GCM" => Kind::AesGcm,
+        "AES-CBC" => Kind::AesCbc,
+        "AES-CTR" => Kind::AesCtr,
+        "AES-KW" => Kind::AesKw,
         "HKDF" => Kind::Hkdf,
         "PBKDF2" => Kind::Pbkdf2,
+        "RSASSA-PKCS1-V1_5" => Kind::RsaPkcs1 {
+            hash: hash_member(&dict, "RSASSA-PKCS1-v1_5")?,
+            modulus_bits: 0,
+        },
+        "RSA-PSS" => Kind::RsaPss {
+            hash: hash_member(&dict, "RSA-PSS")?,
+            modulus_bits: 0,
+        },
+        "RSA-OAEP" => Kind::RsaOaep {
+            hash: hash_member(&dict, "RSA-OAEP")?,
+            modulus_bits: 0,
+        },
+        "ECDSA" => Kind::Ecdsa {
+            curve: asymmetric::parse_named_curve(&dict)?,
+        },
+        "ECDH" => Kind::Ecdh {
+            curve: asymmetric::parse_named_curve(&dict)?,
+        },
+        "ED25519" => Kind::Ed25519,
+        "X25519" => Kind::X25519,
         _ => return Err(unsupported_algorithm(&name, operation)),
     };
     Ok((kind, dict))
-}
-
-fn aes_key_bytes_supported(len: usize) -> Result<(), Value> {
-    match len {
-        16 | 32 => Ok(()),
-        24 => Err(not_supported(
-            "AES-192 keys are not supported in this runtime",
-        )),
-        _ => Err(dom(
-            "DataError",
-            "AES key data must be 128, 192 or 256 bits long",
-        )),
-    }
 }
 
 fn hmac_length_matches(dict: &Value, data_len: usize) -> Result<(), Value> {
@@ -495,7 +629,7 @@ fn hmac_length_matches(dict: &Value, data_len: usize) -> Result<(), Value> {
     Ok(())
 }
 
-fn jwk_string(jwk: &Value, member: &str) -> Option<String> {
+pub(super) fn jwk_string(jwk: &Value, member: &str) -> Option<String> {
     let value = jwk.get_property(member);
     if value.is_undefined() {
         None
@@ -562,9 +696,9 @@ fn import_jwk_secret(
                 ));
             }
         }
-        Kind::AesGcm => {
-            let expected = format!("A{}GCM", secret.len() * 8);
-            if alg.as_deref().is_some_and(|alg| alg != expected) {
+        Kind::AesGcm | Kind::AesCbc | Kind::AesCtr | Kind::AesKw => {
+            let expected = aes::jwk_aes_alg(kind, secret.len() * 8)?;
+            if alg.as_deref().is_some_and(|found| found != expected) {
                 return Err(dom(
                     "DataError",
                     &format!("The JWK 'alg' member must be \"{expected}\""),
@@ -572,6 +706,7 @@ fn import_jwk_secret(
             }
         }
         Kind::Hkdf | Kind::Pbkdf2 => {}
+        _ => {}
     }
     Ok(secret)
 }
@@ -585,13 +720,32 @@ fn import_key_impl(
 ) -> Outcome {
     let (kind, dict) = import_kind(algorithm, "importKey")?;
     let usages = parse_usages(usages)?;
-    check_usages(kind, &usages)?;
-    let secret = match (format, kind) {
-        ("raw", _) => buffer_source(key_data, "Key data")?,
-        ("jwk", Kind::Hmac(_) | Kind::AesGcm) => {
-            import_jwk_secret(kind, key_data, extractable, &usages)?
+    let (key_type, secret) = match format {
+        "raw" if kind.is_asymmetric() => {
+            asymmetric::import_raw(kind, &buffer_source(key_data, "Key data")?)?
         }
-        ("raw" | "jwk" | "spki" | "pkcs8", _) => {
+        "raw" => (KeyType::Secret, buffer_source(key_data, "Key data")?),
+        "jwk" if kind.is_asymmetric() => {
+            asymmetric::import_jwk(kind, key_data, extractable, &usages)?
+        }
+        "jwk"
+            if matches!(
+                kind,
+                Kind::Hmac(_) | Kind::AesGcm | Kind::AesCbc | Kind::AesCtr | Kind::AesKw
+            ) =>
+        {
+            (
+                KeyType::Secret,
+                import_jwk_secret(kind, key_data, extractable, &usages)?,
+            )
+        }
+        "spki" if kind.is_asymmetric() => {
+            asymmetric::import_spki(kind, &buffer_source(key_data, "Key data")?)?
+        }
+        "pkcs8" if kind.is_asymmetric() => {
+            asymmetric::import_pkcs8(kind, &buffer_source(key_data, "Key data")?)?
+        }
+        "jwk" | "spki" | "pkcs8" => {
             return Err(not_supported(&format!(
                 "Importing {} keys in '{format}' format is not supported",
                 kind.name()
@@ -601,9 +755,17 @@ fn import_key_impl(
             return Err(type_error(&format!("'{format}' is not a valid KeyFormat")));
         }
     };
+    check_usages(kind, key_type, &usages)?;
+    let kind = if kind.is_asymmetric() {
+        asymmetric::rsa_refresh_kind(kind, &secret, key_type)?
+    } else {
+        kind
+    };
     match kind {
         Kind::Hmac(_) => hmac_length_matches(&dict, secret.len())?,
-        Kind::AesGcm => aes_key_bytes_supported(secret.len())?,
+        Kind::AesGcm | Kind::AesCbc | Kind::AesCtr | Kind::AesKw => {
+            aes::aes_key_bytes_supported(secret.len())?
+        }
         Kind::Hkdf | Kind::Pbkdf2 => {
             if extractable {
                 return Err(dom(
@@ -612,9 +774,11 @@ fn import_key_impl(
                 ));
             }
         }
+        _ => {}
     }
     crypto_key_value(KeyRecord {
         kind,
+        key_type,
         secret,
         extractable,
         usages,
@@ -623,7 +787,10 @@ fn import_key_impl(
 
 // ── Key export ────────────────────────────────────────────────────────────
 
-fn jwk_value(record: &KeyRecord) -> Value {
+fn jwk_value(record: &KeyRecord) -> Result<Value, Value> {
+    if record.kind.is_asymmetric() {
+        return asymmetric::export_jwk(record);
+    }
     let mut props = HashMap::new();
     props.insert("kty".to_string(), Value::string("oct"));
     props.insert(
@@ -632,7 +799,10 @@ fn jwk_value(record: &KeyRecord) -> Value {
     );
     let alg = match record.kind {
         Kind::Hmac(hash) => hash.jwk_hmac_alg().to_string(),
-        _ => format!("A{}GCM", record.secret.len() * 8),
+        kind if kind.is_aes() => aes::jwk_aes_alg(kind, record.secret.len() * 8)?.to_string(),
+        _ => {
+            return Err(not_supported("JWK export is not supported for this key"));
+        }
     };
     props.insert("alg".to_string(), Value::string(&alg));
     props.insert(
@@ -646,13 +816,19 @@ fn jwk_value(record: &KeyRecord) -> Value {
         ),
     );
     props.insert("ext".to_string(), Value::Bool(record.extractable));
-    Value::object(props)
+    Ok(Value::object(props))
 }
 
-fn jwk_json(record: &KeyRecord) -> String {
+fn jwk_json(record: &KeyRecord) -> Result<String, Value> {
+    if record.kind.is_asymmetric() {
+        return asymmetric::export_jwk_json(record);
+    }
     let alg = match record.kind {
         Kind::Hmac(hash) => hash.jwk_hmac_alg().to_string(),
-        _ => format!("A{}GCM", record.secret.len() * 8),
+        kind if kind.is_aes() => aes::jwk_aes_alg(kind, record.secret.len() * 8)?.to_string(),
+        _ => {
+            return Err(not_supported("JWK export is not supported for this key"));
+        }
     };
     let ops = record
         .usages
@@ -660,11 +836,11 @@ fn jwk_json(record: &KeyRecord) -> String {
         .map(|usage| format!("\"{usage}\""))
         .collect::<Vec<_>>()
         .join(",");
-    format!(
+    Ok(format!(
         "{{\"alg\":\"{alg}\",\"ext\":{},\"k\":\"{}\",\"key_ops\":[{ops}],\"kty\":\"oct\"}}",
         record.extractable,
         base64url_encode(&record.secret)
-    )
+    ))
 }
 
 enum Exported {
@@ -681,9 +857,23 @@ fn export_key_record(format: &str, key: &Value) -> Result<Exported, Value> {
     if !record.extractable {
         return Err(dom("InvalidAccessError", "The key is not extractable"));
     }
-    match (format, record.kind) {
-        ("raw", Kind::Hmac(_) | Kind::AesGcm) => Ok(Exported::Raw(record.secret)),
-        ("jwk", Kind::Hmac(_) | Kind::AesGcm) => Ok(Exported::Jwk(record)),
+    match (format, record.kind, record.key_type) {
+        ("raw", Kind::Hmac(_) | Kind::AesGcm | Kind::AesCbc | Kind::AesCtr | Kind::AesKw, _) => {
+            Ok(Exported::Raw(record.secret))
+        }
+        ("raw", _, _) if record.kind.is_asymmetric() => {
+            Ok(Exported::Raw(asymmetric::export_raw(&record)?))
+        }
+        ("jwk", Kind::Hmac(_) | Kind::AesGcm | Kind::AesCbc | Kind::AesCtr | Kind::AesKw, _) => {
+            Ok(Exported::Jwk(record))
+        }
+        ("jwk", _, _) if record.kind.is_asymmetric() => Ok(Exported::Jwk(record)),
+        ("spki", _, _) if record.kind.is_asymmetric() => {
+            Ok(Exported::Raw(asymmetric::export_spki(&record)?))
+        }
+        ("pkcs8", _, KeyType::Private) if record.kind.is_asymmetric() => {
+            Ok(Exported::Raw(asymmetric::export_pkcs8(&record)?))
+        }
         _ => Err(not_supported(&format!(
             "Exporting {} keys in '{format}' format is not supported",
             record.kind.name()
@@ -694,7 +884,7 @@ fn export_key_record(format: &str, key: &Value) -> Result<Exported, Value> {
 fn export_key_impl(format: &str, key: &Value) -> Outcome {
     Ok(match export_key_record(format, key)? {
         Exported::Raw(bytes) => w3cos_core::binary::array_buffer_value(bytes),
-        Exported::Jwk(record) => jwk_value(&record),
+        Exported::Jwk(record) => jwk_value(&record)?,
     })
 }
 
@@ -711,19 +901,37 @@ fn random_bytes(len: usize) -> Result<Vec<u8>, Value> {
     Ok(bytes)
 }
 
-fn aes_length(dict: &Value) -> Result<usize, Value> {
-    let length = optional_unsigned(dict, "length")?
-        .ok_or_else(|| type_error("AES-GCM parameters require the 'length' member"))?;
-    match length {
-        128 | 256 => Ok(length as usize / 8),
-        192 => Err(not_supported(
-            "AES-192 keys are not supported in this runtime",
-        )),
-        _ => Err(dom(
-            "OperationError",
-            "AES key length must be 128, 192 or 256 bits",
-        )),
+fn split_pair_usages(
+    kind: Kind,
+    usages: Vec<&'static str>,
+) -> Result<(Vec<&'static str>, Vec<&'static str>), Value> {
+    for usage in &usages {
+        if !kind.allowed_usages(KeyType::Private).contains(usage)
+            && !kind.allowed_usages(KeyType::Public).contains(usage)
+        {
+            return Err(dom(
+                "SyntaxError",
+                &format!("Cannot create a {} key with usage '{usage}'", kind.name()),
+            ));
+        }
     }
+    let private_usages = USAGE_ORDER
+        .iter()
+        .copied()
+        .filter(|usage| {
+            usages.contains(usage) && kind.allowed_usages(KeyType::Private).contains(usage)
+        })
+        .collect::<Vec<_>>();
+    let public_usages = USAGE_ORDER
+        .iter()
+        .copied()
+        .filter(|usage| {
+            usages.contains(usage) && kind.allowed_usages(KeyType::Public).contains(usage)
+        })
+        .collect::<Vec<_>>();
+    check_usages(kind, KeyType::Private, &private_usages)?;
+    check_usages(kind, KeyType::Public, &public_usages)?;
+    Ok((private_usages, public_usages))
 }
 
 fn hmac_generate_length(dict: &Value, hash: Hash) -> Result<usize, Value> {
@@ -745,16 +953,68 @@ fn generate_key_impl(algorithm: &Value, extractable: bool, usages: &Value) -> Ou
     let kind = match name.as_str() {
         "HMAC" => Kind::Hmac(hash_member(&dict, "HMAC")?),
         "AES-GCM" => Kind::AesGcm,
+        "AES-CBC" => Kind::AesCbc,
+        "AES-CTR" => Kind::AesCtr,
+        "AES-KW" => Kind::AesKw,
+        "RSASSA-PKCS1-V1_5" => Kind::RsaPkcs1 {
+            hash: hash_member(&dict, "RSASSA-PKCS1-v1_5")?,
+            modulus_bits: 0,
+        },
+        "RSA-PSS" => Kind::RsaPss {
+            hash: hash_member(&dict, "RSA-PSS")?,
+            modulus_bits: 0,
+        },
+        "RSA-OAEP" => Kind::RsaOaep {
+            hash: hash_member(&dict, "RSA-OAEP")?,
+            modulus_bits: 0,
+        },
+        "ECDSA" => Kind::Ecdsa {
+            curve: asymmetric::parse_named_curve(&dict)?,
+        },
+        "ECDH" => Kind::Ecdh {
+            curve: asymmetric::parse_named_curve(&dict)?,
+        },
+        "ED25519" => Kind::Ed25519,
+        "X25519" => Kind::X25519,
         _ => return Err(unsupported_algorithm(&name, "generateKey")),
     };
     let usages = parse_usages(usages)?;
-    check_usages(kind, &usages)?;
+    if kind.is_asymmetric() {
+        let (private_usages, public_usages) = split_pair_usages(kind, usages)?;
+        let (private, public) = match kind {
+            Kind::RsaPkcs1 { .. } | Kind::RsaPss { .. } | Kind::RsaOaep { .. } => {
+                asymmetric::generate_rsa(kind, extractable, private_usages, public_usages, &dict)?
+            }
+            Kind::Ecdsa { .. } | Kind::Ecdh { .. } => {
+                asymmetric::generate_ec(kind, extractable, private_usages, public_usages)?
+            }
+            Kind::Ed25519 => {
+                asymmetric::generate_ed25519(extractable, private_usages, public_usages)?
+            }
+            Kind::X25519 => {
+                asymmetric::generate_x25519(extractable, private_usages, public_usages)?
+            }
+            _ => unreachable!("asymmetric generateKey"),
+        };
+        let private = KeyRecord {
+            kind: asymmetric::rsa_refresh_kind(kind, &private.secret, KeyType::Private)?,
+            ..private
+        };
+        let public = KeyRecord {
+            kind: asymmetric::rsa_refresh_kind(kind, &public.secret, KeyType::Public)?,
+            ..public
+        };
+        return crypto_key_pair_value(public, private);
+    }
+    check_usages(kind, KeyType::Secret, &usages)?;
     let len = match kind {
         Kind::Hmac(hash) => hmac_generate_length(&dict, hash)?,
-        _ => aes_length(&dict)?,
+        kind if kind.is_aes() => aes::aes_length(&dict, kind.name())?,
+        _ => unreachable!("symmetric generateKey"),
     };
     crypto_key_value(KeyRecord {
         kind,
+        key_type: KeyType::Secret,
         secret: random_bytes(len)?,
         extractable,
         usages,
@@ -762,14 +1022,6 @@ fn generate_key_impl(algorithm: &Value, extractable: bool, usages: &Value) -> Ou
 }
 
 // ── Sign / verify ─────────────────────────────────────────────────────────
-
-fn sign_algorithm_name(algorithm: &Value, operation: &str) -> Result<(), Value> {
-    let (_, name) = algorithm_identifier(algorithm)?;
-    if name != "HMAC" {
-        return Err(unsupported_algorithm(&name, operation));
-    }
-    Ok(())
-}
 
 fn hmac_key(record: &KeyRecord) -> ring::hmac::Key {
     let Kind::Hmac(hash) = record.kind else {
@@ -779,126 +1031,173 @@ fn hmac_key(record: &KeyRecord) -> ring::hmac::Key {
 }
 
 fn sign_impl(algorithm: &Value, key: &Value, data: &Value) -> Outcome {
-    sign_algorithm_name(algorithm, "sign")?;
+    let (_, name) = algorithm_identifier(algorithm)?;
     let data = buffer_source(data, "data")?;
-    let record = require_key(key, "key", "HMAC", "sign")?;
-    let tag = ring::hmac::sign(&hmac_key(&record), &data);
-    Ok(w3cos_core::binary::array_buffer_value(
-        tag.as_ref().to_vec(),
-    ))
+    match name.as_str() {
+        "HMAC" => {
+            let record = require_key(key, "key", "HMAC", "sign")?;
+            let tag = ring::hmac::sign(&hmac_key(&record), &data);
+            Ok(w3cos_core::binary::array_buffer_value(
+                tag.as_ref().to_vec(),
+            ))
+        }
+        "RSASSA-PKCS1-V1_5" => {
+            let record = require_key(key, "key", "RSASSA-PKCS1-v1_5", "sign")?;
+            Ok(w3cos_core::binary::array_buffer_value(
+                asymmetric::sign_rsa(&record, &data, None)?,
+            ))
+        }
+        "RSA-PSS" => {
+            let record = require_key(key, "key", "RSA-PSS", "sign")?;
+            Ok(w3cos_core::binary::array_buffer_value(
+                asymmetric::sign_rsa(
+                    &record,
+                    &data,
+                    Some(asymmetric::pss_salt_length(algorithm)?),
+                )?,
+            ))
+        }
+        "ECDSA" => {
+            let record = require_key(key, "key", "ECDSA", "sign")?;
+            Ok(w3cos_core::binary::array_buffer_value(
+                asymmetric::sign_ecdsa(&record, asymmetric::ecdsa_hash(algorithm)?, &data)?,
+            ))
+        }
+        "ED25519" => {
+            let record = require_key(key, "key", "Ed25519", "sign")?;
+            Ok(w3cos_core::binary::array_buffer_value(
+                asymmetric::sign_ed25519(&record, &data)?,
+            ))
+        }
+        _ => Err(unsupported_algorithm(&name, "sign")),
+    }
 }
 
 fn verify_impl(algorithm: &Value, key: &Value, signature: &Value, data: &Value) -> Outcome {
-    sign_algorithm_name(algorithm, "verify")?;
+    let (_, name) = algorithm_identifier(algorithm)?;
     let signature = buffer_source(signature, "signature")?;
     let data = buffer_source(data, "data")?;
-    let record = require_key(key, "key", "HMAC", "verify")?;
-    Ok(Value::Bool(
-        ring::hmac::verify(&hmac_key(&record), &data, &signature).is_ok(),
-    ))
-}
-
-// ── AES-GCM ───────────────────────────────────────────────────────────────
-
-struct GcmParams {
-    iv: Vec<u8>,
-    aad: Vec<u8>,
-}
-
-fn gcm_params(algorithm: &Value, operation: &str) -> Result<GcmParams, Value> {
-    let (dict, name) = algorithm_identifier(algorithm)?;
-    if name != "AES-GCM" {
-        return Err(unsupported_algorithm(&name, operation));
-    }
-    let iv = buffer_source(&required_member(&dict, "iv", "AES-GCM")?, "iv")?;
-    let additional = dict.get_property("additionalData");
-    let aad = if additional.is_undefined() {
-        Vec::new()
-    } else {
-        buffer_source(&additional, "additionalData")?
-    };
-    match optional_unsigned(&dict, "tagLength")? {
-        None | Some(128) => {}
-        Some(32 | 64 | 96 | 104 | 112 | 120) => {
-            return Err(not_supported(
-                "AES-GCM tag lengths other than 128 bits are not supported",
-            ));
+    match name.as_str() {
+        "HMAC" => {
+            let record = require_key(key, "key", "HMAC", "verify")?;
+            Ok(Value::Bool(
+                ring::hmac::verify(&hmac_key(&record), &data, &signature).is_ok(),
+            ))
         }
-        Some(_) => return Err(dom("OperationError", "Invalid AES-GCM tag length")),
+        "RSASSA-PKCS1-V1_5" => {
+            let record = require_key(key, "key", "RSASSA-PKCS1-v1_5", "verify")?;
+            Ok(Value::Bool(asymmetric::verify_rsa(
+                &record, &signature, &data, None,
+            )?))
+        }
+        "RSA-PSS" => {
+            let record = require_key(key, "key", "RSA-PSS", "verify")?;
+            Ok(Value::Bool(asymmetric::verify_rsa(
+                &record,
+                &signature,
+                &data,
+                Some(asymmetric::pss_salt_length(algorithm)?),
+            )?))
+        }
+        "ECDSA" => {
+            let record = require_key(key, "key", "ECDSA", "verify")?;
+            Ok(Value::Bool(asymmetric::verify_ecdsa(
+                &record,
+                asymmetric::ecdsa_hash(algorithm)?,
+                &signature,
+                &data,
+            )?))
+        }
+        "ED25519" => {
+            let record = require_key(key, "key", "Ed25519", "verify")?;
+            Ok(Value::Bool(asymmetric::verify_ed25519(
+                &record, &signature, &data,
+            )?))
+        }
+        _ => Err(unsupported_algorithm(&name, "verify")),
     }
-    if iv.is_empty() {
-        return Err(dom("OperationError", "The AES-GCM iv must not be empty"));
-    }
-    if iv.len() != ring::aead::NONCE_LEN {
-        return Err(not_supported(
-            "AES-GCM only supports 96-bit (12-byte) iv values in this runtime",
-        ));
-    }
-    Ok(GcmParams { iv, aad })
-}
-
-fn gcm_key(record: &KeyRecord) -> Result<ring::aead::LessSafeKey, Value> {
-    let algorithm = match record.secret.len() {
-        16 => &ring::aead::AES_128_GCM,
-        32 => &ring::aead::AES_256_GCM,
-        _ => return Err(not_supported("Unsupported AES key length")),
-    };
-    let key = ring::aead::UnboundKey::new(algorithm, &record.secret)
-        .map_err(|_| dom("OperationError", "Invalid AES key"))?;
-    Ok(ring::aead::LessSafeKey::new(key))
-}
-
-fn gcm_nonce(params: &GcmParams) -> Result<ring::aead::Nonce, Value> {
-    ring::aead::Nonce::try_assume_unique_for_key(&params.iv)
-        .map_err(|_| dom("OperationError", "Invalid AES-GCM iv"))
-}
-
-fn gcm_seal(params: &GcmParams, record: &KeyRecord, mut data: Vec<u8>) -> Result<Vec<u8>, Value> {
-    gcm_key(record)?
-        .seal_in_place_append_tag(
-            gcm_nonce(params)?,
-            ring::aead::Aad::from(&params.aad),
-            &mut data,
-        )
-        .map_err(|_| dom("OperationError", "AES-GCM encryption failed"))?;
-    Ok(data)
-}
-
-fn gcm_open(params: &GcmParams, record: &KeyRecord, mut data: Vec<u8>) -> Result<Vec<u8>, Value> {
-    if data.len() < ring::aead::AES_128_GCM.tag_len() {
-        return Err(dom(
-            "OperationError",
-            "The AES-GCM ciphertext is shorter than its tag",
-        ));
-    }
-    let plain_len = gcm_key(record)?
-        .open_in_place(
-            gcm_nonce(params)?,
-            ring::aead::Aad::from(&params.aad),
-            &mut data,
-        )
-        .map_err(|_| dom("OperationError", "AES-GCM decryption failed"))?
-        .len();
-    data.truncate(plain_len);
-    Ok(data)
 }
 
 fn encrypt_impl(algorithm: &Value, key: &Value, data: &Value) -> Outcome {
-    let params = gcm_params(algorithm, "encrypt")?;
+    let (_, name) = algorithm_identifier(algorithm)?;
     let data = buffer_source(data, "data")?;
-    let record = require_key(key, "key", "AES-GCM", "encrypt")?;
-    Ok(w3cos_core::binary::array_buffer_value(gcm_seal(
-        &params, &record, data,
-    )?))
+    match name.as_str() {
+        "AES-GCM" => {
+            let params = aes::gcm_params(algorithm, "encrypt")?;
+            let record = require_key(key, "key", "AES-GCM", "encrypt")?;
+            Ok(w3cos_core::binary::array_buffer_value(aes::gcm_seal(
+                &params,
+                &record.secret,
+                &data,
+            )?))
+        }
+        "AES-CBC" => {
+            let params = aes::cbc_params(algorithm, "encrypt")?;
+            let record = require_key(key, "key", "AES-CBC", "encrypt")?;
+            Ok(w3cos_core::binary::array_buffer_value(aes::cbc_encrypt(
+                &record.secret,
+                &params.iv,
+                &data,
+            )?))
+        }
+        "AES-CTR" => {
+            let params = aes::ctr_params(algorithm, "encrypt")?;
+            let record = require_key(key, "key", "AES-CTR", "encrypt")?;
+            Ok(w3cos_core::binary::array_buffer_value(aes::ctr_crypt(
+                &record.secret,
+                &params,
+                &data,
+            )?))
+        }
+        "RSA-OAEP" => {
+            let record = require_key(key, "key", "RSA-OAEP", "encrypt")?;
+            Ok(w3cos_core::binary::array_buffer_value(
+                asymmetric::encrypt_oaep(&record, &data, asymmetric::oaep_label(algorithm)?)?,
+            ))
+        }
+        _ => Err(unsupported_algorithm(&name, "encrypt")),
+    }
 }
 
 fn decrypt_impl(algorithm: &Value, key: &Value, data: &Value) -> Outcome {
-    let params = gcm_params(algorithm, "decrypt")?;
+    let (_, name) = algorithm_identifier(algorithm)?;
     let data = buffer_source(data, "data")?;
-    let record = require_key(key, "key", "AES-GCM", "decrypt")?;
-    Ok(w3cos_core::binary::array_buffer_value(gcm_open(
-        &params, &record, data,
-    )?))
+    match name.as_str() {
+        "AES-GCM" => {
+            let params = aes::gcm_params(algorithm, "decrypt")?;
+            let record = require_key(key, "key", "AES-GCM", "decrypt")?;
+            Ok(w3cos_core::binary::array_buffer_value(aes::gcm_open(
+                &params,
+                &record.secret,
+                &data,
+            )?))
+        }
+        "AES-CBC" => {
+            let params = aes::cbc_params(algorithm, "decrypt")?;
+            let record = require_key(key, "key", "AES-CBC", "decrypt")?;
+            Ok(w3cos_core::binary::array_buffer_value(aes::cbc_decrypt(
+                &record.secret,
+                &params.iv,
+                &data,
+            )?))
+        }
+        "AES-CTR" => {
+            let params = aes::ctr_params(algorithm, "decrypt")?;
+            let record = require_key(key, "key", "AES-CTR", "decrypt")?;
+            Ok(w3cos_core::binary::array_buffer_value(aes::ctr_crypt(
+                &record.secret,
+                &params,
+                &data,
+            )?))
+        }
+        "RSA-OAEP" => {
+            let record = require_key(key, "key", "RSA-OAEP", "decrypt")?;
+            Ok(w3cos_core::binary::array_buffer_value(
+                asymmetric::decrypt_oaep(&record, &data, asymmetric::oaep_label(algorithm)?)?,
+            ))
+        }
+        _ => Err(unsupported_algorithm(&name, "decrypt")),
+    }
 }
 
 // ── Key derivation ────────────────────────────────────────────────────────
@@ -916,6 +1215,27 @@ fn derive_bits_raw(
     record: &KeyRecord,
     length: Option<u32>,
 ) -> Result<Vec<u8>, Value> {
+    if matches!(record.kind, Kind::Ecdh { .. } | Kind::X25519) {
+        let public = asymmetric::ecdh_public_key(algorithm)?;
+        let mut secret = asymmetric::derive_ecdh(record, &public)?;
+        if let Some(length) = length {
+            if length % 8 != 0 {
+                return Err(dom(
+                    "OperationError",
+                    "The derived bit length must be a multiple of 8",
+                ));
+            }
+            let bytes = length as usize / 8;
+            if secret.len() < bytes {
+                return Err(dom(
+                    "OperationError",
+                    "The requested derived bit length is longer than the shared secret",
+                ));
+            }
+            secret.truncate(bytes);
+        }
+        return Ok(secret);
+    }
     let Some(length) = length else {
         return Err(dom(
             "OperationError",
@@ -969,7 +1289,7 @@ fn derive_bits_raw(
             ring::pbkdf2::derive(hash.pbkdf2(), iterations, &salt, &record.secret, &mut out);
             Ok(out)
         }
-        _ => unreachable!("derive_record only accepts HKDF and PBKDF2 keys"),
+        _ => unreachable!("derive_record only accepts derivation keys"),
     }
 }
 
@@ -983,6 +1303,8 @@ fn derive_record(
     let canonical = match name.as_str() {
         "HKDF" => "HKDF",
         "PBKDF2" => "PBKDF2",
+        "ECDH" => "ECDH",
+        "X25519" => "X25519",
         _ => return Err(unsupported_algorithm(&name, operation)),
     };
     require_key(key, "baseKey", canonical, usage)
@@ -1013,7 +1335,7 @@ fn derive_key_impl(
 ) -> Outcome {
     let (kind, dict) = import_kind(derived, "deriveKey")?;
     let bits = match kind {
-        Kind::AesGcm => aes_length(&dict)? as u32 * 8,
+        kind if kind.is_aes() => aes::aes_length(&dict, kind.name())? as u32 * 8,
         Kind::Hmac(hash) => match optional_unsigned(&dict, "length")? {
             None => hash.block_bits(),
             Some(0) => {
@@ -1026,7 +1348,7 @@ fn derive_key_impl(
             }
             Some(length) => length,
         },
-        Kind::Hkdf | Kind::Pbkdf2 => {
+        _ => {
             return Err(not_supported(&format!(
                 "Deriving {} keys is not supported",
                 kind.name()
@@ -1034,11 +1356,12 @@ fn derive_key_impl(
         }
     };
     let parsed_usages = parse_usages(usages)?;
-    check_usages(kind, &parsed_usages)?;
+    check_usages(kind, KeyType::Secret, &parsed_usages)?;
     let record = derive_record(algorithm, key, "deriveKey", "deriveKey")?;
     let secret = derive_bits_raw(algorithm, &record, Some(bits))?;
     crypto_key_value(KeyRecord {
         kind,
+        key_type: KeyType::Secret,
         secret,
         extractable,
         usages: parsed_usages,
@@ -1047,16 +1370,91 @@ fn derive_key_impl(
 
 // ── Wrap / unwrap ─────────────────────────────────────────────────────────
 
+fn wrap_bytes(algorithm: &Value, wrapping: &KeyRecord, bytes: Vec<u8>) -> Result<Vec<u8>, Value> {
+    match wrapping.kind {
+        Kind::AesGcm => {
+            let params = aes::gcm_params(algorithm, "wrapKey")?;
+            aes::gcm_seal(&params, &wrapping.secret, &bytes)
+        }
+        Kind::AesCbc => {
+            let params = aes::cbc_params(algorithm, "wrapKey")?;
+            aes::cbc_encrypt(&wrapping.secret, &params.iv, &bytes)
+        }
+        Kind::AesCtr => {
+            let params = aes::ctr_params(algorithm, "wrapKey")?;
+            aes::ctr_crypt(&wrapping.secret, &params, &bytes)
+        }
+        Kind::AesKw => {
+            aes::kw_algorithm(algorithm, "wrapKey")?;
+            aes::kw_wrap(&wrapping.secret, &bytes)
+        }
+        Kind::RsaOaep { .. } => {
+            asymmetric::encrypt_oaep(wrapping, &bytes, asymmetric::oaep_label(algorithm)?)
+        }
+        _ => Err(unsupported_algorithm(wrapping.kind.name(), "wrapKey")),
+    }
+}
+
+fn unwrap_bytes(
+    algorithm: &Value,
+    unwrapping: &KeyRecord,
+    bytes: Vec<u8>,
+) -> Result<Vec<u8>, Value> {
+    match unwrapping.kind {
+        Kind::AesGcm => {
+            let params = aes::gcm_params(algorithm, "unwrapKey")?;
+            aes::gcm_open(&params, &unwrapping.secret, &bytes)
+        }
+        Kind::AesCbc => {
+            let params = aes::cbc_params(algorithm, "unwrapKey")?;
+            aes::cbc_decrypt(&unwrapping.secret, &params.iv, &bytes)
+        }
+        Kind::AesCtr => {
+            let params = aes::ctr_params(algorithm, "unwrapKey")?;
+            aes::ctr_crypt(&unwrapping.secret, &params, &bytes)
+        }
+        Kind::AesKw => {
+            aes::kw_algorithm(algorithm, "unwrapKey")?;
+            aes::kw_unwrap(&unwrapping.secret, &bytes)
+        }
+        Kind::RsaOaep { .. } => {
+            asymmetric::decrypt_oaep(unwrapping, &bytes, asymmetric::oaep_label(algorithm)?)
+        }
+        _ => Err(unsupported_algorithm(unwrapping.kind.name(), "unwrapKey")),
+    }
+}
+
 fn wrap_key_impl(format: &str, key: &Value, wrapping_key: &Value, algorithm: &Value) -> Outcome {
-    let params = gcm_params(algorithm, "wrapKey")?;
-    let wrapping = require_key(wrapping_key, "wrappingKey", "AES-GCM", "wrapKey")?;
+    let (_, name) = algorithm_identifier(algorithm)?;
+    let wrapping = require_key(
+        wrapping_key,
+        "wrappingKey",
+        wrapping_name(&name)?,
+        "wrapKey",
+    )?;
+    if wrapping.kind == Kind::AesKw && format != "raw" {
+        return Err(not_supported(
+            "AES-KW wrapKey only supports the 'raw' format",
+        ));
+    }
     let bytes = match export_key_record(format, key)? {
         Exported::Raw(bytes) => bytes,
-        Exported::Jwk(record) => jwk_json(&record).into_bytes(),
+        Exported::Jwk(record) => jwk_json(&record)?.into_bytes(),
     };
-    Ok(w3cos_core::binary::array_buffer_value(gcm_seal(
-        &params, &wrapping, bytes,
+    Ok(w3cos_core::binary::array_buffer_value(wrap_bytes(
+        algorithm, &wrapping, bytes,
     )?))
+}
+
+fn wrapping_name(name: &str) -> Result<&'static str, Value> {
+    Ok(match name {
+        "AES-GCM" => "AES-GCM",
+        "AES-CBC" => "AES-CBC",
+        "AES-CTR" => "AES-CTR",
+        "AES-KW" => "AES-KW",
+        "RSA-OAEP" => "RSA-OAEP",
+        _ => return Err(unsupported_algorithm(name, "wrapKey")),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1069,13 +1467,23 @@ fn unwrap_key_impl(
     extractable: bool,
     usages: &Value,
 ) -> Outcome {
-    let params = gcm_params(unwrap_algorithm, "unwrapKey")?;
+    let (_, name) = algorithm_identifier(unwrap_algorithm)?;
     import_kind(unwrapped_algorithm, "unwrapKey")?;
     let wrapped = buffer_source(wrapped, "wrappedKey")?;
-    let unwrapping = require_key(unwrapping_key, "unwrappingKey", "AES-GCM", "unwrapKey")?;
-    let bytes = gcm_open(&params, &unwrapping, wrapped)?;
+    let unwrapping = require_key(
+        unwrapping_key,
+        "unwrappingKey",
+        wrapping_name(&name)?,
+        "unwrapKey",
+    )?;
+    if unwrapping.kind == Kind::AesKw && format != "raw" {
+        return Err(not_supported(
+            "AES-KW unwrapKey only supports the 'raw' format",
+        ));
+    }
+    let bytes = unwrap_bytes(unwrap_algorithm, &unwrapping, wrapped)?;
     let key_data = match format {
-        "raw" => w3cos_core::binary::array_buffer_value(bytes),
+        "raw" | "spki" | "pkcs8" => w3cos_core::binary::array_buffer_value(bytes),
         "jwk" => {
             let text = String::from_utf8(bytes)
                 .map_err(|_| dom("DataError", "The unwrapped JWK is not UTF-8"))?;
@@ -1088,9 +1496,7 @@ fn unwrap_key_impl(
             parsed
         }
         _ => {
-            return Err(not_supported(&format!(
-                "Unwrapping keys in '{format}' format is not supported"
-            )));
+            return Err(type_error(&format!("'{format}' is not a valid KeyFormat")));
         }
     };
     import_key_impl(format, &key_data, unwrapped_algorithm, extractable, usages)
@@ -1271,12 +1677,13 @@ mod tests {
     fn jwk_json_is_canonical_and_sorted() {
         let record = KeyRecord {
             kind: Kind::Hmac(Hash::Sha256),
+            key_type: KeyType::Secret,
             secret: vec![1, 2, 3],
             extractable: true,
             usages: vec!["sign", "verify"],
         };
         assert_eq!(
-            jwk_json(&record),
+            jwk_json(&record).unwrap(),
             r#"{"alg":"HS256","ext":true,"k":"AQID","key_ops":["sign","verify"],"kty":"oct"}"#
         );
     }

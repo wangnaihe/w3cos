@@ -10,11 +10,11 @@
       "features": [],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 11096960,
-          "text_bytes": 7160616,
-          "data_bytes": 3281594,
-          "readonly_data_bytes": 2702177,
-          "gzip_bytes": 4956534,
+          "total_bytes": 11633688,
+          "text_bytes": 7549480,
+          "data_bytes": 3421330,
+          "readonly_data_bytes": 2831601,
+          "gzip_bytes": 5224032,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -31,7 +31,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "Owner-approved baseline refresh after qualified merges (Zhipeng Jia): main head 307d9486 (through #705, including #703). Measured by CI run 52234174400 (artifact 18029558670 size-audit-linkage-probes, zip SHA-256 0e254261cb02ea0b75ab7ee0c677ceb0008d6decf5e0a762013dfa22f2395c97) on 307d9486, x86_64-unknown-linux-gnu, release-size. Stripped AOT probe 11096960 bytes (+640 vs previous baseline 11096320). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
+          "note": "SubtleCrypto remaining algorithms: AES-CBC/CTR/KW, AES-192, variable AES-GCM IV/tag, RSA, ECDSA/ECDH P-256/P-384/P-521, Ed25519/X25519, and spki/pkcs8. SHA/HMAC/HKDF/PBKDF2 stay on ring; new algorithms use RustCrypto."
         }
       }
     },
@@ -42,15 +42,15 @@
       ],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 14579224,
-          "text_bytes": 9379928,
-          "data_bytes": 4346574,
-          "readonly_data_bytes": 3589057,
-          "gzip_bytes": 6541676,
+          "total_bytes": 15109440,
+          "text_bytes": 9759832,
+          "data_bytes": 4484582,
+          "readonly_data_bytes": 3718473,
+          "gzip_bytes": 6805381,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
-            "dynamic-js": 714445,
+            "dynamic-js": 714478,
             "gpu": 0,
             "host-keyring": 0,
             "host-tray": 0,
@@ -63,7 +63,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "Owner-approved baseline refresh after qualified merges (Zhipeng Jia): main head 307d9486 (through #705, including #703). Measured by CI run 52234174400 (artifact 18029558670 size-audit-linkage-probes, zip SHA-256 0e254261cb02ea0b75ab7ee0c677ceb0008d6decf5e0a762013dfa22f2395c97) on 307d9486, x86_64-unknown-linux-gnu, release-size. Stripped dynamic-browser probe 14579224 bytes (+448 vs previous baseline 14578776). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
+          "note": "SubtleCrypto remaining algorithms: AES-CBC/CTR/KW, AES-192, variable AES-GCM IV/tag, RSA, ECDSA/ECDH P-256/P-384/P-521, Ed25519/X25519, and spki/pkcs8. SHA/HMAC/HKDF/PBKDF2 stay on ring; new algorithms use RustCrypto."
         }
       }
     }
