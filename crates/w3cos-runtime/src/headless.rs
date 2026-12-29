@@ -116,6 +116,8 @@ struct OffscreenSkipState {
     window_scroll: (f32, f32),
     scrollers: Vec<(u32, f32, f32)>,
     boxes: Vec<(u32, LayoutRect, u64)>,
+    /// No box index appears twice in boxes.
+    unique: bool,
     rgba: Vec<u8>,
     checksum: u64,
 }
@@ -129,6 +131,15 @@ thread_local! {
     static LAST_FRAME_CHECKSUM_FRESH: Cell<bool> = const { Cell::new(false) };
     static OFFSCREEN_SKIP_STATE: RefCell<Option<OffscreenSkipState>> = const { RefCell::new(None) };
     static OFFSCREEN_PAINT_SKIPS: Cell<u32> = const { Cell::new(0) };
+    /// Skip boxes of the latest frame that computed them (painted or
+    /// skipped), carried across consecutive skipped frames so the next frame
+    /// can update them incrementally (see incremental_skip_boxes).
+    static RUNNING_SKIP_BOXES: RefCell<Option<RunningSkipBoxes>> = const { RefCell::new(None) };
+    /// (incremental updates, full computations).
+    static SKIP_BOX_PATHS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    /// Incremental results that differed from the full computation
+    /// (cfg(test) checks every incremental result).
+    static SKIP_BOX_MISMATCHES: Cell<u32> = const { Cell::new(0) };
 }
 
 fn offscreen_paint_skip_mode() -> u8 {
@@ -213,22 +224,70 @@ fn offscreen_skip_blocked_by_scroll(layout_results: &layout::LayoutResults) -> b
 
 fn clear_offscreen_skip_state() {
     OFFSCREEN_SKIP_STATE.with(|slot| *slot.borrow_mut() = None);
+    RUNNING_SKIP_BOXES.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// W3COS_OFFSCREEN_SKIP_INCREMENTAL=0: always compute the skip boxes in
+/// full and diff them with the two HashMaps (the path before the
+/// incremental skip boxes). On by default.
+fn offscreen_skip_incremental_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = OFFSCREEN_SKIP_INCREMENTAL_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("W3COS_OFFSCREEN_SKIP_INCREMENTAL")
+                .ok()
+                .as_deref(),
+            Some("0" | "false")
+        )
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static OFFSCREEN_SKIP_INCREMENTAL_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// The skip boxes of the most recent frame that computed them. A skipped
+/// frame does not replace the last painted snapshot, but it does replace
+/// this, so consecutive skipped frames chain from each other.
+struct RunningSkipBoxes {
+    /// The paint layout (paint_layout_generation) these boxes describe.
+    generation: u64,
+    width: u32,
+    height: u32,
+    window_scroll: (f32, f32),
+    scrollers: Vec<(u32, f32, f32)>,
+    /// Boxes in the flat tree these boxes were computed from.
+    flat_len: usize,
+    boxes: Vec<(u32, LayoutRect, u64)>,
+    /// No box index appears twice in boxes.
+    unique: bool,
+    /// Position of each flat index in boxes (u32::MAX when absent).
+    slots: Vec<u32>,
+    /// The splice's flat tree equalled pre_flatten(root) when checked
+    /// (cfg(test)); only then may a later frame reuse it.
+    flat_trusted: bool,
 }
 
 fn current_scroller_offsets(layout_results: &layout::LayoutResults) -> Vec<(u32, f32, f32)> {
-    let node_ids = crate::incremental_layout::paint_host_ids();
-    layout_results
-        .scrollable_nodes
-        .iter()
-        .filter_map(|(index, _, _)| {
-            let host = *node_ids.get(*index)?;
-            if host == u32::MAX {
-                return None;
-            }
-            let (x, y) = crate::dom::get_scroll_offset(host);
-            Some((host, x, y))
-        })
-        .collect()
+    crate::incremental_layout::with_paint_host_ids(|node_ids| {
+        layout_results
+            .scrollable_nodes
+            .iter()
+            .filter_map(|(index, _, _)| {
+                let host = *node_ids.get(*index)?;
+                if host == u32::MAX {
+                    return None;
+                }
+                let (x, y) = crate::dom::get_scroll_offset(host);
+                Some((host, x, y))
+            })
+            .collect()
+    })
 }
 
 fn mix_paint_key(key: &mut u64, value: u64) {
@@ -580,8 +639,17 @@ fn union_layout_rect(a: LayoutRect, b: LayoutRect) -> LayoutRect {
 fn current_skip_boxes(
     root: &w3cos_std::Component,
     layout_results: &layout::LayoutResults,
+    known_flat: Option<&[layout::FlatNodeInfo<'_>]>,
 ) -> Vec<(u32, LayoutRect, u64)> {
-    let flat = layout::pre_flatten(root);
+    // A paint splice already flattened this tree (W3COS_SHARED_PAINT_FLAT).
+    let flattened;
+    let flat: &[layout::FlatNodeInfo<'_>] = match known_flat {
+        Some(known) => known,
+        None => {
+            flattened = layout::pre_flatten(root);
+            &flattened
+        }
+    };
     if layout_results
         .layout_cache
         .iter()
@@ -593,7 +661,7 @@ fn current_skip_boxes(
     {
         return Vec::new();
     }
-    let mut ink_by_index = vec![None; flat.len()];
+    let mut ink_by_index: Vec<Option<LayoutRect>> = vec![None; flat.len()];
     let mut fragment_keys = vec![0xcbf29ce484222325u64; flat.len()];
     for fragment in &layout_results.text_fragments {
         ink_by_index[fragment.index] = Some(match ink_by_index[fragment.index] {
@@ -619,6 +687,293 @@ fn current_skip_boxes(
         boxes.push((index as u32, ink, key));
     }
     boxes
+}
+
+/// No box index appears twice in boxes.
+fn skip_boxes_unique(boxes: &[(u32, LayoutRect, u64)]) -> bool {
+    let Some(max) = boxes.iter().map(|entry| entry.0).max() else {
+        return true;
+    };
+    let mut seen = vec![false; max as usize + 1];
+    for &(index, _, _) in boxes {
+        if seen[index as usize] {
+            return false;
+        }
+        seen[index as usize] = true;
+    }
+    true
+}
+
+/// Position of each box index in boxes (u32::MAX when absent).
+fn skip_box_slots(boxes: &[(u32, LayoutRect, u64)], len: usize) -> Vec<u32> {
+    let mut slots = vec![u32::MAX; len];
+    for (at, &(index, _, _)) in boxes.iter().enumerate() {
+        if let Some(slot) = slots.get_mut(index as usize) {
+            *slot = at as u32;
+        }
+    }
+    slots
+}
+
+/// The skip box of one layout entry, as current_skip_boxes computes it.
+/// fragments are this box's text fragments in text_fragments order.
+fn skip_box_of(
+    flat: &[layout::FlatNodeInfo<'_>],
+    rect: LayoutRect,
+    index: usize,
+    fragments: &[crate::layout_ng::TextFragment],
+) -> (u32, LayoutRect, u64) {
+    let mut ink = rect;
+    let mut fragment_key = 0xcbf29ce484222325u64;
+    for fragment in fragments {
+        ink = union_layout_rect(ink, fragment.rect);
+        mix_paint_key(&mut fragment_key, fragment.start as u64);
+        mix_paint_key(&mut fragment_key, fragment.end as u64);
+        mix_paint_bytes(&mut fragment_key, fragment.text.as_str().as_bytes());
+        mix_paint_rect(&mut fragment_key, fragment.rect);
+        mix_paint_key(&mut fragment_key, u64::from(fragment.virtual_words));
+        mix_paint_key(&mut fragment_key, u64::from(fragment.vertical));
+    }
+    let mut key = node_paint_key(&flat[index]);
+    mix_paint_key(&mut key, fragment_key);
+    (index as u32, ink, key)
+}
+
+/// The inputs of this frame's skip-box computation.
+struct SkipBoxFrame<'a> {
+    width: u32,
+    height: u32,
+    window_scroll: (f32, f32),
+    scrollers: &'a [(u32, f32, f32)],
+    layout_results: &'a layout::LayoutResults,
+    known_flat: Option<&'a [layout::FlatNodeInfo<'a>]>,
+}
+
+/// Update the running skip boxes from the previous frame's running boxes
+/// with this frame's PaintChanges, recomputing only the boxes the splice
+/// changed or moved. None when a precondition does not hold; the caller
+/// then computes the boxes in full.
+///
+/// A box outside changed and moved kept its inputs, its layout rect and
+/// its text fragments; only its index may have shifted, which segments
+/// maps back to the previous frame. Its skip box (ink rect and key) is
+/// therefore the previous frame's, under the new index.
+fn incremental_skip_boxes(
+    frame: &SkipBoxFrame<'_>,
+    previous: &RunningSkipBoxes,
+) -> Option<Vec<(u32, LayoutRect, u64)>> {
+    let flat = frame.known_flat?;
+    if !previous.flat_trusted || !previous.unique {
+        return None;
+    }
+    let layout_results = frame.layout_results;
+    let generation = crate::incremental_layout::paint_layout_generation();
+    if previous.generation.checked_add(1) != Some(generation)
+        || previous.width != frame.width
+        || previous.height != frame.height
+        || previous.window_scroll != frame.window_scroll
+        || previous.scrollers != frame.scrollers
+    {
+        return None;
+    }
+    if layout_results
+        .layout_cache
+        .iter()
+        .any(|(_, index)| *index >= flat.len())
+        || layout_results
+            .text_fragments
+            .iter()
+            .any(|fragment| fragment.index >= flat.len())
+    {
+        // The full computation returns no boxes for these.
+        return None;
+    }
+    // Each box has one layout entry (the full computation keeps every
+    // entry, in layout order, which need not follow index order).
+    {
+        let mut seen = vec![false; flat.len()];
+        for &(_, index) in &layout_results.layout_cache {
+            if seen[index] {
+                return None;
+            }
+            seen[index] = true;
+        }
+    }
+    let fragments = &layout_results.text_fragments;
+    let fragments_sorted = fragments
+        .windows(2)
+        .all(|pair| pair[0].index <= pair[1].index);
+    crate::incremental_layout::with_paint_changes(|changes| {
+        let changes = changes.filter(|changes| changes.generation == generation)?;
+        if changes.len != flat.len()
+            || changes.base_len != previous.flat_len
+            || changes.segments.is_empty()
+        {
+            return None;
+        }
+        let mut touched = changes.changed.clone();
+        touched.extend_from_slice(&changes.moved);
+        crate::incremental_layout::normalize_ranges(&mut touched);
+        let is_touched = |index: usize| crate::incremental_layout::ranges_contain(&touched, index);
+        // Fragments of touched boxes, grouped by box in list order.
+        let mut grouped: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (at, fragment) in fragments.iter().enumerate() {
+            if !is_touched(fragment.index) {
+                continue;
+            }
+            match grouped.last_mut() {
+                Some((index, list)) if *index == fragment.index => list.push(at),
+                _ => {
+                    if !fragments_sorted
+                        && grouped.iter().any(|(index, _)| *index == fragment.index)
+                    {
+                        // Not contiguous: the per-box order could differ.
+                        return None;
+                    }
+                    grouped.push((fragment.index, vec![at]));
+                }
+            }
+        }
+        let old_boxes = &previous.boxes;
+        let find_old = |old_index: u32| {
+            let slot = *previous.slots.get(old_index as usize)?;
+            old_boxes.get(slot as usize)
+        };
+        let mut out = Vec::with_capacity(layout_results.layout_cache.len());
+        for &(rect, index) in &layout_results.layout_cache {
+            if is_touched(index) {
+                let list = grouped
+                    .iter()
+                    .find(|(group, _)| *group == index)
+                    .map(|(_, list)| list.as_slice())
+                    .unwrap_or(&[]);
+                let own: Vec<crate::layout_ng::TextFragment> =
+                    list.iter().map(|&at| fragments[at].clone()).collect();
+                out.push(skip_box_of(flat, rect, index, &own));
+                continue;
+            }
+            let pos = changes
+                .segments
+                .partition_point(|&(from, _)| from as usize <= index);
+            let &(_, offset) = changes.segments.get(pos.checked_sub(1)?)?;
+            let old_index = index as i64 + offset;
+            if !(0..previous.flat_len as i64).contains(&old_index) {
+                return None;
+            }
+            let &(_, old_ink, old_key) = find_old(old_index as u32)?;
+            out.push((index as u32, old_ink, old_key));
+        }
+        Some(out)
+    })
+}
+
+/// This frame's skip boxes, updated incrementally when possible, and the
+/// running state to keep for the next frame.
+fn frame_skip_boxes(
+    width: u32,
+    height: u32,
+    root: &w3cos_std::Component,
+    layout_results: &layout::LayoutResults,
+    known_flat: Option<&[layout::FlatNodeInfo<'_>]>,
+    window_scroll: (f32, f32),
+    scrollers: &[(u32, f32, f32)],
+) -> (Vec<(u32, LayoutRect, u64)>, RunningSkipBoxes) {
+    let frame = SkipBoxFrame {
+        width,
+        height,
+        window_scroll,
+        scrollers,
+        layout_results,
+        known_flat,
+    };
+    let incremental =
+        if offscreen_skip_incremental_enabled() && offscreen_skip_resize_band_mode() != 2 {
+            RUNNING_SKIP_BOXES.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .and_then(|previous| incremental_skip_boxes(&frame, previous))
+            })
+        } else {
+            None
+        };
+    let (boxes, incremental) = match incremental {
+        Some(boxes) => {
+            #[cfg(test)]
+            {
+                let full = current_skip_boxes(root, layout_results, None);
+                if full != boxes {
+                    SKIP_BOX_MISMATCHES.with(|count| count.set(count.get() + 1));
+                    (full, false)
+                } else {
+                    (boxes, true)
+                }
+            }
+            #[cfg(not(test))]
+            {
+                (boxes, true)
+            }
+        }
+        None => (current_skip_boxes(root, layout_results, known_flat), false),
+    };
+    SKIP_BOX_PATHS.with(|paths| {
+        let (inc, full) = paths.get();
+        paths.set(if incremental {
+            (inc + 1, full)
+        } else {
+            (inc, full + 1)
+        });
+    });
+    let flat_len = match known_flat {
+        Some(flat) => flat.len(),
+        None => layout_results
+            .layout_cache
+            .iter()
+            .map(|(_, index)| index + 1)
+            .max()
+            .unwrap_or(0),
+    };
+    // Only a result computed from (or checked against) pre_flatten(root)
+    // may seed the next incremental update.
+    let flat_trusted = match known_flat {
+        None => true,
+        Some(_known) => {
+            #[cfg(test)]
+            {
+                let fresh = layout::pre_flatten(root);
+                layout::same_flat(_known, &fresh)
+            }
+            #[cfg(not(test))]
+            {
+                true
+            }
+        }
+    };
+    let running = RunningSkipBoxes {
+        generation: crate::incremental_layout::paint_layout_generation(),
+        width,
+        height,
+        window_scroll,
+        scrollers: scrollers.to_vec(),
+        flat_len,
+        unique: skip_boxes_unique(&boxes),
+        slots: skip_box_slots(
+            &boxes,
+            flat_len.max(
+                boxes
+                    .iter()
+                    .map(|entry| entry.0 as usize + 1)
+                    .max()
+                    .unwrap_or(0),
+            ),
+        ),
+        boxes: boxes.clone(),
+        flat_trusted,
+    };
+    (boxes, running)
+}
+
+fn store_running_skip_boxes(running: RunningSkipBoxes) {
+    RUNNING_SKIP_BOXES.with(|slot| *slot.borrow_mut() = Some(running));
 }
 
 fn visual_rect(
@@ -737,7 +1092,9 @@ fn height_change_band_reaches_viewport(
 
 fn dirty_boxes_reach_viewport(
     previous: &[(u32, LayoutRect, u64)],
+    previous_unique: bool,
     current: &[(u32, LayoutRect, u64)],
+    current_unique: bool,
     layout_results: &layout::LayoutResults,
     node_ids: &[u32],
     window_scroll: (f32, f32),
@@ -747,7 +1104,9 @@ fn dirty_boxes_reach_viewport(
     let band_mode = offscreen_skip_resize_band_mode();
     let (reaches, reaches_without_band) = dirty_boxes_reach_viewport_rules(
         previous,
+        previous_unique,
         current,
+        current_unique,
         layout_results,
         node_ids,
         window_scroll,
@@ -763,11 +1122,106 @@ fn dirty_boxes_reach_viewport(
     reaches
 }
 
-/// Returns `(reaches, reaches_under_the_PR_680_rule)`.
+/// One current box that differs from the previous snapshot (or is new).
+/// Returns (stop, legacy): stop when the decision is "reaches".
+#[allow(clippy::too_many_arguments)]
+fn changed_box_reaches(
+    index: u32,
+    rect: LayoutRect,
+    key: u64,
+    old: Option<&(LayoutRect, u64)>,
+    layout_results: &layout::LayoutResults,
+    node_ids: &[u32],
+    window_scroll: (f32, f32),
+    width: f32,
+    height: f32,
+    band_mode: u8,
+) -> (bool, bool) {
+    let visual = visual_rect(
+        rect,
+        index as usize,
+        layout_results,
+        node_ids,
+        window_scroll,
+    );
+    let mut whole_box = rects_intersect_viewport(visual, width, height);
+    if let Some((old, _)) = old {
+        let old_visual = visual_rect(
+            *old,
+            index as usize,
+            layout_results,
+            node_ids,
+            window_scroll,
+        );
+        whole_box |= rects_intersect_viewport(old_visual, width, height);
+    }
+    if !whole_box {
+        return (false, false);
+    }
+    if band_mode == 0 {
+        return (true, true);
+    }
+    let height_only = old.is_some_and(|(old, old_key)| {
+        *old_key == key
+            && old.x == rect.x
+            && old.y == rect.y
+            && old.width == rect.width
+            && old.height != rect.height
+    });
+    if !height_only
+        || height_change_paints_inside_box(index, node_ids)
+        || height_change_band_reaches_viewport(
+            old.expect("height-only change has a previous box").0,
+            rect,
+            index as usize,
+            layout_results,
+            node_ids,
+            window_scroll,
+            width,
+            height,
+        )
+    {
+        return (true, true);
+    }
+    (false, true)
+}
+
+/// A previous box that is gone from the current frame.
+#[allow(clippy::too_many_arguments)]
+fn removed_box_reaches(
+    index: u32,
+    rect: LayoutRect,
+    layout_results: &layout::LayoutResults,
+    node_ids: &[u32],
+    window_scroll: (f32, f32),
+    width: f32,
+    height: f32,
+) -> bool {
+    let visual = visual_rect(
+        rect,
+        index as usize,
+        layout_results,
+        node_ids,
+        window_scroll,
+    );
+    rects_intersect_viewport(visual, width, height)
+}
+
+fn box_changed(old: LayoutRect, old_key: u64, rect: LayoutRect, key: u64) -> bool {
+    old_key != key
+        || old.x != rect.x
+        || old.y != rect.y
+        || old.width != rect.width
+        || old.height != rect.height
+}
+
+/// Returns (reaches, reaches_under_the_PR_680_rule).
 #[allow(clippy::too_many_arguments)]
 fn dirty_boxes_reach_viewport_rules(
     previous: &[(u32, LayoutRect, u64)],
+    previous_unique: bool,
     current: &[(u32, LayoutRect, u64)],
+    current_unique: bool,
     layout_results: &layout::LayoutResults,
     node_ids: &[u32],
     window_scroll: (f32, f32),
@@ -778,6 +1232,18 @@ fn dirty_boxes_reach_viewport_rules(
     if previous.is_empty() || current.is_empty() {
         return (true, true);
     }
+    if previous_unique && current_unique && offscreen_skip_incremental_enabled() {
+        return dirty_boxes_reach_viewport_merged(
+            previous,
+            current,
+            layout_results,
+            node_ids,
+            window_scroll,
+            width,
+            height,
+            band_mode,
+        );
+    }
     let mut legacy_reaches = false;
     let mut previous_map = HashMap::with_capacity(previous.len());
     for &(index, rect, key) in previous {
@@ -787,63 +1253,26 @@ fn dirty_boxes_reach_viewport_rules(
     let mut saw_dirty = false;
     for &(index, rect, key) in current {
         seen.insert(index, ());
-        let changed = previous_map.get(&index).is_none_or(|(old, old_key)| {
-            *old_key != key
-                || old.x != rect.x
-                || old.y != rect.y
-                || old.width != rect.width
-                || old.height != rect.height
-        });
+        let old = previous_map.get(&index);
+        let changed = old.is_none_or(|(old, old_key)| box_changed(*old, *old_key, rect, key));
         if !changed {
             continue;
         }
         saw_dirty = true;
-        let visual = visual_rect(
+        let (stop, legacy) = changed_box_reaches(
+            index,
             rect,
-            index as usize,
+            key,
+            old,
             layout_results,
             node_ids,
             window_scroll,
+            width,
+            height,
+            band_mode,
         );
-        let mut whole_box = rects_intersect_viewport(visual, width, height);
-        let old = previous_map.get(&index);
-        if let Some((old, _)) = old {
-            let old_visual = visual_rect(
-                *old,
-                index as usize,
-                layout_results,
-                node_ids,
-                window_scroll,
-            );
-            whole_box |= rects_intersect_viewport(old_visual, width, height);
-        }
-        if !whole_box {
-            continue;
-        }
-        legacy_reaches = true;
-        if band_mode == 0 {
-            return (true, true);
-        }
-        let height_only = old.is_some_and(|(old, old_key)| {
-            *old_key == key
-                && old.x == rect.x
-                && old.y == rect.y
-                && old.width == rect.width
-                && old.height != rect.height
-        });
-        if !height_only
-            || height_change_paints_inside_box(index, node_ids)
-            || height_change_band_reaches_viewport(
-                old.expect("height-only change has a previous box").0,
-                rect,
-                index as usize,
-                layout_results,
-                node_ids,
-                window_scroll,
-                width,
-                height,
-            )
-        {
+        legacy_reaches |= legacy;
+        if stop {
             return (true, true);
         }
     }
@@ -852,14 +1281,94 @@ fn dirty_boxes_reach_viewport_rules(
             continue;
         }
         saw_dirty = true;
-        let visual = visual_rect(
+        if removed_box_reaches(
+            index,
             rect,
-            index as usize,
             layout_results,
             node_ids,
             window_scroll,
+            width,
+            height,
+        ) {
+            return (true, true);
+        }
+    }
+    // An unchanged document is not offscreen damage: the retained/quiet
+    // paint path must keep the last artifact instead of dropping it.
+    if !saw_dirty {
+        return (true, true);
+    }
+    (false, legacy_reaches)
+}
+
+/// dirty_boxes_reach_viewport_rules without HashMaps: index each list by
+/// box index once (both lists have no index twice), then walk current and
+/// previous in their stored order, exactly as the HashMap path does.
+#[allow(clippy::too_many_arguments)]
+fn dirty_boxes_reach_viewport_merged(
+    previous: &[(u32, LayoutRect, u64)],
+    current: &[(u32, LayoutRect, u64)],
+    layout_results: &layout::LayoutResults,
+    node_ids: &[u32],
+    window_scroll: (f32, f32),
+    width: f32,
+    height: f32,
+    band_mode: u8,
+) -> (bool, bool) {
+    let span = previous
+        .iter()
+        .chain(current.iter())
+        .map(|entry| entry.0 as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let previous_slots = skip_box_slots(previous, span);
+    let current_slots = skip_box_slots(current, span);
+    let mut legacy_reaches = false;
+    let mut saw_dirty = false;
+    for &(index, rect, key) in current {
+        let old = previous_slots
+            .get(index as usize)
+            .and_then(|&slot| previous.get(slot as usize))
+            .map(|&(_, old_rect, old_key)| (old_rect, old_key));
+        let changed = old.is_none_or(|(old, old_key)| box_changed(old, old_key, rect, key));
+        if !changed {
+            continue;
+        }
+        saw_dirty = true;
+        let (stop, legacy) = changed_box_reaches(
+            index,
+            rect,
+            key,
+            old.as_ref(),
+            layout_results,
+            node_ids,
+            window_scroll,
+            width,
+            height,
+            band_mode,
         );
-        if rects_intersect_viewport(visual, width, height) {
+        legacy_reaches |= legacy;
+        if stop {
+            return (true, true);
+        }
+    }
+    for &(index, rect, _) in previous {
+        if current_slots
+            .get(index as usize)
+            .is_some_and(|&slot| slot != u32::MAX)
+        {
+            continue;
+        }
+        saw_dirty = true;
+        if removed_box_reaches(
+            index,
+            rect,
+            layout_results,
+            node_ids,
+            window_scroll,
+            width,
+            height,
+        ) {
             return (true, true);
         }
     }
@@ -876,6 +1385,7 @@ fn try_skip_offscreen_paint(
     height: u32,
     root: &w3cos_std::Component,
     layout_results: &layout::LayoutResults,
+    known_flat: Option<&[layout::FlatNodeInfo<'_>]>,
 ) -> Result<Option<HeadlessFrame>> {
     let mode = offscreen_paint_skip_mode();
     if mode == 0 {
@@ -891,7 +1401,17 @@ fn try_skip_offscreen_paint(
     }
     let window_scroll = crate::jsdom::window_scroll_offset();
     let scrollers = current_scroller_offsets(layout_results);
-    let boxes = current_skip_boxes(root, layout_results);
+    let (boxes, running) = frame_skip_boxes(
+        width,
+        height,
+        root,
+        layout_results,
+        known_flat,
+        window_scroll,
+        &scrollers,
+    );
+    let current_unique = running.unique;
+    store_running_skip_boxes(running);
     let skip = OFFSCREEN_SKIP_STATE.with(|slot| {
         let slot = slot.borrow();
         let Some(previous) = slot.as_ref() else {
@@ -905,16 +1425,19 @@ fn try_skip_offscreen_paint(
         {
             return false;
         }
-        let node_ids = crate::incremental_layout::paint_host_ids();
-        !dirty_boxes_reach_viewport(
-            &previous.boxes,
-            &boxes,
-            layout_results,
-            &node_ids,
-            window_scroll,
-            width as f32,
-            height as f32,
-        )
+        crate::incremental_layout::with_paint_host_ids(|node_ids| {
+            !dirty_boxes_reach_viewport(
+                &previous.boxes,
+                previous.unique,
+                &boxes,
+                current_unique,
+                layout_results,
+                node_ids,
+                window_scroll,
+                width as f32,
+                height as f32,
+            )
+        })
     });
     if !skip {
         return Ok(None);
@@ -985,6 +1508,7 @@ fn remember_offscreen_skip_state(
     height: u32,
     root: &w3cos_std::Component,
     layout_results: &layout::LayoutResults,
+    known_flat: Option<&[layout::FlatNodeInfo<'_>]>,
     frame: &HeadlessFrame,
 ) {
     if offscreen_paint_skip_mode() == 0 || offscreen_skip_blocked_by_scroll(layout_results) {
@@ -1020,17 +1544,55 @@ fn remember_offscreen_skip_state(
     };
     LAST_FRAME_CHECKSUM.with(|cell| cell.set(checksum));
     LAST_FRAME_CHECKSUM_FRESH.with(|cell| cell.set(true));
+    let (boxes, unique) = snapshot_skip_boxes(width, height, root, layout_results, known_flat);
     OFFSCREEN_SKIP_STATE.with(|slot| {
         *slot.borrow_mut() = Some(OffscreenSkipState {
             width,
             height,
             window_scroll: crate::jsdom::window_scroll_offset(),
             scrollers: current_scroller_offsets(layout_results),
-            boxes: current_skip_boxes(root, layout_results),
+            boxes,
+            unique,
             rgba,
             checksum,
         });
     });
+}
+
+/// The skip boxes a painted frame stores in its snapshot: the ones
+/// try_skip_offscreen_paint computed for this frame, or computed now when
+/// it returned before computing them.
+fn snapshot_skip_boxes(
+    width: u32,
+    height: u32,
+    root: &w3cos_std::Component,
+    layout_results: &layout::LayoutResults,
+    known_flat: Option<&[layout::FlatNodeInfo<'_>]>,
+) -> (Vec<(u32, LayoutRect, u64)>, bool) {
+    let generation = crate::incremental_layout::paint_layout_generation();
+    let reused = RUNNING_SKIP_BOXES.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|running| running.generation == generation)
+            .map(|running| (running.boxes.clone(), running.unique))
+    });
+    if let Some(reused) = reused {
+        return reused;
+    }
+    let window_scroll = crate::jsdom::window_scroll_offset();
+    let scrollers = current_scroller_offsets(layout_results);
+    let (boxes, running) = frame_skip_boxes(
+        width,
+        height,
+        root,
+        layout_results,
+        known_flat,
+        window_scroll,
+        &scrollers,
+    );
+    let sorted = running.unique;
+    store_running_skip_boxes(running);
+    (boxes, sorted)
 }
 
 thread_local! {
@@ -1234,13 +1796,15 @@ fn render_document_rgba_inner(width: u32, height: u32, force_cpu: bool) -> Resul
                     crate::mem_dump::unique_component_styles(root),
                 );
             }
-            if let Some(frame) = try_skip_offscreen_paint(width, height, root, layout_results)? {
+            if let Some(frame) =
+                try_skip_offscreen_paint(width, height, root, layout_results, known_flat)?
+            {
                 return Ok(frame);
             }
             let frame =
                 finish_headless_frame(width, height, force_cpu, root, layout_results, known_flat)?;
             verify_resize_band_skip(&frame);
-            remember_offscreen_skip_state(width, height, root, layout_results, &frame);
+            remember_offscreen_skip_state(width, height, root, layout_results, known_flat, &frame);
             Ok(frame)
         },
     )?;
@@ -6221,6 +6785,308 @@ fn verify_paint_changes(
         own.len(),
         &own[..own.len().min(8)]
     );
+}
+
+#[cfg(test)]
+pub(crate) fn skip_box_path_stats() -> (u32, u32, u32) {
+    let (inc, full) = SKIP_BOX_PATHS.with(Cell::get);
+    (inc, full, SKIP_BOX_MISMATCHES.with(Cell::get))
+}
+
+#[cfg(all(test, feature = "cpu-render"))]
+mod incremental_skip_box_tests {
+    use super::*;
+
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+            OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(|value| value.set(None));
+            OFFSCREEN_SKIP_INCREMENTAL_OVERRIDE.with(|value| value.set(None));
+        }
+    }
+
+    struct Page {
+        rows: Vec<u32>,
+        texts: Vec<u32>,
+    }
+
+    /// A tall page of rows; only the first few are in the 120px viewport.
+    fn tall_page(rows: usize) -> Page {
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::incremental_layout::invalidate();
+        invalidate_retained_frame();
+        crate::jsdom::set_viewport(200.0, 120.0);
+        let body = crate::dom::body_id();
+        let mut page = Page {
+            rows: Vec::new(),
+            texts: Vec::new(),
+        };
+        for i in 0..rows {
+            let row = crate::dom::create_element("div");
+            crate::dom::set_style_property(row, "height", "24px");
+            crate::dom::set_style_property(row, "background-color", "rgb(240, 240, 240)");
+            let text = crate::dom::create_text_node(&format!("row {i}"));
+            crate::dom::append_child(row, text);
+            crate::dom::append_child(body, row);
+            page.rows.push(row);
+            page.texts.push(text);
+        }
+        page
+    }
+
+    fn append_data(text: u32, piece: &str) {
+        let old = crate::dom::get_text_content(text).unwrap_or_default();
+        crate::dom::set_text_content(text, &format!("{old}{piece}"));
+    }
+
+    fn new_row(label: &str) -> u32 {
+        let row = crate::dom::create_element("div");
+        crate::dom::set_style_property(row, "height", "24px");
+        crate::dom::set_style_property(row, "background-color", "rgb(200, 220, 240)");
+        let text = crate::dom::create_text_node(label);
+        crate::dom::append_child(row, text);
+        row
+    }
+
+    type Edit = Box<dyn Fn(&Page)>;
+
+    /// Edit script: offscreen appendData runs (consecutive skipped frames),
+    /// an offscreen insert and removal (index shifts), a visible edit
+    /// (offscreen to visible transition), then more offscreen appends.
+    fn edits() -> Vec<Edit> {
+        vec![
+            Box::new(|p: &Page| append_data(p.texts[39], " a")),
+            Box::new(|p: &Page| append_data(p.texts[39], " b")),
+            Box::new(|p: &Page| append_data(p.texts[38], " c")),
+            Box::new(|p: &Page| {
+                crate::dom::append_child(crate::dom::body_id(), new_row("added tail"));
+            }),
+            Box::new(|p: &Page| append_data(p.texts[39], " d")),
+            Box::new(|p: &Page| {
+                let row = new_row("inserted");
+                crate::dom::insert_before(crate::dom::body_id(), row, p.rows[30]);
+            }),
+            Box::new(|p: &Page| append_data(p.texts[37], " e")),
+            Box::new(|p: &Page| crate::dom::remove_child(crate::dom::body_id(), p.rows[32])),
+            Box::new(|p: &Page| append_data(p.texts[36], " f")),
+            Box::new(|p: &Page| {
+                crate::dom::set_style_property(p.rows[1], "background-color", "rgb(255, 0, 0)");
+            }),
+            Box::new(|p: &Page| append_data(p.texts[35], " g")),
+            Box::new(|p: &Page| append_data(p.texts[35], " h")),
+            Box::new(|p: &Page| {
+                crate::dom::set_style_property(p.rows[34], "height", "30px");
+            }),
+            Box::new(|p: &Page| append_data(p.texts[0], " visible")),
+        ]
+    }
+
+    struct Run {
+        checksums: Vec<u64>,
+        skips: Vec<u32>,
+        incremental: u32,
+        full: u32,
+        mismatches: u32,
+    }
+
+    fn run(incremental: bool, band_mode: u8) -> Run {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(|value| value.set(Some(band_mode)));
+        OFFSCREEN_SKIP_INCREMENTAL_OVERRIDE.with(|value| value.set(Some(incremental)));
+        let page = tall_page(40);
+        let mut checksums = vec![render_document_checksum(200, 120).expect("first")];
+        let before = skip_box_path_stats();
+        let mut skips = Vec::new();
+        for edit in edits() {
+            let s0 = offscreen_paint_skip_count();
+            edit(&page);
+            checksums.push(render_document_checksum(200, 120).expect("frame"));
+            skips.push(offscreen_paint_skip_count() - s0);
+        }
+        let after = skip_box_path_stats();
+        Run {
+            checksums,
+            skips,
+            incremental: after.0 - before.0,
+            full: after.1 - before.1,
+            mismatches: after.2 - before.2,
+        }
+    }
+
+    #[test]
+    fn incremental_skip_boxes_match_full_across_offscreen_edits() {
+        let _restore = Restore;
+        for band_mode in [0u8, 1] {
+            let full = run(false, band_mode);
+            let inc = run(true, band_mode);
+            assert_eq!(
+                full.checksums, inc.checksums,
+                "band {band_mode}: frame checksums differ"
+            );
+            assert_eq!(
+                full.skips, inc.skips,
+                "band {band_mode}: skip decisions differ"
+            );
+            assert!(
+                full.skips.iter().filter(|&&s| s > 0).count() >= 4,
+                "band {band_mode}: expected several skipped frames, got {:?}",
+                full.skips
+            );
+            assert_eq!(
+                inc.mismatches, 0,
+                "band {band_mode}: incremental boxes differed"
+            );
+            assert!(
+                inc.incremental >= 4,
+                "band {band_mode}: incremental path rarely used: {} incremental, {} full; skips {:?}",
+                inc.incremental,
+                inc.full,
+                inc.skips
+            );
+            assert_eq!(full.incremental, 0);
+        }
+    }
+
+    #[test]
+    fn resize_band_verify_mode_keeps_full_skip_boxes() {
+        let _restore = Restore;
+        let full = run(false, 2);
+        let inc = run(true, 2);
+        assert_eq!(full.checksums, inc.checksums);
+        assert_eq!(full.skips, inc.skips);
+        assert_eq!(
+            inc.incremental, 0,
+            "band verify mode must not update incrementally"
+        );
+    }
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> LayoutRect {
+        LayoutRect {
+            x,
+            y,
+            width: w,
+            height: h,
+        }
+    }
+
+    #[test]
+    fn sorted_merge_diff_matches_hash_map_diff() {
+        let _restore = Restore;
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        let layout_results = layout::LayoutResults::empty();
+        let node_ids: Vec<u32> = Vec::new();
+        let base: Vec<(u32, LayoutRect, u64)> = vec![
+            (0, rect(0.0, 0.0, 100.0, 20.0), 1),
+            (1, rect(0.0, 20.0, 100.0, 20.0), 2),
+            (2, rect(0.0, 900.0, 100.0, 20.0), 3),
+            (3, rect(0.0, 950.0, 100.0, 40.0), 4),
+            (5, rect(0.0, 1000.0, 100.0, 40.0), 5),
+        ];
+        let mut cases: Vec<(&str, Vec<(u32, LayoutRect, u64)>)> = vec![
+            ("unchanged", base.clone()),
+            ("offscreen key change", {
+                let mut c = base.clone();
+                c[3].2 = 40;
+                c
+            }),
+            ("offscreen move", {
+                let mut c = base.clone();
+                c[2].1.y = 910.0;
+                c
+            }),
+            ("visible key change", {
+                let mut c = base.clone();
+                c[1].2 = 20;
+                c
+            }),
+            ("visible move", {
+                let mut c = base.clone();
+                c[0].1.x = 5.0;
+                c
+            }),
+            ("offscreen height grows below", {
+                let mut c = base.clone();
+                c[4].1.height = 60.0;
+                c
+            }),
+            ("height change reaching viewport", {
+                let mut c = base.clone();
+                c[1].1.height = 30.0;
+                c
+            }),
+            ("offscreen box removed", {
+                let mut c = base.clone();
+                c.remove(3);
+                c
+            }),
+            ("visible box removed", {
+                let mut c = base.clone();
+                c.remove(1);
+                c
+            }),
+            ("offscreen box added", {
+                let mut c = base.clone();
+                c.push((6, rect(0.0, 1100.0, 100.0, 10.0), 6));
+                c
+            }),
+            ("visible box added", {
+                let mut c = base.clone();
+                c.insert(2, (4, rect(0.0, 40.0, 100.0, 10.0), 7));
+                c
+            }),
+            ("index shift of unchanged offscreen boxes", {
+                base.iter()
+                    .map(|&(i, r, k)| (if i >= 2 { i + 1 } else { i }, r, k))
+                    .collect()
+            }),
+            ("empty", Vec::new()),
+        ];
+        cases.push(("previous empty", base.clone()));
+        for (name, current) in &cases {
+            let previous: &[(u32, LayoutRect, u64)] = if *name == "previous empty" {
+                &[]
+            } else {
+                &base
+            };
+            for band_mode in [0u8, 1, 2] {
+                let hash = {
+                    OFFSCREEN_SKIP_INCREMENTAL_OVERRIDE.with(|value| value.set(Some(false)));
+                    dirty_boxes_reach_viewport_rules(
+                        previous,
+                        true,
+                        current,
+                        true,
+                        &layout_results,
+                        &node_ids,
+                        (0.0, 0.0),
+                        200.0,
+                        120.0,
+                        band_mode,
+                    )
+                };
+                let merged = {
+                    OFFSCREEN_SKIP_INCREMENTAL_OVERRIDE.with(|value| value.set(Some(true)));
+                    dirty_boxes_reach_viewport_rules(
+                        previous,
+                        true,
+                        current,
+                        true,
+                        &layout_results,
+                        &node_ids,
+                        (0.0, 0.0),
+                        200.0,
+                        120.0,
+                        band_mode,
+                    )
+                };
+                assert_eq!(hash, merged, "{name} band {band_mode}");
+            }
+        }
+        OFFSCREEN_SKIP_INCREMENTAL_OVERRIDE.with(|value| value.set(None));
+    }
 }
 
 #[cfg(all(test, feature = "cpu-render"))]
