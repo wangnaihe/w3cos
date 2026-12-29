@@ -26,7 +26,7 @@ use crate::layout::{LayoutEngine, pre_flatten};
 mod splice;
 pub(crate) use splice::{
     PaintChanges, normalize_ranges, paint_changes_wanted, ranges_contain, ranges_gap_end,
-    take_paint_changes,
+    take_paint_changes, with_paint_changes,
 };
 
 struct WidthMemo {
@@ -4997,6 +4997,11 @@ fn note_paint_host_ids(ids: &[u32]) {
 /// while the paint layout borrow is held.
 pub(crate) fn paint_host_ids() -> Vec<u32> {
     PAINT_HOST_IDS.with(|slot| slot.borrow().clone())
+}
+
+/// Host ids of the current paint tree, borrowed in place.
+pub(crate) fn with_paint_host_ids<R>(read: impl FnOnce(&[u32]) -> R) -> R {
+    PAINT_HOST_IDS.with(|slot| read(&slot.borrow()))
 }
 
 /// [`splice::paint_splice_verify`]: compare the spliced paint tree and
