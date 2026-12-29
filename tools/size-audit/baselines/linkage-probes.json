@@ -10,18 +10,16 @@
       "features": [],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 11853136,
-          "text_bytes": 7714152,
-          "data_bytes": 3465694,
-          "readonly_data_bytes": 2870653,
-          "gzip_bytes": 5325065,
+          "total_bytes": 11633688,
+          "text_bytes": 7549480,
+          "data_bytes": 3421330,
+          "readonly_data_bytes": 2831601,
+          "gzip_bytes": 5224032,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
-            "audio-decode": 0,
             "cpu-render": 0,
             "dynamic-js": 0,
             "gpu": 0,
-            "host-file-picker": 0,
             "host-keyring": 0,
             "host-tray": 0,
             "image-codecs": 0,
@@ -31,10 +29,9 @@
             "web-gamepad": 0,
             "web-graphics-advanced": 0,
             "web-media-advanced": 0,
-            "web-midi": 0,
             "web-serial": 0
           },
-          "note": "WebNN CPU reshape/softmax/gemm/conv2d"
+          "note": "SubtleCrypto remaining algorithms: AES-CBC/CTR/KW, AES-192, variable AES-GCM IV/tag, RSA, ECDSA/ECDH P-256/P-384/P-521, Ed25519/X25519, and spki/pkcs8. SHA/HMAC/HKDF/PBKDF2 stay on ring; new algorithms use RustCrypto."
         }
       }
     },
@@ -45,18 +42,16 @@
       ],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 15315304,
-          "text_bytes": 9912216,
-          "data_bytes": 4528986,
-          "readonly_data_bytes": 3755029,
-          "gzip_bytes": 6897094,
+          "total_bytes": 15109440,
+          "text_bytes": 9759832,
+          "data_bytes": 4484582,
+          "readonly_data_bytes": 3718473,
+          "gzip_bytes": 6805381,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
-            "audio-decode": 0,
             "cpu-render": 0,
-            "dynamic-js": 714961,
+            "dynamic-js": 714478,
             "gpu": 0,
-            "host-file-picker": 0,
             "host-keyring": 0,
             "host-tray": 0,
             "image-codecs": 191120,
@@ -66,10 +61,9 @@
             "web-gamepad": 0,
             "web-graphics-advanced": 0,
             "web-media-advanced": 0,
-            "web-midi": 0,
             "web-serial": 0
           },
-          "note": "WebNN CPU reshape/softmax/gemm/conv2d"
+          "note": "SubtleCrypto remaining algorithms: AES-CBC/CTR/KW, AES-192, variable AES-GCM IV/tag, RSA, ECDSA/ECDH P-256/P-384/P-521, Ed25519/X25519, and spki/pkcs8. SHA/HMAC/HKDF/PBKDF2 stay on ring; new algorithms use RustCrypto."
         }
       }
     }

@@ -1,9 +1,10 @@
 //! W3C WebNN surface with a small CPU backend.
 //!
 //! `navigator.ml.createContext()` requires the `webnn` permission. The CPU
-//! backend executes `input`, `constant`, `add`, `mul`, `relu`, `reshape`,
-//! `softmax`, `gemm`, and `conv2d`. GPU/NPU contexts and other graph
-//! operators reject `NotSupportedError` instead of returning a result.
+//! backend always executes `input`, `constant`, `add`, `mul`, and `relu`.
+//! `reshape`, `softmax`, `gemm`, and `conv2d` compile behind `webnn-extended`
+//! (crate `default` and `w3cos-shell`; off for ordinary AOT). GPU/NPU
+//! contexts and other graph operators reject `NotSupportedError`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -12,6 +13,7 @@ use crate::jsdom::realm_function;
 use w3cos_core::Value;
 
 const PERMISSION: &str = "webnn";
+#[cfg(feature = "webnn-extended")]
 const VALID_DIM_MAX: u32 = i32::MAX as u32;
 
 thread_local! {
@@ -20,12 +22,14 @@ thread_local! {
     static NEXT_GRAPH: RefCell<u64> = const { RefCell::new(1) };
 }
 
+#[cfg(feature = "webnn-extended")]
 #[derive(Clone, Copy)]
 enum InputLayout {
     Nchw,
     Nhwc,
 }
 
+#[cfg(feature = "webnn-extended")]
 #[derive(Clone, Copy)]
 enum FilterLayout {
     Oihw,
@@ -43,13 +47,16 @@ enum Node {
     Add(usize, usize),
     Mul(usize, usize),
     Relu(usize),
+    #[cfg(feature = "webnn-extended")]
     Reshape {
         input: usize,
     },
+    #[cfg(feature = "webnn-extended")]
     Softmax {
         input: usize,
         axis: usize,
     },
+    #[cfg(feature = "webnn-extended")]
     Gemm {
         a: usize,
         b: usize,
@@ -59,6 +66,7 @@ enum Node {
         a_transpose: bool,
         b_transpose: bool,
     },
+    #[cfg(feature = "webnn-extended")]
     Conv2d {
         input: usize,
         filter: usize,
@@ -89,6 +97,7 @@ thread_local! {
     static NEXT_BUILDER: RefCell<u64> = const { RefCell::new(1) };
 }
 
+#[cfg(feature = "webnn-extended")]
 type OpResult<T> = Result<T, (&'static str, String)>;
 
 fn error(name: &str, message: &str) -> Value {
@@ -103,6 +112,7 @@ fn illegal(name: &str) -> Value {
     w3cos_core::throw_value(error("TypeError", &format!("Illegal constructor: {name}")))
 }
 
+#[cfg(feature = "webnn-extended")]
 fn throw(result: OpResult<Value>) -> Value {
     match result {
         Ok(value) => value,
@@ -110,8 +120,19 @@ fn throw(result: OpResult<Value>) -> Value {
     }
 }
 
+#[cfg(feature = "webnn-extended")]
 fn type_err(message: impl Into<String>) -> (&'static str, String) {
     ("TypeError", message.into())
+}
+
+#[cfg(not(feature = "webnn-extended"))]
+fn unsupported(name: &'static str) -> Value {
+    realm_function(crate::jsdom::realm_generation(), move |_, _| {
+        w3cos_core::throw_value(error(
+            "NotSupportedError",
+            &format!("MLGraphBuilder.{name} is not implemented by the CPU backend"),
+        ))
+    })
 }
 
 fn class_named(name: &'static str, constructor: Value) -> Value {
@@ -215,6 +236,7 @@ fn operand_index(builder_id: u64, value: &Value) -> Result<usize, String> {
     }
 }
 
+#[cfg(feature = "webnn-extended")]
 fn required_operand(builder_id: u64, value: &Value) -> OpResult<usize> {
     operand_index(builder_id, value).map_err(type_err)
 }
@@ -365,22 +387,31 @@ pub fn ml_graph_builder_class() -> Value {
                 }),
             );
         }
-        this.set_property(
-            "reshape",
-            realm_function(generation, move |_, args| throw(reshape_op(id, &args))),
-        );
-        this.set_property(
-            "softmax",
-            realm_function(generation, move |_, args| throw(softmax_op(id, &args))),
-        );
-        this.set_property(
-            "gemm",
-            realm_function(generation, move |_, args| throw(gemm_op(id, &args))),
-        );
-        this.set_property(
-            "conv2d",
-            realm_function(generation, move |_, args| throw(conv2d_op(id, &args))),
-        );
+        #[cfg(feature = "webnn-extended")]
+        {
+            this.set_property(
+                "reshape",
+                realm_function(generation, move |_, args| throw(reshape_op(id, &args))),
+            );
+            this.set_property(
+                "softmax",
+                realm_function(generation, move |_, args| throw(softmax_op(id, &args))),
+            );
+            this.set_property(
+                "gemm",
+                realm_function(generation, move |_, args| throw(gemm_op(id, &args))),
+            );
+            this.set_property(
+                "conv2d",
+                realm_function(generation, move |_, args| throw(conv2d_op(id, &args))),
+            );
+        }
+        #[cfg(not(feature = "webnn-extended"))]
+        {
+            for name in ["conv2d", "gemm", "softmax", "reshape"] {
+                this.set_property(name, unsupported(name));
+            }
+        }
         this.set_property(
             "build",
             realm_function(generation, move |_, args| {
@@ -396,6 +427,7 @@ pub fn ml_graph_builder_class() -> Value {
     class_named("MLGraphBuilder", constructor)
 }
 
+#[cfg(feature = "webnn-extended")]
 fn options_dict(args: &[Value], index: usize) -> Value {
     let value = args.get(index).cloned().unwrap_or(Value::Undefined);
     if value.is_nullish() {
@@ -405,6 +437,7 @@ fn options_dict(args: &[Value], index: usize) -> Value {
     }
 }
 
+#[cfg(feature = "webnn-extended")]
 fn enforce_unsigned_long(value: &Value) -> OpResult<u32> {
     if value.is_undefined() {
         return Err(type_err("expected an unsigned long"));
@@ -416,6 +449,7 @@ fn enforce_unsigned_long(value: &Value) -> OpResult<u32> {
     Ok(number as u32)
 }
 
+#[cfg(feature = "webnn-extended")]
 fn valid_dimension(value: u32) -> OpResult<usize> {
     if value == 0 || value > VALID_DIM_MAX {
         return Err(type_err("dimension is not valid"));
@@ -423,6 +457,7 @@ fn valid_dimension(value: u32) -> OpResult<usize> {
     Ok(value as usize)
 }
 
+#[cfg(feature = "webnn-extended")]
 fn sequence_unsigned(value: &Value) -> OpResult<Vec<u32>> {
     if value.is_undefined() || value.is_null() {
         return Err(type_err("expected a sequence"));
@@ -440,6 +475,7 @@ fn sequence_unsigned(value: &Value) -> OpResult<Vec<u32>> {
     Ok(items)
 }
 
+#[cfg(feature = "webnn-extended")]
 fn unsigned_list(value: &Value, expected: usize, default: &[usize]) -> OpResult<Vec<usize>> {
     if value.is_undefined() {
         return Ok(default.to_vec());
@@ -451,6 +487,7 @@ fn unsigned_list(value: &Value, expected: usize, default: &[usize]) -> OpResult<
     Ok(items.into_iter().map(|item| item as usize).collect())
 }
 
+#[cfg(feature = "webnn-extended")]
 fn option_f32(options: &Value, name: &str, default: f32) -> f32 {
     let value = options.get_property(name);
     if value.is_undefined() {
@@ -460,10 +497,12 @@ fn option_f32(options: &Value, name: &str, default: f32) -> f32 {
     }
 }
 
+#[cfg(feature = "webnn-extended")]
 fn option_bool(options: &Value, name: &str) -> bool {
     options.get_property(name).to_bool()
 }
 
+#[cfg(feature = "webnn-extended")]
 fn optional_operand(builder_id: u64, options: &Value, name: &str) -> OpResult<Option<usize>> {
     let value = options.get_property(name);
     if value.is_undefined() {
@@ -481,6 +520,7 @@ fn optional_string(value: &Value) -> Option<String> {
     }
 }
 
+#[cfg(feature = "webnn-extended")]
 fn parse_input_layout(value: &Value) -> OpResult<InputLayout> {
     match optional_string(value).as_deref() {
         None | Some("nchw") => Ok(InputLayout::Nchw),
@@ -489,6 +529,7 @@ fn parse_input_layout(value: &Value) -> OpResult<InputLayout> {
     }
 }
 
+#[cfg(feature = "webnn-extended")]
 fn parse_filter_layout(value: &Value) -> OpResult<FilterLayout> {
     match optional_string(value).as_deref() {
         None | Some("oihw") => Ok(FilterLayout::Oihw),
@@ -499,6 +540,7 @@ fn parse_filter_layout(value: &Value) -> OpResult<FilterLayout> {
     }
 }
 
+#[cfg(feature = "webnn-extended")]
 fn unidirectionally_broadcastable(from: &[usize], to: &[usize]) -> bool {
     if from.len() > to.len() {
         return false;
@@ -513,6 +555,7 @@ fn unidirectionally_broadcastable(from: &[usize], to: &[usize]) -> bool {
     true
 }
 
+#[cfg(feature = "webnn-extended")]
 fn reshape_op(builder_id: u64, args: &[Value]) -> OpResult<Value> {
     let input = required_operand(
         builder_id,
@@ -535,6 +578,7 @@ fn reshape_op(builder_id: u64, args: &[Value]) -> OpResult<Value> {
     Ok(push_node(builder_id, Node::Reshape { input }, new_shape))
 }
 
+#[cfg(feature = "webnn-extended")]
 fn softmax_op(builder_id: u64, args: &[Value]) -> OpResult<Value> {
     let input = required_operand(
         builder_id,
@@ -560,6 +604,7 @@ fn softmax_op(builder_id: u64, args: &[Value]) -> OpResult<Value> {
     ))
 }
 
+#[cfg(feature = "webnn-extended")]
 fn gemm_op(builder_id: u64, args: &[Value]) -> OpResult<Value> {
     let a = required_operand(
         builder_id,
@@ -611,6 +656,7 @@ fn gemm_op(builder_id: u64, args: &[Value]) -> OpResult<Value> {
     ))
 }
 
+#[cfg(feature = "webnn-extended")]
 fn conv_output_size(
     input: usize,
     filter: usize,
@@ -637,6 +683,7 @@ fn conv_output_size(
     Ok(output)
 }
 
+#[cfg(feature = "webnn-extended")]
 fn nchw_dims(shape: &[usize], layout: InputLayout) -> OpResult<(usize, usize, usize, usize)> {
     if shape.len() != 4 {
         return Err(type_err("conv2d input must have rank 4"));
@@ -647,6 +694,7 @@ fn nchw_dims(shape: &[usize], layout: InputLayout) -> OpResult<(usize, usize, us
     })
 }
 
+#[cfg(feature = "webnn-extended")]
 fn oihw_dims(shape: &[usize], layout: FilterLayout) -> OpResult<(usize, usize, usize, usize)> {
     if shape.len() != 4 {
         return Err(type_err("conv2d filter must have rank 4"));
@@ -659,6 +707,7 @@ fn oihw_dims(shape: &[usize], layout: FilterLayout) -> OpResult<(usize, usize, u
     })
 }
 
+#[cfg(feature = "webnn-extended")]
 fn conv2d_op(builder_id: u64, args: &[Value]) -> OpResult<Value> {
     let input = required_operand(
         builder_id,
@@ -888,6 +937,7 @@ fn graph_clone(graph: &Graph) -> Graph {
     }
 }
 
+#[cfg(feature = "webnn-extended")]
 fn require_data<'a>(
     values: &'a [Option<Vec<f32>>],
     index: usize,
@@ -941,6 +991,7 @@ fn eval_node(
             .iter()
             .map(|value| value.max(0.0))
             .collect()),
+        #[cfg(feature = "webnn-extended")]
         Node::Reshape { input } => {
             let data = require_data(values, *input, shapes)?;
             let out_len = product(&shapes[index])?;
@@ -949,10 +1000,12 @@ fn eval_node(
             }
             Ok(data.to_vec())
         }
+        #[cfg(feature = "webnn-extended")]
         Node::Softmax { input, axis } => {
             let data = require_data(values, *input, shapes)?;
             eval_softmax(data, &shapes[*input], *axis)
         }
+        #[cfg(feature = "webnn-extended")]
         Node::Gemm {
             a,
             b,
@@ -983,6 +1036,7 @@ fn eval_node(
                 *b_transpose,
             )
         }
+        #[cfg(feature = "webnn-extended")]
         Node::Conv2d {
             input,
             filter,
@@ -1018,6 +1072,7 @@ fn eval_node(
     }
 }
 
+#[cfg(feature = "webnn-extended")]
 #[inline(never)]
 fn eval_softmax(data: &[f32], shape: &[usize], axis: usize) -> Result<Vec<f32>, String> {
     if axis >= shape.len() {
@@ -1064,6 +1119,7 @@ fn eval_softmax(data: &[f32], shape: &[usize], axis: usize) -> Result<Vec<f32>, 
     Ok(output)
 }
 
+#[cfg(feature = "webnn-extended")]
 fn broadcast_offset(out_indices: &[usize], from_shape: &[usize]) -> usize {
     if from_shape.is_empty() {
         return 0;
@@ -1080,6 +1136,7 @@ fn broadcast_offset(out_indices: &[usize], from_shape: &[usize]) -> usize {
     offset
 }
 
+#[cfg(feature = "webnn-extended")]
 #[inline(never)]
 fn eval_gemm(
     a: &[f32],
@@ -1136,6 +1193,7 @@ fn eval_gemm(
     Ok(output)
 }
 
+#[cfg(feature = "webnn-extended")]
 fn layout_index(
     n: usize,
     c: usize,
@@ -1152,6 +1210,7 @@ fn layout_index(
     }
 }
 
+#[cfg(feature = "webnn-extended")]
 fn filter_index(
     o: usize,
     i: usize,
@@ -1171,6 +1230,7 @@ fn filter_index(
     }
 }
 
+#[cfg(feature = "webnn-extended")]
 #[inline(never)]
 fn eval_conv2d(
     input: &[f32],
@@ -1340,6 +1400,7 @@ mod tests {
         (context, builder)
     }
 
+    #[cfg(feature = "webnn-extended")]
     fn thrown_name(f: impl FnOnce() -> Value) -> String {
         w3cos_core::catch_js(f)
             .unwrap_err()
@@ -1347,6 +1408,7 @@ mod tests {
             .to_js_string()
     }
 
+    #[cfg(feature = "webnn-extended")]
     fn assert_close(got: &[f32], expected: &[f32]) {
         assert_eq!(got.len(), expected.len());
         for (left, right) in got.iter().zip(expected) {
@@ -1386,17 +1448,31 @@ mod tests {
         let input = builder.call_method("input", vec![Value::string("a"), shape.clone()]);
         let constant = builder.call_method("constant", vec![shape, float32_array(&[1.0, 2.0])]);
         let added = builder.call_method("add", vec![input, constant]);
+        #[cfg(feature = "webnn-extended")]
         assert_eq!(
             thrown_name(|| builder.call_method("conv2d", vec![])),
             "TypeError"
         );
+        #[cfg(not(feature = "webnn-extended"))]
+        {
+            let unsupported = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                builder.call_method("conv2d", vec![])
+            }));
+            assert!(unsupported.is_err());
+        }
         let outputs = Value::object(HashMap::from([("output".into(), added)]));
         let graph = await_value(builder.call_method("build", vec![outputs])).unwrap();
         let feeds = Value::object(HashMap::from([("a".into(), float32_array(&[3.0, 4.0]))]));
         let results = await_value(context.call_method("compute", vec![graph, feeds])).unwrap();
         let output = floats_of(&results.get_property("output")).unwrap();
         assert_eq!(output, vec![4.0, 6.0]);
+        #[cfg(feature = "webnn-extended")]
+        cpu_extended_ops_match_webnn(&context);
+        cleanup();
+    }
 
+    #[cfg(feature = "webnn-extended")]
+    fn cpu_extended_ops_match_webnn(context: &Value) {
         let builder =
             w3cos_core::class::construct(&ml_graph_builder_class(), vec![context.clone()]);
         let input = builder.call_method("input", vec![Value::string("a"), descriptor(&[2, 3])]);
@@ -1560,78 +1636,83 @@ mod tests {
             floats_of(&results.get_property("output")).unwrap(),
             vec![3.5, 11.5]
         );
-        cleanup();
     }
 
     #[test]
     fn invalid_shapes_unsupported_options_and_missing_inputs_fail() {
         let (context, builder) = granted_builder();
-        let vector = builder.call_method("input", vec![Value::string("x"), descriptor(&[2, 3])]);
-        assert_eq!(
-            thrown_name(|| {
-                builder.call_method(
-                    "reshape",
-                    vec![vector.clone(), Value::array(vec![Value::Number(4.0)])],
-                )
-            }),
-            "TypeError"
-        );
-        assert_eq!(
-            thrown_name(|| builder.call_method("softmax", vec![vector.clone(), Value::Number(2.0)])),
-            "TypeError"
-        );
-        let other = builder.call_method("input", vec![Value::string("y"), descriptor(&[2, 3])]);
-        assert_eq!(
-            thrown_name(|| builder.call_method("gemm", vec![vector.clone(), other])),
-            "TypeError"
-        );
-        assert_eq!(
-            thrown_name(|| builder.call_method("conv2d", vec![vector.clone()])),
-            "TypeError"
-        );
-        let image = builder.call_method(
-            "input",
-            vec![Value::string("img"), descriptor(&[1, 1, 2, 2])],
-        );
-        let filter = builder.call_method(
-            "constant",
-            vec![
-                descriptor(&[1, 1, 2, 2]),
-                float32_array(&[1.0, 0.0, 0.0, 1.0]),
-            ],
-        );
-        assert_eq!(
-            thrown_name(|| {
-                builder.call_method(
-                    "conv2d",
-                    vec![
-                        image.clone(),
-                        filter.clone(),
-                        Value::object(HashMap::from([(
-                            "padding".into(),
-                            Value::array(vec![Value::Number(0.0)]),
-                        )])),
-                    ],
-                )
-            }),
-            "TypeError"
-        );
-        assert_eq!(
-            thrown_name(|| {
-                builder.call_method(
-                    "conv2d",
-                    vec![
-                        image,
-                        filter,
-                        Value::object(HashMap::from([(
-                            "filterLayout".into(),
-                            Value::string("nchw"),
-                        )])),
-                    ],
-                )
-            }),
-            "TypeError"
-        );
+        #[cfg(feature = "webnn-extended")]
+        {
+            let vector =
+                builder.call_method("input", vec![Value::string("x"), descriptor(&[2, 3])]);
+            assert_eq!(
+                thrown_name(|| {
+                    builder.call_method(
+                        "reshape",
+                        vec![vector.clone(), Value::array(vec![Value::Number(4.0)])],
+                    )
+                }),
+                "TypeError"
+            );
+            assert_eq!(
+                thrown_name(
+                    || builder.call_method("softmax", vec![vector.clone(), Value::Number(2.0)])
+                ),
+                "TypeError"
+            );
+            let other = builder.call_method("input", vec![Value::string("y"), descriptor(&[2, 3])]);
+            assert_eq!(
+                thrown_name(|| builder.call_method("gemm", vec![vector.clone(), other])),
+                "TypeError"
+            );
+            assert_eq!(
+                thrown_name(|| builder.call_method("conv2d", vec![vector.clone()])),
+                "TypeError"
+            );
+            let image = builder.call_method(
+                "input",
+                vec![Value::string("img"), descriptor(&[1, 1, 2, 2])],
+            );
+            let filter = builder.call_method(
+                "constant",
+                vec![
+                    descriptor(&[1, 1, 2, 2]),
+                    float32_array(&[1.0, 0.0, 0.0, 1.0]),
+                ],
+            );
+            assert_eq!(
+                thrown_name(|| {
+                    builder.call_method(
+                        "conv2d",
+                        vec![
+                            image.clone(),
+                            filter.clone(),
+                            Value::object(HashMap::from([(
+                                "padding".into(),
+                                Value::array(vec![Value::Number(0.0)]),
+                            )])),
+                        ],
+                    )
+                }),
+                "TypeError"
+            );
+            assert_eq!(
+                thrown_name(|| {
+                    builder.call_method(
+                        "conv2d",
+                        vec![
+                            image,
+                            filter,
+                            Value::object(HashMap::from([(
+                                "filterLayout".into(),
+                                Value::string("nchw"),
+                            )])),
+                        ],
+                    )
+                }),
+                "TypeError"
+            );
+        }
 
         let gpu = await_value(ml_value().call_method(
             "createContext",
