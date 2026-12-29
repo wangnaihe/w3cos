@@ -1,4 +1,7 @@
-#[cfg(all(target_os = "macos", feature = "web-geolocation"))]
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "web-geolocation", feature = "host-speech-synthesis")
+))]
 extern crate objc2_06 as objc2;
 
 pub mod animations_web;
@@ -201,6 +204,7 @@ pub mod shared_abi;
 #[cfg(feature = "skia")]
 mod skia_text_run;
 pub mod speech;
+pub mod speech_synthesis_host;
 pub mod speech_synthesis_web;
 pub mod speech_web;
 pub mod state;

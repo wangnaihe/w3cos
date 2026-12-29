@@ -3786,6 +3786,7 @@ mod tests {
         assert!(!manifest.contains("\"gpu\""));
         assert!(!manifest.contains("\"cpu-render\""));
         assert!(!manifest.contains("host-file-picker"));
+        assert!(!manifest.contains("host-speech-synthesis"));
         assert!(!manifest.contains("host-tray"));
         assert!(!manifest.contains("host-keyring"));
     }
@@ -8343,6 +8344,58 @@ export function speechShape() {
     recognition.lang + ":" + recognition.maxAlternatives;
 }
 export function getSpeechLog() { return speechLog; }
+let speechSynthesisLog = "";
+export function speechSynthesisUnavailableShape() {
+  const utterance = new SpeechSynthesisUtterance("hello");
+  utterance.onerror = (event) => {
+    speechSynthesisLog = event.error + ":" +
+      (event instanceof SpeechSynthesisErrorEvent);
+  };
+  utterance.onstart = () => { speechSynthesisLog += ":start"; };
+  utterance.onend = () => { speechSynthesisLog += ":end"; };
+  speechSynthesis.speak(utterance);
+  return typeof SpeechSynthesis + ":" +
+    typeof SpeechSynthesisUtterance + ":" +
+    typeof SpeechSynthesisVoice + ":" +
+    (speechSynthesis instanceof SpeechSynthesis) + ":" +
+    (utterance instanceof SpeechSynthesisUtterance) + ":" +
+    speechSynthesis.getVoices().length + ":" +
+    speechSynthesis.speaking;
+}
+export function speechSynthesisQueueShape() {
+  speechSynthesisLog = "";
+  const voices = speechSynthesis.getVoices();
+  const first = new SpeechSynthesisUtterance("one");
+  const second = new SpeechSynthesisUtterance("two");
+  first.lang = "en-US";
+  first.rate = 1.25;
+  first.pitch = 0.5;
+  first.volume = 0.75;
+  first.voice = voices[0];
+  first.onstart = () => { speechSynthesisLog += "S"; };
+  first.onpause = () => { speechSynthesisLog += "P"; };
+  first.onresume = () => { speechSynthesisLog += "R"; };
+  first.onend = () => { speechSynthesisLog += "E"; };
+  second.onstart = () => { speechSynthesisLog += "s"; };
+  second.onend = () => { speechSynthesisLog += "e"; };
+  speechSynthesis.speak(first);
+  speechSynthesis.speak(second);
+  const pending = speechSynthesis.pending;
+  speechSynthesis.pause();
+  const paused = speechSynthesis.paused;
+  speechSynthesis.resume();
+  return pending + ":" + paused + ":" + voices.length + ":" +
+    voices[0].name + ":" + voices[0].lang + ":" +
+    (voices[0] instanceof SpeechSynthesisVoice);
+}
+export function speechSynthesisCancelShape() {
+  speechSynthesis.speak(new SpeechSynthesisUtterance("keep"));
+  speechSynthesis.speak(new SpeechSynthesisUtterance("drop"));
+  speechSynthesis.cancel();
+  return speechSynthesis.speaking + ":" + speechSynthesis.pending + ":" +
+    speechSynthesis.paused;
+}
+export function getSpeechSynthesisLog() { return speechSynthesisLog; }
 let geoLog = "";
 export function geolocationShape() {
   const geo = navigator.geolocation;
@@ -9757,6 +9810,46 @@ fn main() {
         matches_js_string!(&r, s, s == "service-not-allowed:end"),
         "unsupported desktop SpeechRecognition error lifecycle: {r:?}"
     );
+    w3cos_runtime::speech_synthesis_web::reset();
+    w3cos_runtime::speech_synthesis_host::install_unavailable();
+    let r = m0::m0_speechSynthesisUnavailableShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "function:function:function:true:true:0:true"),
+        "speechSynthesis identity, empty voices, and speaking-until-error: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getSpeechSynthesisLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "synthesis-unavailable:true"),
+        "unavailable speechSynthesis emits SpeechSynthesisErrorEvent: {r:?}"
+    );
+    w3cos_runtime::speech_synthesis_web::reset();
+    w3cos_runtime::speech_synthesis_host::install_mock(vec![
+        w3cos_runtime::speech_synthesis_host::VoiceInfo {
+            name: "W3COS Test".into(),
+            lang: "en-US".into(),
+            voice_uri: "mock:w3cos".into(),
+            local_service: true,
+            default: true,
+        },
+    ]);
+    let r = m0::m0_speechSynthesisQueueShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "true:true:1:W3COS Test:en-US:true"),
+        "speechSynthesis voice enumeration, queue, pause and resume: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getSpeechSynthesisLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s.contains('S') && s.contains('P') && s.contains('R') && s.contains('E')),
+        "speechSynthesis utterance start/pause/resume/end events: {r:?}"
+    );
+    let r = m0::m0_speechSynthesisCancelShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "false:false:false"),
+        "speechSynthesis.cancel drops the speaking utterance and the pending queue: {r:?}"
+    );
+    w3cos_runtime::speech_synthesis_web::reset();
     w3cos_runtime::capability_gate::grant("geolocation");
     w3cos_runtime::geolocation_web::update_position(
         w3cos_runtime::geolocation_web::GeoPosition::new(31.23, 121.47, 8.0),

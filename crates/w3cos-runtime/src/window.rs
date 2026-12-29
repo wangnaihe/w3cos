@@ -9444,6 +9444,13 @@ impl ApplicationHandler for App {
                     .unwrap_or(speech_deadline),
             );
         }
+        if let Some(tts_deadline) = crate::speech_synthesis_host::next_deadline() {
+            timer_deadline = Some(
+                timer_deadline
+                    .map(|deadline| deadline.min(tts_deadline))
+                    .unwrap_or(tts_deadline),
+            );
+        }
         if state::shell_poll_soon() {
             let soon = now + Duration::from_millis(50);
             timer_deadline = Some(
