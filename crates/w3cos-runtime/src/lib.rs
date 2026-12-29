@@ -148,6 +148,7 @@ pub mod media_session_web;
 pub mod media_source_web;
 mod mem_dump;
 pub mod menu;
+mod midi_adapter;
 pub mod midi_web;
 pub mod multi_window;
 pub mod navigation_web;
