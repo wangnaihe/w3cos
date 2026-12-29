@@ -1,6 +1,10 @@
 #[cfg(all(
     target_os = "macos",
-    any(feature = "web-geolocation", feature = "host-speech-synthesis")
+    any(
+        feature = "web-geolocation",
+        feature = "host-speech-synthesis",
+        feature = "host-web-share"
+    )
 ))]
 extern crate objc2_06 as objc2;
 
@@ -247,6 +251,7 @@ pub mod wake_lock_web;
 pub mod web_events;
 pub mod web_nfc;
 pub mod web_share;
+pub mod web_share_host;
 pub mod web_transport_web;
 pub mod webcodecs_web;
 mod webgl_constants_generated;

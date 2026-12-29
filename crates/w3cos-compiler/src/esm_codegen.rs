@@ -3789,6 +3789,7 @@ mod tests {
         assert!(!manifest.contains("host-speech-synthesis"));
         assert!(!manifest.contains("host-eyedropper"));
         assert!(!manifest.contains("host-badging"));
+        assert!(!manifest.contains("host-web-share"));
         assert!(!manifest.contains("host-tray"));
         assert!(!manifest.contains("host-keyring"));
     }
@@ -6788,6 +6789,19 @@ export function webShareShape() {
     navigator.canShare({ url: "javascript:bad()" }) + ":" + webShareLog;
 }
 export function getWebShareLog() { return webShareLog; }
+let webShareHostLog = "";
+export function webShareHostShape() {
+  webShareHostLog = "";
+  navigator.share({
+    title: "W3COS",
+    text: "aligned",
+    url: "https://example.test/share"
+  }).then(() => { webShareHostLog = "ok"; }).catch((error) => {
+    webShareHostLog = error.name;
+  });
+  return webShareHostLog;
+}
+export function getWebShareHostLog() { return webShareHostLog; }
 let wakeLockLog = "";
 export function wakeLockShape() {
   navigator.wakeLock.request("screen").then((sentinel) => {
@@ -9314,6 +9328,34 @@ fn main() {
         matches_js_string!(&r, s, s == "TypeError:NotAllowedError"),
         "Web Share invalid-data and unavailable-host rejection lifecycle: {r:?}"
     );
+    w3cos_runtime::web_share::reset();
+    w3cos_runtime::web_share_host::install_completed();
+    let _share_guard = w3cos_runtime::user_activation_web::begin_transient_activation();
+    let r = m0::m0_webShareHostShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == ""),
+        "Web Share host-injected share starts unresolved: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getWebShareHostLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "ok"),
+        "Web Share host injection completes a validated share: {r:?}"
+    );
+    drop(_share_guard);
+    w3cos_runtime::user_activation_web::reset();
+    w3cos_runtime::web_share_host::install_aborted();
+    let _share_guard = w3cos_runtime::user_activation_web::begin_transient_activation();
+    let _ = m0::m0_webShareHostShape(vec![]);
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getWebShareHostLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "AbortError"),
+        "Web Share host-injected cancel is AbortError: {r:?}"
+    );
+    drop(_share_guard);
+    w3cos_runtime::user_activation_web::reset();
+    w3cos_runtime::web_share::reset();
     let r = m0::m0_wakeLockShape(vec![]);
     assert!(
         matches_js_string!(&r, s, s == "function:function:true:"),
