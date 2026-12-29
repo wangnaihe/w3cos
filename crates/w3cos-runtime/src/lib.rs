@@ -65,6 +65,7 @@ pub mod edit_context_web;
 pub mod encrypted_media_web;
 pub mod eventsource;
 pub mod experimental_web;
+pub mod eyedropper_host;
 pub mod fetch;
 pub mod file_picker_host;
 pub mod file_system_web;

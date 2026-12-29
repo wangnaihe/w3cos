@@ -77,6 +77,7 @@ pub fn reset_overrides() {
     WAKE_HOOK.with(|slot| *slot.borrow_mut() = None);
     WAKE_HELD.with(|slot| *slot.borrow_mut() = false);
     crate::camera::reset_overrides();
+    crate::eyedropper_host::reset();
 }
 
 /// Replaces host camera enumeration (`Some(vec![])` means "no cameras").
@@ -362,6 +363,32 @@ mod x11 {
         same_screen: i32,
     }
 
+    #[cfg(feature = "host-eyedropper")]
+    #[repr(C)]
+    struct XEvent {
+        type_: i32,
+        _pad0: i32,
+        serial: u64,
+        send_event: i32,
+        _pad1: i32,
+        display: *mut std::ffi::c_void,
+        window: u64,
+        root: u64,
+        subwindow: u64,
+        time: u64,
+        x: i32,
+        y: i32,
+        x_root: i32,
+        y_root: i32,
+        state: u32,
+        detail: u32,
+        same_screen: i32,
+        _tail: [u8; 100],
+    }
+
+    #[cfg(feature = "host-eyedropper")]
+    const _: () = assert!(std::mem::size_of::<XEvent>() >= 192);
+
     #[link(name = "X11")]
     unsafe extern "C" {
         fn XOpenDisplay(name: *const libc::c_char) -> *mut std::ffi::c_void;
@@ -413,8 +440,37 @@ mod x11 {
             grab_window: u64,
         ) -> i32;
         fn XPending(display: *mut std::ffi::c_void) -> i32;
-        fn XNextEvent(display: *mut std::ffi::c_void, event: *mut XKeyEvent) -> i32;
+        fn XNextEvent(display: *mut std::ffi::c_void, event: *mut std::ffi::c_void) -> i32;
         fn XFlush(display: *mut std::ffi::c_void) -> i32;
+        #[cfg(feature = "host-eyedropper")]
+        fn XGrabPointer(
+            display: *mut std::ffi::c_void,
+            grab_window: u64,
+            owner_events: i32,
+            event_mask: u32,
+            pointer_mode: i32,
+            keyboard_mode: i32,
+            confine_to: u64,
+            cursor: u64,
+            time: u64,
+        ) -> i32;
+        #[cfg(feature = "host-eyedropper")]
+        fn XUngrabPointer(display: *mut std::ffi::c_void, time: u64) -> i32;
+        #[cfg(feature = "host-eyedropper")]
+        fn XGrabKeyboard(
+            display: *mut std::ffi::c_void,
+            grab_window: u64,
+            owner_events: i32,
+            pointer_mode: i32,
+            keyboard_mode: i32,
+            time: u64,
+        ) -> i32;
+        #[cfg(feature = "host-eyedropper")]
+        fn XUngrabKeyboard(display: *mut std::ffi::c_void, time: u64) -> i32;
+        #[cfg(feature = "host-eyedropper")]
+        fn XCreateFontCursor(display: *mut std::ffi::c_void, shape: u32) -> u64;
+        #[cfg(feature = "host-eyedropper")]
+        fn XFreeCursor(display: *mut std::ffi::c_void, cursor: u64) -> i32;
     }
 
     #[link(name = "Xss")]
@@ -638,6 +694,134 @@ mod x11 {
         })
     }
 
+    #[cfg(feature = "host-eyedropper")]
+    const BUTTON_PRESS: i32 = 4;
+    #[cfg(feature = "host-eyedropper")]
+    const BUTTON_PRESS_MASK: u32 = 1 << 2;
+    #[cfg(feature = "host-eyedropper")]
+    const GRAB_SUCCESS: i32 = 0;
+    #[cfg(feature = "host-eyedropper")]
+    const CURRENT_TIME: u64 = 0;
+    #[cfg(feature = "host-eyedropper")]
+    const XC_CROSSHAIR: u32 = 34;
+    #[cfg(feature = "host-eyedropper")]
+    const Z_PIXMAP: i32 = 2;
+
+    /// `Ok(None)` is user cancel. `Err` is a missing display or grab.
+    #[cfg(feature = "host-eyedropper")]
+    pub fn pick_screen_color() -> Result<Option<String>, &'static str> {
+        let display =
+            Display::open().map_err(|_| "XOpenDisplay failed; DISPLAY is unset or unreachable")?;
+        let root = unsafe { XDefaultRootWindow(display.0) };
+        let cursor = unsafe { XCreateFontCursor(display.0, XC_CROSSHAIR) };
+        LAST_X_ERROR.store(0, Ordering::Relaxed);
+        let status = unsafe {
+            XGrabPointer(
+                display.0,
+                root,
+                0,
+                BUTTON_PRESS_MASK,
+                GRAB_MODE_ASYNC,
+                GRAB_MODE_ASYNC,
+                0,
+                cursor,
+                CURRENT_TIME,
+            )
+        };
+        if status != GRAB_SUCCESS {
+            unsafe {
+                if cursor != 0 {
+                    XFreeCursor(display.0, cursor);
+                }
+            }
+            return Err("XGrabPointer failed; no display grab is available");
+        }
+        let keyboard = unsafe {
+            XGrabKeyboard(
+                display.0,
+                root,
+                0,
+                GRAB_MODE_ASYNC,
+                GRAB_MODE_ASYNC,
+                CURRENT_TIME,
+            )
+        } == GRAB_SUCCESS;
+        struct Grab {
+            display: *mut std::ffi::c_void,
+            cursor: u64,
+            keyboard: bool,
+        }
+        impl Drop for Grab {
+            fn drop(&mut self) {
+                unsafe {
+                    XUngrabPointer(self.display, CURRENT_TIME);
+                    if self.keyboard {
+                        XUngrabKeyboard(self.display, CURRENT_TIME);
+                    }
+                    if self.cursor != 0 {
+                        XFreeCursor(self.display, self.cursor);
+                    }
+                    XFlush(self.display);
+                }
+            }
+        }
+        let _grab = Grab {
+            display: display.0,
+            cursor,
+            keyboard,
+        };
+        unsafe {
+            XFlush(display.0);
+        }
+        let escape = {
+            let name = c"Escape";
+            let keysym = unsafe { XStringToKeysym(name.as_ptr()) };
+            if keysym == 0 {
+                0
+            } else {
+                unsafe { XKeysymToKeycode(display.0, keysym) }
+            }
+        };
+        loop {
+            if unsafe { XPending(display.0) } <= 0 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            let mut event = unsafe { std::mem::zeroed::<XEvent>() };
+            unsafe {
+                XNextEvent(display.0, (&raw mut event).cast());
+            }
+            match event.type_ {
+                BUTTON_PRESS if event.detail == 1 => {
+                    return sample_pixel(&display, root, event.x_root, event.y_root).map(Some);
+                }
+                BUTTON_PRESS => return Ok(None),
+                KEY_PRESS if escape != 0 && event.detail as u8 == escape => return Ok(None),
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(feature = "host-eyedropper")]
+    fn sample_pixel(display: &Display, root: u64, x: i32, y: i32) -> Result<String, &'static str> {
+        LAST_X_ERROR.store(0, Ordering::Relaxed);
+        let image = unsafe { XGetImage(display.0, root, x, y, 1, 1, u64::MAX, Z_PIXMAP) };
+        if image.is_null() {
+            return Err("XGetImage failed for the sampled pixel");
+        }
+        let pixel = unsafe { XGetPixel(image, 0, 0) };
+        unsafe {
+            XDestroyImage(image);
+        }
+        if check_error(display, "XGetImage").is_err() {
+            return Err("XGetImage failed with an X error");
+        }
+        let red = ((pixel >> 16) & 0xff) as u8;
+        let green = ((pixel >> 8) & 0xff) as u8;
+        let blue = (pixel & 0xff) as u8;
+        Ok(crate::eyedropper_host::format_srgb_hex(red, green, blue))
+    }
+
     #[derive(Clone)]
     struct GrabSpec {
         keycode: i32,
@@ -741,7 +925,7 @@ mod x11 {
             }
             let mut event = unsafe { std::mem::zeroed::<XKeyEvent>() };
             unsafe {
-                XNextEvent(display, &mut event);
+                XNextEvent(display, (&raw mut event).cast());
             }
             if event.type_ != KEY_PRESS {
                 continue;
@@ -822,6 +1006,15 @@ mod x11 {
 
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub use x11::{clear_grabs, install_grabs, poll_grabs};
+
+#[cfg(all(
+    feature = "host-eyedropper",
+    target_os = "linux",
+    not(target_env = "ohos")
+))]
+pub(crate) fn native_eyedropper_pick() -> Result<Option<String>, &'static str> {
+    x11::pick_screen_color()
+}
 
 #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
 pub fn install_grabs(_accelerators: &[String]) -> Result<(), String> {

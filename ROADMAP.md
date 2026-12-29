@@ -636,7 +636,11 @@ precede ecosystem breadth or migration tooling.
 - [x] Expose `IdleDetector` and `EyeDropper` with Chromium prototype shape,
   threshold/AbortSignal validation, conservative default permission, explicit
   host-unavailable errors and host-injectable idle/screen state. Native idle
-  sampling and screen-color picking emit one-time compatibility warnings.
+  sampling uses `XScreenSaverQueryInfo`. Desktop `EyeDropper.open()` samples a
+  real screen pixel through `host-eyedropper` (Linux X11 grab + `XGetImage`,
+  macOS CoreGraphics, Windows `GetPixel`) and resolves `{ sRGBHex }` as
+  `#rrggbb`. Cancel is `AbortError`; a missing display or adapter is
+  `NotSupportedError`. Host injection remains for tests.
 - [x] Expose Gamepad (`navigator.getGamepads()`, `Gamepad`, `GamepadButton`,
   `GamepadEvent`) with event-loop snapshots from a gilrs side thread on macOS,
   Windows and Linux desktop (`web-gamepad`). Recognized controllers use the

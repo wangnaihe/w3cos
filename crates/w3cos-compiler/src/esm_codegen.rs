@@ -3787,6 +3787,7 @@ mod tests {
         assert!(!manifest.contains("\"cpu-render\""));
         assert!(!manifest.contains("host-file-picker"));
         assert!(!manifest.contains("host-speech-synthesis"));
+        assert!(!manifest.contains("host-eyedropper"));
         assert!(!manifest.contains("host-tray"));
         assert!(!manifest.contains("host-keyring"));
     }
@@ -7409,6 +7410,16 @@ export function startIdleDetector() { idleDetector.start(); }
 export function getIdleDetectorSnapshot() {
   return idleDetector.userState + ":" + idleDetector.screenState;
 }
+export function openEyeDropper() {
+  userMediatedLog = "";
+  const eyeDropper = new EyeDropper();
+  eyeDropper.open().then((result) => {
+    userMediatedLog = result.sRGBHex;
+  }).catch((error) => {
+    userMediatedLog = error.name;
+  });
+  return "started";
+}
 export function textEncodingShape() {
   const encoder = new TextEncoder();
   const encoded = encoder.encode("A✓");
@@ -9038,7 +9049,7 @@ export function abortInFlightFetch(url) {
         .unwrap();
         let main_rs = format!(
             "#![allow(dead_code, unused_imports, unused_variables, unused_mut, non_upper_case_globals, unreachable_code, clippy::all)]\n{code}\n{}",
-            r#"
+            r##"
 macro_rules! matches_js_string {
     ($value:expr, $binding:ident, $guard:expr) => {{
         let $binding = $value.to_js_string();
@@ -9613,6 +9624,27 @@ fn main() {
         "IdleDetector host-injected user/screen state: {r:?}"
     );
     w3cos_runtime::user_mediated_web::set_idle_permission(false);
+    w3cos_runtime::user_mediated_web::set_eyedropper_color(Some("#Cc33AA"));
+    let r = m0::m0_openEyeDropper(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "started"),
+        "EyeDropper host-injected open start: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getUserMediatedLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "#cc33aa"),
+        "EyeDropper host-injected sRGBHex: {r:?}"
+    );
+    w3cos_runtime::user_mediated_web::set_eyedropper_aborted(true);
+    m0::m0_openEyeDropper(vec![]);
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getUserMediatedLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "AbortError"),
+        "EyeDropper host-injected cancellation: {r:?}"
+    );
+    w3cos_runtime::user_mediated_web::set_eyedropper_aborted(false);
     let r = m0::m0_textEncodingShape(vec![]);
     assert!(
         matches_js_string!(&r, s, s == "function:true:utf-8:4:65:226:156:147:1:2:195:169:true:function:true:utf-8:true:false:ok"),
@@ -10384,7 +10416,7 @@ fn main() {
     assert!(matches_js_string!(&r, s, s == "MT"), "setTimeout: {r:?}");
     println!("W3COS_JSDOM_E2E_OK");
 }
-"#
+"##
         );
         std::fs::write(crate_dir.join("src/main.rs"), main_rs).unwrap();
 
