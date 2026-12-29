@@ -20,10 +20,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use crate::storage_manager::EstimateError;
 
 const BUCKETS_DIR: &str = "storage-buckets";
-const META_NAME: &str = "meta.json";
+const EXPIRES_NAME: &str = "expires";
 const OPFS_DIR: &str = "opfs";
 const PERSIST_MARKER: &str = ".persistent";
 
@@ -52,19 +52,20 @@ impl BucketError {
     }
 }
 
+impl From<EstimateError> for BucketError {
+    fn from(error: EstimateError) -> Self {
+        match error {
+            EstimateError::Unsupported(message) => Self::Unsupported(message),
+            EstimateError::Unreadable(message) => Self::Unreadable(message),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Estimate {
     pub usage: u64,
     pub quota: u64,
     pub file_system: u64,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct BucketMeta {
-    #[serde(default)]
-    expires: Option<f64>,
-    #[serde(default)]
-    persisted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -124,11 +125,9 @@ pub fn open(name: &str, expires: Option<f64>) -> Result<(), BucketError> {
     let dir = bucket_dir(name);
     fs::create_dir_all(dir.join(OPFS_DIR))
         .map_err(|_| BucketError::Unreadable("storage bucket namespace could not be created"))?;
-    let mut meta = read_meta(&dir).unwrap_or_default();
     if let Some(expires) = expires {
-        meta.expires = Some(expires);
+        write_expires(&dir, expires)?;
     }
-    write_meta(&dir, &meta)?;
     Ok(())
 }
 
@@ -178,9 +177,7 @@ pub fn delete(name: &str) -> Result<(), BucketError> {
 }
 
 pub fn expires(name: &str) -> Option<f64> {
-    read_meta(&bucket_dir(name))
-        .ok()
-        .and_then(|meta| meta.expires)
+    read_expires(&bucket_dir(name))
 }
 
 pub fn set_expires(name: &str, expires: f64) -> Result<(), BucketError> {
@@ -190,9 +187,7 @@ pub fn set_expires(name: &str, expires: f64) -> Result<(), BucketError> {
             "storage bucket namespace could not be read",
         ));
     }
-    let mut meta = read_meta(&dir).unwrap_or_default();
-    meta.expires = Some(expires);
-    write_meta(&dir, &meta)
+    write_expires(&dir, expires)
 }
 
 pub fn estimate(name: &str) -> Result<Estimate, BucketError> {
@@ -208,8 +203,8 @@ pub fn estimate(name: &str) -> Result<Estimate, BucketError> {
     }
 
     let dir = bucket_dir(name);
-    let file_system = path_size(&dir.join(OPFS_DIR))?;
-    let usage = path_size(&dir)?;
+    let file_system = crate::storage_manager::path_size(&dir.join(OPFS_DIR))?;
+    let usage = crate::storage_manager::path_size(&dir)?;
     let quota = quota_bytes(name)?;
     Ok(Estimate {
         usage,
@@ -219,13 +214,7 @@ pub fn estimate(name: &str) -> Result<Estimate, BucketError> {
 }
 
 pub fn persisted(name: &str) -> bool {
-    if crate::storage_manager::persisted() {
-        return true;
-    }
-    persist_marker(name).is_file()
-        || read_meta(&bucket_dir(name))
-            .ok()
-            .is_some_and(|meta| meta.persisted)
+    crate::storage_manager::persisted() || persist_marker(name).is_file()
 }
 
 /// Pin this bucket using the Storage Manager `persistent-storage` grant.
@@ -276,7 +265,7 @@ pub fn check_write(path: &Path, new_len: u64) -> Result<(), BucketError> {
         return Ok(());
     };
     let quota = quota_bytes(&name)?;
-    let current = path_size(&opfs)?;
+    let current = crate::storage_manager::path_size(&opfs)?;
     let existing = path.metadata().map(|meta| meta.len()).unwrap_or(0);
     let projected = current.saturating_sub(existing).saturating_add(new_len);
     if projected > quota {
@@ -290,13 +279,6 @@ pub fn check_write(path: &Path, new_len: u64) -> Result<(), BucketError> {
 fn pin_bucket(name: &str) -> io::Result<()> {
     let dir = bucket_dir(name);
     fs::create_dir_all(dir.join(OPFS_DIR))?;
-    let mut meta = read_meta(&dir).unwrap_or_default();
-    meta.persisted = true;
-    let json = serde_json::to_vec_pretty(&meta)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let tmp = dir.join(format!("{META_NAME}.tmp"));
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, dir.join(META_NAME))?;
     fs::write(dir.join(PERSIST_MARKER), b"1")?;
     Ok(())
 }
@@ -309,8 +291,9 @@ fn quota_bytes(name: &str) -> Result<u64, BucketError> {
     if let Some(bytes) = QUOTA_OVERRIDE.with(|slot| *slot.borrow()) {
         return Ok(bytes);
     }
-    let usage = path_size(&bucket_dir(name))?;
-    let available = volume_available(&volume_path()?)?;
+    let dir = bucket_dir(name);
+    let usage = crate::storage_manager::path_size(&dir)?;
+    let available = crate::storage_manager::volume_available_for(&dir)?;
     Ok(usage.saturating_add(available))
 }
 
@@ -351,147 +334,15 @@ fn bucket_name_for(opfs: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-fn read_meta(dir: &Path) -> io::Result<BucketMeta> {
-    let bytes = fs::read(dir.join(META_NAME))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+fn read_expires(dir: &Path) -> Option<f64> {
+    fs::read_to_string(dir.join(EXPIRES_NAME))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
 }
 
-fn write_meta(dir: &Path, meta: &BucketMeta) -> Result<(), BucketError> {
-    fs::create_dir_all(dir)
-        .map_err(|_| BucketError::Unreadable("storage bucket namespace could not be created"))?;
-    let json = serde_json::to_vec_pretty(meta)
-        .map_err(|_| BucketError::Unreadable("storage bucket metadata could not be encoded"))?;
-    let tmp = dir.join(format!("{META_NAME}.tmp"));
-    fs::write(&tmp, json)
-        .map_err(|_| BucketError::Unreadable("storage bucket metadata could not be written"))?;
-    fs::rename(&tmp, dir.join(META_NAME))
-        .map_err(|_| BucketError::Unreadable("storage bucket metadata could not be written"))?;
-    Ok(())
-}
-
-fn path_size(path: &Path) -> Result<u64, BucketError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(_) => {
-            return Err(BucketError::Unreadable(
-                "storage bucket namespace could not be read",
-            ));
-        }
-    };
-    if meta.file_type().is_symlink() || meta.is_file() {
-        return Ok(meta.len());
-    }
-    if !meta.is_dir() {
-        return Ok(0);
-    }
-    let entries = match fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(_) => {
-            return Err(BucketError::Unreadable(
-                "storage bucket namespace could not be read",
-            ));
-        }
-    };
-    let mut total = 0_u64;
-    for entry in entries {
-        let entry = entry
-            .map_err(|_| BucketError::Unreadable("storage bucket namespace could not be read"))?;
-        total = total.saturating_add(path_size(&entry.path())?);
-    }
-    Ok(total)
-}
-
-fn volume_path() -> Result<PathBuf, BucketError> {
-    let candidates = [
-        DURABLE_ROOT.with(|slot| slot.borrow().clone()),
-        Some(durable_root()),
-        Some(buckets_root()),
-        Some(std::env::temp_dir()),
-        Some(PathBuf::from(".")),
-    ];
-    for candidate in candidates.into_iter().flatten() {
-        if let Some(existing) = existing_ancestor(&candidate) {
-            return Ok(existing.to_path_buf());
-        }
-    }
-    Err(BucketError::Unreadable(
-        "no readable storage volume is available",
-    ))
-}
-
-fn existing_ancestor(path: &Path) -> Option<&Path> {
-    let mut current = path;
-    loop {
-        if current.exists() {
-            return Some(current);
-        }
-        current = current.parent()?;
-    }
-}
-
-fn volume_available(path: &Path) -> Result<u64, BucketError> {
-    volume_available_impl(path)
-}
-
-#[cfg(unix)]
-fn volume_available_impl(path: &Path) -> Result<u64, BucketError> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| BucketError::Unreadable("storage path contains an interior NUL"))?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
-    if rc != 0 {
-        return Err(BucketError::Unreadable(
-            "host volume quota could not be read",
-        ));
-    }
-    let stat = unsafe { stat.assume_init() };
-    let fragment = if stat.f_frsize != 0 {
-        stat.f_frsize as u64
-    } else {
-        stat.f_bsize as u64
-    };
-    Ok(fragment.saturating_mul(stat.f_bavail as u64))
-}
-
-#[cfg(windows)]
-fn volume_available_impl(path: &Path) -> Result<u64, BucketError> {
-    use std::os::windows::ffi::OsStrExt;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetDiskFreeSpaceExW(
-            directory: *const u16,
-            available: *mut u64,
-            total: *mut u64,
-            free: *mut u64,
-        ) -> i32;
-    }
-
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    wide.push(0);
-    let mut available = 0_u64;
-    let mut total = 0_u64;
-    let mut free = 0_u64;
-    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) };
-    if ok == 0 {
-        return Err(BucketError::Unreadable(
-            "host volume quota could not be read",
-        ));
-    }
-    let _ = (total, free);
-    Ok(available)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn volume_available_impl(_path: &Path) -> Result<u64, BucketError> {
-    Err(BucketError::Unsupported(
-        "this platform has no Storage Buckets volume adapter",
-    ))
+fn write_expires(dir: &Path, expires: f64) -> Result<(), BucketError> {
+    fs::write(dir.join(EXPIRES_NAME), expires.to_string())
+        .map_err(|_| BucketError::Unreadable("storage bucket metadata could not be written"))
 }
 
 #[cfg(test)]
@@ -590,13 +441,12 @@ mod tests {
         assert!(!persisted("app-data"));
         assert!(!persist("app-data"));
         assert!(!persisted("app-data"));
-        assert!(
-            !dir.path()
-                .join(BUCKETS_DIR)
-                .join("app-data")
-                .join(PERSIST_MARKER)
-                .exists()
-        );
+        assert!(!dir
+            .path()
+            .join(BUCKETS_DIR)
+            .join("app-data")
+            .join(PERSIST_MARKER)
+            .exists());
         reset();
     }
 
@@ -607,13 +457,12 @@ mod tests {
         crate::capability_gate::grant("persistent-storage");
         assert!(persist("app-data"));
         assert!(persisted("app-data"));
-        assert!(
-            dir.path()
-                .join(BUCKETS_DIR)
-                .join("app-data")
-                .join(PERSIST_MARKER)
-                .is_file()
-        );
+        assert!(dir
+            .path()
+            .join(BUCKETS_DIR)
+            .join("app-data")
+            .join(PERSIST_MARKER)
+            .is_file());
         crate::capability_gate::reset();
         set_durable_root(Some(dir.path().to_path_buf()));
         assert!(!crate::capability_gate::is_granted("persistent-storage"));

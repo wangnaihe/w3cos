@@ -290,7 +290,15 @@ fn existing_ancestor(path: &Path) -> Option<&Path> {
     }
 }
 
-fn path_size(path: &Path) -> Result<u64, EstimateError> {
+/// Available bytes on the volume that contains `path` (or an existing ancestor).
+pub(crate) fn volume_available_for(path: &Path) -> Result<u64, EstimateError> {
+    let existing = existing_ancestor(path).ok_or(EstimateError::Unreadable(
+        "no readable storage volume is available",
+    ))?;
+    volume_available(existing)
+}
+
+pub(crate) fn path_size(path: &Path) -> Result<u64, EstimateError> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
