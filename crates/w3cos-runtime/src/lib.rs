@@ -3,7 +3,8 @@
     any(
         feature = "web-geolocation",
         feature = "host-speech-synthesis",
-        feature = "host-web-share"
+        feature = "host-web-share",
+        feature = "host-media-session"
     )
 ))]
 extern crate objc2_06 as objc2;
@@ -153,6 +154,7 @@ pub mod media;
 pub mod media_capabilities_web;
 pub mod media_devices_web;
 pub mod media_recording_web;
+pub mod media_session_host;
 pub mod media_session_web;
 pub mod media_source_web;
 mod mem_dump;

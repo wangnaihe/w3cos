@@ -9322,6 +9322,13 @@ impl ApplicationHandler for App {
             self.request_repaint();
         }
 
+        // Media-center / media-key actions are queued by the host adapter
+        // thread. Deliver them on this turn so page handlers can run.
+        if crate::media_session_host::flush_host_actions() > 0 {
+            self.rebuild_if_dirty();
+            self.request_repaint();
+        }
+
         // A due JS timer is eligible at every native task boundary. Limiting
         // this to ResumeTimeReached starves setTimeout(0) while redraw, touch,
         // or IME polling keeps the loop in Poll/WaitCancelled turns.

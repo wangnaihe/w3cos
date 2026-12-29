@@ -575,6 +575,13 @@ precede ecosystem breadth or migration tooling.
   action registration/removal and a host action-dispatch entry point.
   Publishing to platform media centers and receiving media-key actions require
   an adapter and emit a warning.
+- [x] Publish desktop Media Session metadata and playback state through
+  `host-media-session` (Linux MPRIS, macOS `MPNowPlayingInfoCenter` /
+  `MPRemoteCommandCenter`, Windows `SystemMediaTransportControls`) and
+  deliver host media keys to page action handlers. A missing adapter keeps
+  the warning and in-page state. A missing session bus or media center
+  fails explicitly and never fabricates a successful publication. Host
+  injection remains for tests.
 - [x] Expose Battery Status (`navigator.getBattery()`, `BatteryManager`) with a
   Promise singleton, dynamic telemetry getters, EventTarget change lifecycle,
   and a host update entry point. The default full/charging snapshot warns until

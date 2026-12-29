@@ -8,7 +8,7 @@ description = "W3C OS native runtime — layout engine, renderer, window manager
 autobins = false
 
 [features]
-default = ["gpu", "cpu-render", "skia", "web-graphics-advanced", "web-media-advanced", "web-gamepad", "web-device-access", "web-sensors", "web-serial", "web-midi", "web-geolocation", "web-bluetooth", "host-tray", "host-keyring", "host-file-picker", "host-speech-synthesis", "host-eyedropper", "host-badging", "host-web-share", "image-png", "image-jpeg", "image-webp", "image-gif", "image-bmp", "image-ico"]
+default = ["gpu", "cpu-render", "skia", "web-graphics-advanced", "web-media-advanced", "web-gamepad", "web-device-access", "web-sensors", "web-serial", "web-midi", "web-geolocation", "web-bluetooth", "host-tray", "host-keyring", "host-file-picker", "host-speech-synthesis", "host-eyedropper", "host-badging", "host-web-share", "host-media-session", "image-png", "image-jpeg", "image-webp", "image-gif", "image-bmp", "image-ico"]
 gpu = ["dep:vello", "dep:skrifa", "dep:pollster", "dep:bytemuck"]
 cpu-render = ["dep:tiny-skia", "dep:softbuffer"]
 skia = ["dep:skia-safe", "skia-safe/svg", "dep:rustybuzz", "dep:unicode-ccc"]
@@ -87,6 +87,11 @@ host-badging = []
 # + AppKit). Windows uses DataTransferManager. Ordinary AOT linkage leaves
 # this off. The default feature set and the desktop shell turn it back on.
 host-web-share = ["dep:zbus", "dep:objc2_06", "dep:objc2-foundation", "dep:windows"]
+# Desktop `navigator.mediaSession` media-center publication. Linux exports
+# MPRIS on the existing session-bus client (no extra crates). macOS uses
+# MPNowPlayingInfoCenter / MPRemoteCommandCenter (objc2). Windows uses
+# SystemMediaTransportControls. Ordinary AOT linkage leaves this off.
+host-media-session = ["dep:objc2_06", "dep:objc2-foundation", "dep:windows"]
 # `image/avif` is an encoder backed by ravif/rav1e; it does not provide AVIF
 # decoding. Keep it outside the ordinary browser/mobile raster closure until an
 # application exposes an actual AVIF encoding surface.
@@ -287,7 +292,7 @@ hidapi = { version = "2.6.7", optional = true, default-features = false, feature
 notify-rust = "4"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.61", optional = true, features = ["ApplicationModel_DataTransfer", "Devices_Geolocation", "Foundation", "Storage", "Win32_Foundation", "Win32_Media_Speech", "Win32_System_Com", "Win32_System_WinRT", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61", optional = true, features = ["ApplicationModel_DataTransfer", "Devices_Geolocation", "Foundation", "Media", "Storage", "Win32_Foundation", "Win32_Media_Speech", "Win32_System_Com", "Win32_System_WinRT", "Win32_UI_WindowsAndMessaging"] }
 nokhwa = { version = "0.10.11", default-features = false, optional = true, features = ["input-msmf", "decoding"] }
 hidapi = { version = "2.6.7", optional = true, default-features = false, features = ["windows-native"] }
 

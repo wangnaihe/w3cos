@@ -24153,6 +24153,7 @@ pub fn reset_bridge() {
     }
     crate::cookie_store_web::reset_document_context();
     crate::trusted_types_web::reset();
+    crate::media_session_host::reset();
     crate::web_share::reset();
     crate::user_activation_web::reset();
     crate::launch_handler_web::reset_realm();
