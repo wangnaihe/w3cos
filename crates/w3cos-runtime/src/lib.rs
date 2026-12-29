@@ -222,6 +222,7 @@ pub mod speech_synthesis_web;
 pub mod speech_web;
 pub mod state;
 pub mod storage;
+pub(crate) mod storage_buckets;
 pub mod storage_buckets_web;
 pub(crate) mod storage_manager;
 pub mod storage_manager_web;

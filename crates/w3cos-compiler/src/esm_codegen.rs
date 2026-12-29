@@ -9434,6 +9434,13 @@ fn main() {
         ),
         "StorageManager estimate, persistence and OPFS lifecycle: {r:?}"
     );
+    let buckets_root = std::env::temp_dir().join(format!(
+        "w3cos-storage-buckets-esm-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&buckets_root);
+    std::fs::create_dir_all(&buckets_root).unwrap();
+    w3cos_runtime::storage_buckets_web::set_durable_root(Some(buckets_root.clone()));
     let r = m0::m0_storageBucketsShape(vec![]);
     assert!(
         matches_js_string!(&r, s, s == "function:function:true:function:function:function:function:"),
@@ -9445,6 +9452,8 @@ fn main() {
         matches_js_string!(&r, s, s == "true:app-data:1234:true:true:function:app-data:TypeError"),
         "Storage Buckets open/keys metadata and invalid-name lifecycle: {r:?}"
     );
+    w3cos_runtime::storage_buckets_web::set_durable_root(None);
+    let _ = std::fs::remove_dir_all(&buckets_root);
     let r = m0::m0_userActivationShape(vec![]);
     assert!(
         matches_js_string!(&r, s, s == "function:true:false:false"),
