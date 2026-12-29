@@ -517,7 +517,8 @@ pub use imp::LiveOutput;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio_render::{GraphSnapshot, NodeKind, NodeSnapshot, Schedule, Waveform};
+    use crate::audio_param::ParamTimeline;
+    use crate::audio_render::{GraphSnapshot, NodeKind, NodeSnapshot, Schedule, Waveform, Wire};
 
     /// Opens the default output device and plays a quiet tone. This is
     /// opt-in (`W3COS_AUDIO_DEVICE_TESTS=1`) so `cargo test` never makes a
@@ -541,14 +542,16 @@ mod tests {
             1,
             NodeSnapshot {
                 kind: NodeKind::Destination,
-                inputs: vec![3],
+                inputs: vec![Wire::from_node(3)],
             },
         );
         graph.nodes.insert(
             3,
             NodeSnapshot {
-                kind: NodeKind::Gain { gain: 0.05 },
-                inputs: vec![2],
+                kind: NodeKind::Gain {
+                    gain: ParamTimeline::constant(0.05),
+                },
+                inputs: vec![Wire::from_node(2)],
             },
         );
         graph.nodes.insert(
@@ -557,8 +560,8 @@ mod tests {
                 kind: NodeKind::Oscillator {
                     waveform: Some(Waveform::Sine),
                     table: None,
-                    frequency: 440.0,
-                    detune: 0.0,
+                    frequency: ParamTimeline::constant(440.0),
+                    detune: ParamTimeline::constant(0.0),
                     schedule: Schedule {
                         start: Some(0.0),
                         stop: None,
