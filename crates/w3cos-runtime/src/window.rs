@@ -8051,14 +8051,100 @@ fn host_indices_from_actions(actions: &[EventAction]) -> HashMap<u64, usize> {
         .collect()
 }
 
+/// Clip rects by box index, read-only once built. Few entries are a sorted
+/// list; many entries add a dense box-index table pointing into that list.
+/// Duplicate box indices keep the last rect, as collecting into a
+/// HashMap did.
+#[derive(Debug, Default, Clone)]
+struct ScrollClipRects {
+    entries: Vec<(usize, LayoutRect)>,
+    /// Box index -> position in entries (u32::MAX: none). Empty when the
+    /// list is small or the box indices are too sparse for a dense table.
+    dense: Vec<u32>,
+}
+
+const SCROLL_CLIP_SMALL: usize = 8;
+const SCROLL_CLIP_MAX_DENSE: usize = 1 << 22;
+
+impl ScrollClipRects {
+    fn from_entries(entries: impl IntoIterator<Item = (usize, LayoutRect)>) -> Self {
+        let mut entries: Vec<(usize, LayoutRect)> = entries.into_iter().collect();
+        if entries.windows(2).any(|pair| pair[0].0 > pair[1].0) {
+            // Stable: among equal box indices the later input stays later.
+            entries.sort_by_key(|entry| entry.0);
+        }
+        let mut out = 0usize;
+        for i in 0..entries.len() {
+            if out > 0 && entries[out - 1].0 == entries[i].0 {
+                entries[out - 1] = entries[i];
+            } else {
+                entries[out] = entries[i];
+                out += 1;
+            }
+        }
+        entries.truncate(out);
+        let mut dense = Vec::new();
+        if entries.len() > SCROLL_CLIP_SMALL && entries.len() < u32::MAX as usize {
+            let max = entries[entries.len() - 1].0;
+            if max < SCROLL_CLIP_MAX_DENSE && max + 1 <= entries.len().saturating_mul(4096) {
+                dense = vec![u32::MAX; max + 1];
+                for (at, &(index, _)) in entries.iter().enumerate() {
+                    dense[index] = at as u32;
+                }
+            }
+        }
+        Self { entries, dense }
+    }
+
+    /// Position of index in this lookup's entry list.
+    #[inline]
+    fn find(&self, index: usize) -> Option<usize> {
+        if !self.dense.is_empty() {
+            let at = *self.dense.get(index)?;
+            (at != u32::MAX).then_some(at as usize)
+        } else if self.entries.len() <= SCROLL_CLIP_SMALL {
+            self.entries.iter().position(|entry| entry.0 == index)
+        } else {
+            self.entries
+                .binary_search_by_key(&index, |entry| entry.0)
+                .ok()
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: &usize) -> Option<&LayoutRect> {
+        self.find(*index).map(|at| &self.entries[at].1)
+    }
+
+    #[inline]
+    fn contains_key(&self, index: &usize) -> bool {
+        self.find(*index).is_some()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+impl FromIterator<(usize, LayoutRect)> for ScrollClipRects {
+    fn from_iter<I: IntoIterator<Item = (usize, LayoutRect)>>(iter: I) -> Self {
+        Self::from_entries(iter)
+    }
+}
+
+type SharedScrollClipRects = (
+    std::sync::Arc<ScrollClipRects>,
+    std::sync::Arc<ScrollClipRects>,
+);
+
 /// Per-scroller clip rects and membership, rebuilt on layout like Blink's
 /// `ScrollTree`. Scroll frames reuse the clips and only apply live offsets.
 struct ScrollTreeClips {
     node_len: usize,
     scrollable: Vec<(usize, LayoutRect)>,
     clip_only: Vec<(usize, LayoutRect)>,
-    scrollable_rect: HashMap<usize, LayoutRect>,
-    clip_only_rect: HashMap<usize, LayoutRect>,
+    scrollable_rect: std::sync::Arc<ScrollClipRects>,
+    clip_only_rect: std::sync::Arc<ScrollClipRects>,
 }
 
 thread_local! {
@@ -8094,6 +8180,8 @@ pub(crate) fn publish_scroll_tree_clips<T: PaintNodeView>(
             )
         })
         .collect();
+    let scrollable_rect = std::sync::Arc::new(scrollable_rect);
+    let clip_only_rect = std::sync::Arc::new(clip_only_rect);
     SCROLL_TREE_CLIPS.with(|slot| {
         *slot.borrow_mut() = Some(ScrollTreeClips {
             node_len: scroll_ancestor.len(),
@@ -8112,7 +8200,7 @@ fn cached_scroll_tree_clips(
     scroll_ancestor: &[Option<usize>],
     scrollable: &[(usize, LayoutRect, ScrollExtent)],
     clip_only: &[(usize, LayoutRect)],
-) -> Option<(HashMap<usize, LayoutRect>, HashMap<usize, LayoutRect>)> {
+) -> Option<SharedScrollClipRects> {
     SCROLL_TREE_CLIPS.with(|slot| {
         let cache = slot.borrow();
         let cache = cache.as_ref()?;
@@ -8123,7 +8211,12 @@ fn cached_scroll_tree_clips(
                 .zip(scrollable)
                 .all(|(kept, now)| kept.0 == now.0 && kept.1 == now.1);
         (cache.node_len == scroll_ancestor.len() && same_scrollable && cache.clip_only == clip_only)
-            .then(|| (cache.scrollable_rect.clone(), cache.clip_only_rect.clone()))
+            .then(|| {
+                (
+                    std::sync::Arc::clone(&cache.scrollable_rect),
+                    std::sync::Arc::clone(&cache.clip_only_rect),
+                )
+            })
     })
 }
 
@@ -8293,7 +8386,10 @@ fn build_scroll_info_fast<T: PaintNodeView>(
                         )
                     })
                     .collect();
-                (scrollable_rect, clip_only_rect)
+                (
+                    std::sync::Arc::new(scrollable_rect),
+                    std::sync::Arc::new(clip_only_rect),
+                )
             })
         };
     let shared = scroll_info_shared_mode();
@@ -8534,7 +8630,10 @@ fn build_scroll_info_fast<T: PaintNodeView>(
         }
         None
     };
-    let mut memo: HashMap<usize, Option<(f32, f32, LayoutRect)>> = HashMap::new();
+    // One memo slot per scroll or clip container: scrollable entries first,
+    // then clip-only entries.
+    type ScrollInfoValue = Option<(f32, f32, LayoutRect)>;
+    let mut memo: Vec<Option<ScrollInfoValue>> = Vec::new();
     let (mut shared_hits, mut mismatches) = (0u64, 0u64);
     let mut out = Vec::with_capacity(scroll_ancestor.len());
     for (idx, ancestor) in scroll_ancestor.iter().enumerate() {
@@ -8542,10 +8641,14 @@ fn build_scroll_info_fast<T: PaintNodeView>(
             out.push(None);
             continue;
         };
-        if !scrollable_rect.contains_key(&anc_idx) && !clip_only_rect.contains_key(&anc_idx) {
+        let memo_at = if let Some(at) = scrollable_rect.find(anc_idx) {
+            at
+        } else if let Some(at) = clip_only_rect.find(anc_idx) {
+            scrollable_rect.len() + at
+        } else {
             out.push(None);
             continue;
-        }
+        };
         let sticky = if retained_prepaint.is_some() {
             sticky_from_tables(idx)
         } else {
@@ -8553,13 +8656,18 @@ fn build_scroll_info_fast<T: PaintNodeView>(
         };
         let value = if sticky.is_some() {
             entry(ancestor, sticky)
-        } else if let Some(value) = memo.get(&anc_idx) {
-            shared_hits += 1;
-            *value
         } else {
-            let value = entry(ancestor, None);
-            memo.insert(anc_idx, value);
-            value
+            if memo.is_empty() {
+                memo.resize(scrollable_rect.len() + clip_only_rect.len(), None);
+            }
+            if let Some(value) = memo[memo_at] {
+                shared_hits += 1;
+                value
+            } else {
+                let value = entry(ancestor, None);
+                memo[memo_at] = Some(value);
+                value
+            }
         };
         out.push(value);
     }
@@ -8587,7 +8695,7 @@ fn build_scroll_info_fast<T: PaintNodeView>(
 fn accumulated_outer_scroll_transform(
     mut ancestor: Option<usize>,
     scroll_ancestor: &[Option<usize>],
-    scrollable_rect: &HashMap<usize, LayoutRect>,
+    scrollable_rect: &ScrollClipRects,
     offsets: &HashMap<usize, (f32, f32)>,
     overscroll_states: &HashMap<usize, OverscrollState>,
 ) -> (f32, f32) {
@@ -8607,7 +8715,7 @@ fn accumulated_outer_scroll_transform(
 fn nearest_scrollable_ancestor(
     mut ancestor: Option<usize>,
     scroll_ancestor: &[Option<usize>],
-    scrollable_rect: &HashMap<usize, LayoutRect>,
+    scrollable_rect: &ScrollClipRects,
 ) -> Option<usize> {
     while let Some(index) = ancestor {
         if scrollable_rect.contains_key(&index) {
@@ -8621,7 +8729,7 @@ fn nearest_scrollable_ancestor(
 fn outer_scrollport_visual_clip(
     mut ancestor: Option<usize>,
     scroll_ancestor: &[Option<usize>],
-    scrollable_rect: &HashMap<usize, LayoutRect>,
+    scrollable_rect: &ScrollClipRects,
     offsets: &HashMap<usize, (f32, f32)>,
     overscroll_states: &HashMap<usize, OverscrollState>,
 ) -> Option<LayoutRect> {
@@ -11521,7 +11629,7 @@ mod scroll_physics_tests {
             width: 100.0,
             height: 100.0,
         };
-        let scrollable = HashMap::from([(1, scrollport)]);
+        let scrollable = ScrollClipRects::from_entries([(1, scrollport)]);
         let ancestors = vec![None, None, Some(1), Some(2)];
         assert_eq!(
             nearest_scrollable_ancestor(Some(2), &ancestors, &scrollable),
@@ -13055,5 +13163,248 @@ mod uitest_target_tests {
         assert_eq!(next.get(&22), Some(&0));
         assert_eq!(next.get(&11), Some(&2));
         assert_eq!(next.get(&33), None);
+    }
+}
+
+#[cfg(test)]
+mod compact_scroll_clip_tests {
+    use super::*;
+
+    fn rect(i: usize) -> LayoutRect {
+        LayoutRect {
+            x: i as f32,
+            y: (i * 2) as f32,
+            width: 100.0 + i as f32,
+            height: 80.0,
+        }
+    }
+
+    struct Node {
+        style: w3cos_std::style::Style,
+        parent: Option<usize>,
+    }
+
+    impl PaintNodeView for Node {
+        fn paint_style(&self) -> &w3cos_std::style::Style {
+            &self.style
+        }
+        fn paint_parent(&self) -> Option<usize> {
+            self.parent
+        }
+    }
+
+    #[test]
+    fn compact_scroll_clip_lookup_matches_hash_map() {
+        let cases: Vec<Vec<(usize, LayoutRect)>> = vec![
+            Vec::new(),
+            vec![(3, rect(3))],
+            vec![(5, rect(5)), (1, rect(1)), (5, rect(9)), (0, rect(0))],
+            (0..8).rev().map(|i| (i * 3, rect(i))).collect(),
+            (0..40).rev().map(|i| (i * 3, rect(i))).collect(),
+            (0..40)
+                .rev()
+                .flat_map(|i| [(i * 2, rect(i)), (i * 2, rect(i + 100))])
+                .collect(),
+            (0..12)
+                .map(|i| (SCROLL_CLIP_MAX_DENSE + i * 7, rect(i)))
+                .collect(),
+            vec![(usize::MAX, rect(1)), (2, rect(2))],
+        ];
+        for (case, input) in cases.iter().enumerate() {
+            let old: HashMap<usize, LayoutRect> = input.iter().copied().collect();
+            let new = ScrollClipRects::from_entries(input.iter().copied());
+            assert_eq!(new.len(), old.len(), "case {case}");
+            let mut probes: Vec<usize> = (0..130).collect();
+            probes.extend(input.iter().map(|entry| entry.0));
+            probes.extend(input.iter().filter_map(|entry| entry.0.checked_add(1)));
+            probes.push(usize::MAX);
+            for probe in probes {
+                assert_eq!(
+                    new.get(&probe),
+                    old.get(&probe),
+                    "case {case}, probe {probe}"
+                );
+                assert_eq!(
+                    new.contains_key(&probe),
+                    old.contains_key(&probe),
+                    "case {case}, probe {probe}"
+                );
+            }
+        }
+        assert!(
+            ScrollClipRects::from_entries((0..8).map(|i| (i, rect(i))))
+                .dense
+                .is_empty()
+        );
+        assert!(
+            !ScrollClipRects::from_entries((0..9).map(|i| (i, rect(i))))
+                .dense
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cached_scroll_clips_share_storage_and_republish_on_change() {
+        let extent = ScrollExtent {
+            max_x: 0.0,
+            max_y: 100.0,
+        };
+        let nodes: Vec<Node> = (0..4)
+            .map(|i: usize| Node {
+                style: w3cos_std::style::Style::default(),
+                parent: i.checked_sub(1),
+            })
+            .collect();
+        let ancestors = vec![None, Some(1), Some(1), Some(3)];
+        let scrollable = vec![(1, rect(1), extent)];
+        let clip_only = vec![(3, rect(3))];
+        SCROLL_TREE_CLIPS.with(|slot| *slot.borrow_mut() = None);
+        assert!(cached_scroll_tree_clips(&ancestors, &scrollable, &clip_only).is_none());
+
+        publish_scroll_tree_clips(&ancestors, &scrollable, &clip_only, &nodes);
+        let first = cached_scroll_tree_clips(&ancestors, &scrollable, &clip_only).unwrap();
+        let second = cached_scroll_tree_clips(&ancestors, &scrollable, &clip_only).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first.0, &second.0));
+        assert!(std::sync::Arc::ptr_eq(&first.1, &second.1));
+
+        let changed = vec![(1, rect(7), extent)];
+        assert!(cached_scroll_tree_clips(&ancestors, &changed, &clip_only).is_none());
+        publish_scroll_tree_clips(&ancestors, &changed, &clip_only, &nodes);
+        let third = cached_scroll_tree_clips(&ancestors, &changed, &clip_only).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first.0, &third.0));
+        let expected = crate::paint_artifact::overflow_clip_rect(&nodes[1].style, rect(7));
+        assert_eq!(third.0.get(&1), Some(&expected));
+        // A reader holding the earlier clips still sees them unchanged.
+        let before = crate::paint_artifact::overflow_clip_rect(&nodes[1].style, rect(1));
+        assert_eq!(first.0.get(&1), Some(&before));
+        SCROLL_TREE_CLIPS.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    #[test]
+    fn compact_scroll_info_shared_matches_verified_build() {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SCROLL_INFO_SHARED_OVERRIDE.with(|mode| mode.set(None));
+                SCROLL_TREE_CLIPS.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        let _restore = Restore;
+        let extent = ScrollExtent {
+            max_x: 0.0,
+            max_y: 1000.0,
+        };
+        // Few containers (small lists) and many containers (dense tables).
+        for containers in [3usize, 20] {
+            // Node 0 root; each container k is node 1 + 3k, followed by a
+            // child and a sticky child.
+            let count = 1 + containers * 3;
+            let mut nodes = Vec::new();
+            let mut ancestors = Vec::new();
+            let mut scrollable = Vec::new();
+            let mut clip_only = Vec::new();
+            let mut offsets = HashMap::new();
+            let mut layouts = Vec::new();
+            nodes.push(Node {
+                style: w3cos_std::style::Style::default(),
+                parent: None,
+            });
+            ancestors.push(None);
+            layouts.push((rect(0), 0));
+            for k in 0..containers {
+                let c = 1 + k * 3;
+                let parent_scroll = if k == 0 { None } else { Some(1 + (k - 1) * 3) };
+                nodes.push(Node {
+                    style: w3cos_std::style::Style::default(),
+                    parent: Some(parent_scroll.unwrap_or(0)),
+                });
+                ancestors.push(parent_scroll);
+                nodes.push(Node {
+                    style: w3cos_std::style::Style::default(),
+                    parent: Some(c),
+                });
+                ancestors.push(Some(c));
+                let mut sticky = w3cos_std::style::Style::default();
+                if k % 2 == 0 {
+                    sticky.position = Position::Sticky;
+                }
+                nodes.push(Node {
+                    style: sticky,
+                    parent: Some(c),
+                });
+                ancestors.push(Some(c));
+                for i in c..c + 3 {
+                    layouts.push((rect(i), i));
+                }
+                if k % 3 == 2 {
+                    clip_only.push((c, rect(c)));
+                } else {
+                    scrollable.push((c, rect(c), extent));
+                }
+                offsets.insert(c, (k as f32, (k * 5) as f32));
+            }
+            assert_eq!(nodes.len(), count);
+            // Unsorted containers exercise ordering during construction.
+            scrollable.reverse();
+            let input = |nodes: &[Node]| {
+                build_scroll_info_fast(
+                    &ancestors,
+                    &scrollable,
+                    &clip_only,
+                    &offsets,
+                    &HashMap::new(),
+                    &layouts,
+                    nodes,
+                    None,
+                    800.0,
+                    600.0,
+                )
+            };
+            SCROLL_TREE_CLIPS.with(|slot| *slot.borrow_mut() = None);
+            SCROLL_INFO_SHARED_OVERRIDE.with(|mode| mode.set(Some(0)));
+            let separate = input(&nodes);
+            SCROLL_INFO_SHARED_OVERRIDE.with(|mode| mode.set(Some(1)));
+            let shared = input(&nodes);
+            SCROLL_INFO_SHARED_OVERRIDE.with(|mode| mode.set(Some(2)));
+            let verified = input(&nodes);
+            assert_eq!(shared.len(), count);
+            assert_eq!(shared, verified);
+            assert_eq!(shared, separate);
+            assert!(shared.iter().any(Option::is_some));
+
+            let old_scrollable: HashMap<usize, LayoutRect> =
+                scrollable.iter().map(|(i, r, _)| (*i, *r)).collect();
+            let cached = cached_scroll_tree_clips(&ancestors, &scrollable, &clip_only).unwrap();
+            for i in 0..count {
+                let expected_old = {
+                    let mut current = Some(i);
+                    let mut found = None;
+                    while let Some(at) = current {
+                        if old_scrollable.contains_key(&at) {
+                            found = Some(at);
+                            break;
+                        }
+                        current = ancestors[at];
+                    }
+                    found
+                };
+                // Membership is unchanged by the clip computation.
+                assert_eq!(cached.0.contains_key(&i), old_scrollable.contains_key(&i));
+                let mut current = Some(i);
+                let mut found = None;
+                while let Some(at) = current {
+                    if cached.0.contains_key(&at) {
+                        found = Some(at);
+                        break;
+                    }
+                    current = ancestors[at];
+                }
+                assert_eq!(found, expected_old);
+                assert_eq!(
+                    nearest_scrollable_ancestor(Some(i), &ancestors, &cached.0),
+                    expected_old
+                );
+            }
+        }
     }
 }
