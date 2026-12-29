@@ -31,6 +31,7 @@ thread_local! {
     static PICKER_ABORTED: Cell<bool> = const { Cell::new(false) };
     static PICKER_UNAVAILABLE: Cell<bool> = const { Cell::new(false) };
     static LAST_PICKER_DIR: RefCell<HashMap<String, PathBuf>> = RefCell::new(HashMap::new());
+    static OPFS_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
 const CLASS_NAMES: &[&str] = &[
@@ -142,8 +143,17 @@ pub fn class_for(name: &'static str) -> Value {
     })
 }
 
-fn opfs_root_path() -> PathBuf {
-    std::env::temp_dir().join("w3cos-opfs")
+pub(crate) fn opfs_root_path() -> PathBuf {
+    OPFS_ROOT.with(|slot| {
+        slot.borrow()
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("w3cos-opfs"))
+    })
+}
+
+/// Point this thread's OPFS root at `path`. `None` restores the temp default.
+pub(crate) fn set_opfs_root(path: Option<PathBuf>) {
+    OPFS_ROOT.with(|slot| *slot.borrow_mut() = path);
 }
 
 fn valid_child_name(name: &str) -> bool {
@@ -1175,6 +1185,7 @@ pub fn reset() {
     PICKER_ABORTED.with(|slot| slot.set(false));
     PICKER_UNAVAILABLE.with(|slot| slot.set(false));
     LAST_PICKER_DIR.with(|slot| slot.borrow_mut().clear());
+    OPFS_ROOT.with(|slot| *slot.borrow_mut() = None);
 }
 
 #[cfg(test)]

@@ -217,6 +217,7 @@ pub mod speech_web;
 pub mod state;
 pub mod storage;
 pub mod storage_buckets_web;
+pub(crate) mod storage_manager;
 pub mod storage_manager_web;
 pub mod streams;
 pub mod streams_web;

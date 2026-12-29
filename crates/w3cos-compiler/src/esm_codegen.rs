@@ -6873,8 +6873,17 @@ export function getNetworkInformationChangeLog() { return networkInformationChan
 let storageManagerLog = "";
 export function storageManagerShape() {
   navigator.storage.estimate().then((estimate) => {
-    storageManagerLog = estimate.usage + ":" + estimate.quota + ":" +
-      typeof estimate.usageDetails;
+    storageManagerLog = [
+      typeof estimate.usage,
+      typeof estimate.quota,
+      estimate.quota > 0,
+      estimate.usage >= 0 && estimate.usage <= estimate.quota,
+      typeof estimate.usageDetails,
+      typeof estimate.usageDetails.indexedDB,
+      typeof estimate.usageDetails.fileSystem
+    ].join(":");
+  }, (error) => {
+    storageManagerLog = error.name;
   });
   navigator.storage.persisted().then((value) => {
     storageManagerLog += ":" + value;
@@ -6882,7 +6891,9 @@ export function storageManagerShape() {
   navigator.storage.persist().then((value) => {
     storageManagerLog += ":" + value;
   });
-  navigator.storage.getDirectory().catch((error) => {
+  navigator.storage.getDirectory().then((dir) => {
+    storageManagerLog += ":" + dir.name + ":" + dir.kind;
+  }, (error) => {
     storageManagerLog += ":" + error.name;
   });
   return typeof StorageManager + ":" +
@@ -9373,8 +9384,12 @@ fn main() {
     w3cos_runtime::jsdom::drain_microtasks();
     let r = m0::m0_getStorageManagerLog(vec![]);
     assert!(
-        matches_js_string!(&r, s, s == "0:0:object:false:false"),
-        "StorageManager estimate, persistence and OPFS fallback lifecycle: {r:?}"
+        matches_js_string!(
+            &r,
+            s,
+            s == "number:number:true:true:object:number:number:false:false:w3cos-opfs:directory"
+        ),
+        "StorageManager estimate, persistence and OPFS lifecycle: {r:?}"
     );
     let r = m0::m0_storageBucketsShape(vec![]);
     assert!(
