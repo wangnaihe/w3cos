@@ -58,6 +58,7 @@ const FEATURE_CRATES: &[(&str, &[&str])] = &[
             "zbus_secret_service_keyring_store",
         ],
     ),
+    ("host-file-picker", &["=rfd", "ashpd"]),
     (
         "image-codecs",
         &[
@@ -395,6 +396,31 @@ mod tests {
                 .unwrap()
                 .bytes,
             10
+        );
+        let picker = feature_bytes(&[
+            CrateBytes {
+                name: "rfd".into(),
+                bytes: 8,
+                symbols: 1,
+            },
+            CrateBytes {
+                name: "ashpd".into(),
+                bytes: 5,
+                symbols: 1,
+            },
+            CrateBytes {
+                name: "rfd_extras".into(),
+                bytes: 2,
+                symbols: 1,
+            },
+        ]);
+        assert_eq!(
+            picker
+                .iter()
+                .find(|item| item.feature == "host-file-picker")
+                .unwrap()
+                .bytes,
+            13
         );
     }
 

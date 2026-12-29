@@ -58,6 +58,7 @@ pub mod encrypted_media_web;
 pub mod eventsource;
 pub mod experimental_web;
 pub mod fetch;
+pub mod file_picker_host;
 pub mod file_system_web;
 pub mod files;
 pub mod filter;
