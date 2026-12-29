@@ -1498,7 +1498,84 @@ fn lookup_dom_prototype(prototype: &Value, key: &str, receiver: &Value) -> Optio
 }
 
 fn inherited_prototype_value(node: u32, key: &str, receiver: &Value) -> Option<Value> {
-    lookup_dom_prototype(&cached_node_prototype(node), key, receiver)
+    inherited_prototype_value_from(&cached_node_prototype(node), key, receiver)
+}
+
+/// Walk `prototype` unless a warmed proof already showed this chain has no
+/// override for `key`. The proof is stored only for a miss, and only while
+/// the realm and shape epoch stay unchanged.
+fn inherited_prototype_value_from(prototype: &Value, key: &str, receiver: &Value) -> Option<Value> {
+    if prototype_lookup_cached_miss(prototype, key) {
+        return None;
+    }
+    let found = lookup_dom_prototype(prototype, key, receiver);
+    if found.is_none() {
+        remember_prototype_miss(prototype, key);
+    }
+    found
+}
+
+fn prototype_lookup_cached_miss(prototype: &Value, key: &str) -> bool {
+    let Some(bits) = prototype.object_identity_bits() else {
+        return false;
+    };
+    let generation = realm_generation();
+    let epoch = w3cos_core::intrinsics::dom_shape_epoch();
+    PROTO_MISS_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        cache.generation == generation
+            && cache.epoch == epoch
+            && cache.keys.get(&bits).is_some_and(|keys| keys.contains(key))
+    })
+}
+
+fn remember_prototype_miss(prototype: &Value, key: &str) {
+    let Some(bits) = prototype.object_identity_bits() else {
+        return;
+    };
+    watch_prototype_chain(prototype);
+    let generation = realm_generation();
+    let epoch = w3cos_core::intrinsics::dom_shape_epoch();
+    PROTO_MISS_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.generation != generation || cache.epoch != epoch {
+            cache.keys.clear();
+            cache.generation = generation;
+            cache.epoch = epoch;
+        }
+        cache.keys.entry(bits).or_default().insert(key.to_string());
+    });
+}
+
+fn watch_prototype_chain(prototype: &Value) {
+    let mut current = prototype.clone();
+    for _ in 0..64 {
+        w3cos_core::intrinsics::watch_dom_prototype(&current);
+        let Some(object) = current.object_ref_raw() else {
+            break;
+        };
+        let next = object.borrow().untrapped_prototype();
+        match next {
+            Some(next) if !next.is_nullish() => current = next,
+            _ => break,
+        }
+    }
+}
+
+type ProtoMissKeys = std::collections::HashSet<String, w3cos_std::fxhash::FxBuildHasher>;
+
+struct ProtoMissCache {
+    generation: u32,
+    epoch: u64,
+    keys: w3cos_std::fxhash::FxHashMap<u64, ProtoMissKeys>,
+}
+
+thread_local! {
+    static PROTO_MISS_CACHE: RefCell<ProtoMissCache> = RefCell::new(ProtoMissCache {
+        generation: 0,
+        epoch: 0,
+        keys: w3cos_std::fxhash::FxHashMap::default(),
+    });
 }
 
 fn cached_node_prototype(node: u32) -> Value {
@@ -1866,21 +1943,30 @@ fn matches_on(node: u32, args: &[Value]) -> Value {
     if args.is_empty() {
         type_error("matches requires one argument");
     }
-    let sel = arg(args, 0).to_js_string();
+    // Selector conversion stays ahead of the location/hash reads: a throwing
+    // `toString` must not observe those getters.
+    let selector_value = arg(args, 0);
+    with_value_text(&selector_value, |sel| matches_on_selector(node, args, sel))
+}
+
+fn matches_on_selector(node: u32, args: &[Value], sel: &str) -> Value {
     let owner_document = get_expando(node, "ownerDocument").unwrap_or_else(document_value);
-    let hash = owner_document
-        .get_property("location")
-        .get_property("hash")
-        .to_js_string();
+    let hash_value = owner_document.get_property("location").get_property("hash");
+    with_value_text(&hash_value, |hash| {
+        matches_on_selector_hash(node, args, sel, hash)
+    })
+}
+
+fn matches_on_selector_hash(node: u32, args: &[Value], sel: &str, hash: &str) -> Value {
     let target_id = hash.strip_prefix('#').filter(|target| !target.is_empty());
     if sel.contains(":popover-open") || sel.contains(":modal") || sel.contains(":focus") {
-        let parts = selector_chain_parts(&sel);
+        let parts = selector_chain_parts(sel);
         if parts.is_empty() {
             dom_exception("Invalid selector", "SyntaxError");
         }
         return Value::Bool(matches_selector_chain_in_scope(node, &parts, Some(node)));
     }
-    match dom::matches_selector_with_target(node, &sel, target_id) {
+    match dom::matches_selector_with_target(node, sel, target_id) {
         Ok(true) => Value::Bool(true),
         Ok(false) => {
             let relative_match = args
@@ -1888,7 +1974,7 @@ fn matches_on(node: u32, args: &[Value]) -> Value {
                 .and_then(node_id_of)
                 .filter(|scope| dom::node_type(*scope) == 1)
                 .is_some_and(|scope| {
-                    dom::matches_selector_relative_to_scope(node, &sel, scope, target_id)
+                    dom::matches_selector_relative_to_scope(node, sel, scope, target_id)
                         .is_ok_and(|matched| matched)
                 });
             Value::Bool(relative_match)
@@ -5396,7 +5482,7 @@ fn build_element_proxy() -> w3cos_core::ProxyHandler {
             if let Some(value) = get_expando(node, key) {
                 return value;
             }
-            if let Some(value) = lookup_dom_prototype(&prototype, key, receiver) {
+            if let Some(value) = inherited_prototype_value_from(&prototype, key, receiver) {
                 return value;
             }
             // 3. Computed DOM surface. The prototype miss above is the check
@@ -23858,6 +23944,13 @@ pub fn reset_bridge() {
     w3cos_core::promise::advance_realm_generation();
     ELEMENT_VALUES.with(|c| c.borrow_mut().clear());
     TREE_METHOD_CACHE.with(|cache| cache.borrow_mut().clear());
+    PROTO_MISS_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.keys.clear();
+        cache.generation = 0;
+        cache.epoch = 0;
+    });
+    w3cos_core::intrinsics::clear_watched_dom_prototypes();
     DISPATCH_METHOD.with(|slot| slot.borrow_mut().take());
     DISPATCH_OVERRIDE.with(|flag| flag.set(false));
     ADD_LISTENER_METHOD.with(|slot| slot.borrow_mut().take());
@@ -28911,6 +29004,147 @@ mod tests {
             Value::string("intrinsic-override")
         );
         proto.delete_property("removeChild");
+    }
+
+    #[test]
+    fn cached_dom_property_lookup_invalidates_prototype_overrides() {
+        setup();
+        let document = document_value();
+        let span = document.call_method("createElement", vec![Value::string("span")]);
+        document
+            .get_property("body")
+            .call_method("appendChild", vec![span.clone()]);
+        span.set_property("className", Value::string("bench active"));
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "bench active"
+        );
+        assert!(
+            span.get_property("parentNode")
+                .strict_eq(&document.get_property("body"))
+        );
+
+        let proto = window_value()
+            .get_property("HTMLSpanElement")
+            .get_property("prototype");
+        proto.set_property(
+            "__w3cos_getter_className",
+            Value::function(|_, _| Value::string("getter-override")),
+        );
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "getter-override",
+            "a prototype getter installed after a warmed miss must win"
+        );
+        proto.delete_property("__w3cos_getter_className");
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "bench active"
+        );
+
+        w3cos_core::object_value().call_method(
+            "assign",
+            vec![
+                proto.clone(),
+                Value::object(HashMap::from([(
+                    "parentNode".into(),
+                    Value::string("assign-parent"),
+                )])),
+            ],
+        );
+        assert_eq!(
+            span.get_property("parentNode").to_js_string(),
+            "assign-parent",
+            "Object.assign onto a warmed prototype must invalidate the property cache"
+        );
+        proto.delete_property("parentNode");
+        assert!(
+            span.get_property("parentNode")
+                .strict_eq(&document.get_property("body"))
+        );
+
+        w3cos_core::intrinsics::copy_data_properties(
+            &proto,
+            &Value::object(HashMap::from([(
+                "className".into(),
+                Value::string("spread-class"),
+            )])),
+        );
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "spread-class",
+            "object spread onto a warmed prototype must invalidate the property cache"
+        );
+        proto.delete_property("className");
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "bench active"
+        );
+
+        w3cos_core::class::define_field(&proto, "className", Value::string("field-class"));
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "field-class",
+            "class::define_field must invalidate the property cache"
+        );
+        proto.delete_property("className");
+
+        w3cos_core::class::define_property(
+            &proto,
+            "className",
+            &Value::object(HashMap::from([(
+                "get".into(),
+                Value::function(|_, _| Value::string("defined-getter")),
+            )])),
+        );
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "defined-getter",
+            "an object-literal accessor installed with defineProperty must win"
+        );
+        proto.delete_property("className");
+        proto.delete_property("__w3cos_getter_className");
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "bench active"
+        );
+
+        let custom = Value::object(HashMap::from([(
+            "className".into(),
+            Value::string("custom-proto"),
+        )]));
+        let _ = span.get_property("constructor");
+        w3cos_core::class::set_prototype_of(&span, &custom);
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "custom-proto",
+            "a custom prototype must not reuse the builtin miss cache"
+        );
+
+        let hits = Rc::new(Cell::new(0u32));
+        let observed = Rc::clone(&hits);
+        let handler = ProxyBuilder::new()
+            .get(move |_target, key, _receiver| {
+                if key == "className" {
+                    observed.set(observed.get() + 1);
+                    return Value::string("proxy-class");
+                }
+                Value::Undefined
+            })
+            .build();
+        let proxy = Value::proxied_host_object(&[], handler);
+        let proxied = document.call_method("createElement", vec![Value::string("span")]);
+        let _ = proxied.get_property("constructor");
+        w3cos_core::class::set_prototype_of(&proxied, &proxy);
+        assert_eq!(
+            proxied.get_property("className").to_js_string(),
+            "proxy-class"
+        );
+        assert_eq!(
+            hits.get(),
+            1,
+            "a Proxy prototype must keep running its get trap"
+        );
     }
 
     #[test]

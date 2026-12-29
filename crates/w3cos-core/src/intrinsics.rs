@@ -735,6 +735,12 @@ thread_local! {
     /// Epoch after builtins are installed and before user script. Zero means
     /// the runtime has not sealed a baseline, so fusion stays off.
     static DOM_SHAPE_BASELINE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Prototype identities whose unshadowed DOM lookups are cached. A write
+    /// to one of these objects must move the shape epoch even when the key is
+    /// not in the fused-create watch list (`parentNode`, `childNodes`, ...).
+    static WATCHED_DOM_PROTOTYPES: std::cell::RefCell<
+        std::collections::HashSet<u64, crate::fxhash::FxBuildHasher>,
+    > = std::cell::RefCell::new(std::collections::HashSet::default());
 }
 
 /// Stamp sampled once per fused create loop. The fast path compares it on
@@ -745,6 +751,35 @@ pub fn dom_shape_epoch() -> u64 {
 
 pub fn bump_dom_shape() {
     DOM_SHAPE_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
+}
+
+/// Remember a prototype object that a cached DOM lookup treated as clean.
+pub fn watch_dom_prototype(prototype: &crate::Value) {
+    if let Some(bits) = prototype.object_identity_bits() {
+        WATCHED_DOM_PROTOTYPES.with(|watched| {
+            watched.borrow_mut().insert(bits);
+        });
+    }
+}
+
+/// Drop prototype-identity watches after a realm reset. Cached proofs already
+/// miss because the realm generation changed.
+pub fn clear_watched_dom_prototypes() {
+    WATCHED_DOM_PROTOTYPES.with(|watched| watched.borrow_mut().clear());
+}
+
+/// Bump the shape epoch when `object` is a watched DOM prototype.
+///
+/// Ordinary object writes stay off this path so unrelated field stores do not
+/// disable fused create. Prototype overrides of any key still invalidate.
+pub fn note_watched_prototype_write(object: &crate::Value) {
+    let Some(bits) = object.object_identity_bits() else {
+        return;
+    };
+    let watched = WATCHED_DOM_PROTOTYPES.with(|watched| watched.borrow().contains(&bits));
+    if watched {
+        bump_dom_shape();
+    }
 }
 
 /// Record the epoch once builtins exist and before user script runs.

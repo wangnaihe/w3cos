@@ -1589,7 +1589,7 @@ pub fn selector_matches_node_with_target(
                 && node
                     .class_list
                     .iter()
-                    .any(|candidate| candidate.as_str() == class));
+                    .any(|candidate| candidate.as_static() == class));
         }
         return Ok(matches_chain_node(
             document,
