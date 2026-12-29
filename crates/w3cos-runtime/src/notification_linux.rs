@@ -177,6 +177,35 @@ fn header_field(buf: &mut Vec<u8>, code: u8, kind: u8, value: &str) {
     put_str(buf, value);
 }
 
+fn encode_signal(
+    serial: u32,
+    path: &str,
+    interface: &str,
+    member: &str,
+    signature: &str,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut fields = Vec::new();
+    header_field(&mut fields, 1, b'o', path);
+    header_field(&mut fields, 2, b's', interface);
+    header_field(&mut fields, 3, b's', member);
+    if !signature.is_empty() {
+        pad(&mut fields, 8);
+        fields.extend_from_slice(&[8, 1, b'g', 0, signature.len() as u8]);
+        fields.extend_from_slice(signature.as_bytes());
+        fields.push(0);
+    }
+    // SIGNAL (4) with NO_REPLY_EXPECTED (1). Broadcast: no DESTINATION.
+    let mut message = vec![b'l', 4, 1, 1];
+    message.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    message.extend_from_slice(&serial.to_le_bytes());
+    message.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+    message.extend_from_slice(&fields);
+    pad(&mut message, 8);
+    message.extend_from_slice(body);
+    message
+}
+
 fn method_call(
     serial: u32,
     destination: &str,
@@ -332,10 +361,7 @@ fn notify_body(app: &str, summary: &str, body: &str, icon: &str) -> Vec<u8> {
     out
 }
 
-fn send_to(address: &BusAddress, summary: &str, body: &str, icon: &str) -> io::Result<bool> {
-    let deadline = Instant::now() + TOTAL_DEADLINE;
-    let mut stream = connect(address)?;
-    auth(&mut stream)?;
+fn hello(stream: &mut UnixStream, deadline: Instant) -> io::Result<bool> {
     let hello = method_call(
         1,
         "org.freedesktop.DBus",
@@ -346,9 +372,23 @@ fn send_to(address: &BusAddress, summary: &str, body: &str, icon: &str) -> io::R
         &[],
     );
     stream.write_all(&hello)?;
-    if !wait_reply(&mut stream, 1, deadline)? {
-        return Ok(false);
+    wait_reply(stream, 1, deadline)
+}
+
+fn open_session(address: &BusAddress, deadline: Instant) -> io::Result<Option<UnixStream>> {
+    let mut stream = connect(address)?;
+    auth(&mut stream)?;
+    if !hello(&mut stream, deadline)? {
+        return Ok(None);
     }
+    Ok(Some(stream))
+}
+
+fn send_to(address: &BusAddress, summary: &str, body: &str, icon: &str) -> io::Result<bool> {
+    let deadline = Instant::now() + TOTAL_DEADLINE;
+    let Some(mut stream) = open_session(address, deadline)? else {
+        return Ok(false);
+    };
     let payload = notify_body(&app_name(), summary, body, icon);
     let notify = method_call(
         2,
@@ -361,6 +401,39 @@ fn send_to(address: &BusAddress, summary: &str, body: &str, icon: &str) -> io::R
     );
     stream.write_all(&notify)?;
     wait_reply(&mut stream, 2, deadline)
+}
+
+fn emit_to(
+    address: &BusAddress,
+    path: &str,
+    interface: &str,
+    member: &str,
+    signature: &str,
+    body: &[u8],
+) -> io::Result<bool> {
+    let deadline = Instant::now() + TOTAL_DEADLINE;
+    let Some(mut stream) = open_session(address, deadline)? else {
+        return Ok(false);
+    };
+    let message = encode_signal(2, path, interface, member, signature, body);
+    stream.write_all(&message)?;
+    Ok(true)
+}
+
+/// Broadcasts a session-bus signal. `true` only after Hello and a successful write.
+pub(crate) fn emit_session_signal(
+    path: &str,
+    interface: &str,
+    member: &str,
+    signature: &str,
+    body: &[u8],
+) -> bool {
+    let dbus = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+    let runtime = std::env::var("XDG_RUNTIME_DIR").ok();
+    let Some(address) = resolve_bus_address(dbus.as_deref(), runtime.as_deref()) else {
+        return false;
+    };
+    emit_to(&address, path, interface, member, signature, body).unwrap_or(false)
 }
 
 /// Shows a notification; returns `false` if it could not be delivered.
@@ -720,6 +793,25 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned()
+    }
+
+    #[test]
+    fn signal_header_is_little_endian_broadcast() {
+        let body = [1u8, 2, 3];
+        let message = encode_signal(
+            2,
+            "/com/canonical/unity/launcherentry/1",
+            "com.canonical.Unity.LauncherEntry",
+            "Update",
+            "sa{sv}",
+            &body,
+        );
+        assert_eq!(message[0], b'l');
+        assert_eq!(message[1], 4);
+        assert_eq!(message[2], 1);
+        assert_eq!(message[3], 1);
+        assert_eq!(&message[8..12], 2u32.to_le_bytes());
+        assert!(message.ends_with(&body));
     }
 
     #[test]

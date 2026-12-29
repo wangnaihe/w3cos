@@ -2,6 +2,19 @@
 #[path = "notification_linux.rs"]
 mod linux;
 
+/// Broadcast a D-Bus signal on the session bus. Linux only; other desktops
+/// have no session-bus client in this module.
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+pub(crate) fn emit_session_signal(
+    path: &str,
+    interface: &str,
+    member: &str,
+    signature: &str,
+    body: &[u8],
+) -> bool {
+    linux::emit_session_signal(path, interface, member, signature, body)
+}
+
 pub fn show(title: &str, body: &str) -> bool {
     show_with_icon(title, body, "")
 }

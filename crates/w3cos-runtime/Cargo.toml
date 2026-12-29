@@ -8,7 +8,7 @@ description = "W3C OS native runtime — layout engine, renderer, window manager
 autobins = false
 
 [features]
-default = ["gpu", "cpu-render", "skia", "web-graphics-advanced", "web-media-advanced", "web-gamepad", "web-device-access", "web-sensors", "web-serial", "web-midi", "web-geolocation", "web-bluetooth", "host-tray", "host-keyring", "host-file-picker", "host-speech-synthesis", "host-eyedropper", "image-png", "image-jpeg", "image-webp", "image-gif", "image-bmp", "image-ico"]
+default = ["gpu", "cpu-render", "skia", "web-graphics-advanced", "web-media-advanced", "web-gamepad", "web-device-access", "web-sensors", "web-serial", "web-midi", "web-geolocation", "web-bluetooth", "host-tray", "host-keyring", "host-file-picker", "host-speech-synthesis", "host-eyedropper", "host-badging", "image-png", "image-jpeg", "image-webp", "image-gif", "image-bmp", "image-ico"]
 gpu = ["dep:vello", "dep:skrifa", "dep:pollster", "dep:bytemuck"]
 cpu-render = ["dep:tiny-skia", "dep:softbuffer"]
 skia = ["dep:skia-safe", "skia-safe/svg", "dep:rustybuzz", "dep:unicode-ccc"]
@@ -77,6 +77,11 @@ host-speech-synthesis = ["dep:objc2_06", "dep:windows"]
 # FFI, macOS CoreGraphics, Windows GDI. Ordinary AOT linkage leaves this
 # off so generated apps do not grab the pointer unless they opt in.
 host-eyedropper = []
+# Desktop `navigator.setAppBadge` / `clearAppBadge` on the host application
+# icon. No extra crates: Linux Unity LauncherEntry over the existing session
+# bus client, macOS NSDockTile, Windows ITaskbarList3 overlay. Ordinary AOT
+# linkage leaves this off.
+host-badging = []
 # `image/avif` is an encoder backed by ravif/rav1e; it does not provide AVIF
 # decoding. Keep it outside the ordinary browser/mobile raster closure until an
 # application exposes an actual AVIF encoding surface.

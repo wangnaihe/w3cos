@@ -15,6 +15,8 @@
 //! desktop `speechSynthesis` (or empty voices / `synthesis-unavailable`),
 //! EyeDropper host injection (native pointer grab is skipped so this demo
 //! never waits for a click),
+//! Badging host injection (native dock/taskbar updates are skipped so this
+//! demo never requires a desktop session),
 //! Compute Pressure live CPU telemetry (or the host-injection path when
 //! this platform has no `/proc` / host_statistics / GetSystemTimes source),
 //! Network Information live connection type (or the static snapshot when
@@ -117,6 +119,47 @@ fn speech_synthesis_probe() -> (String, bool) {
             voices.get_property("0").get_property("name").to_js_string()
         ),
         true,
+    )
+}
+
+fn badging_probe() -> (String, bool) {
+    w3cos_runtime::badging_host::reset();
+    w3cos_runtime::badging_web::reset_state();
+    w3cos_runtime::badging_host::install_applied();
+    let set_ok = await_value(
+        w3cos_runtime::badging_web::set_app_badge_value()
+            .call(Value::Undefined, vec![Value::Number(6.0)]),
+    )
+    .is_ok();
+    let current = w3cos_runtime::badging_web::current_badge();
+    let clear_ok = await_value(
+        w3cos_runtime::badging_web::clear_app_badge_value().call(Value::Undefined, vec![]),
+    )
+    .is_ok();
+    w3cos_runtime::badging_host::install_unavailable("host badge was not applied");
+    let denied = await_value(
+        w3cos_runtime::badging_web::set_app_badge_value()
+            .call(Value::Undefined, vec![Value::Number(1.0)]),
+    );
+    w3cos_runtime::badging_host::reset();
+    w3cos_runtime::badging_web::reset_state();
+    let backend = w3cos_runtime::badging_host::backend_name();
+    let denied_name = denied.as_ref().err().cloned();
+    let ok = set_ok
+        && clear_ok
+        && current == Some(w3cos_runtime::badging_web::Badge::Number(6))
+        && denied_name.as_deref() == Some("NotSupportedError");
+    (
+        format!(
+            "{backend} {} / {}",
+            if set_ok && clear_ok {
+                "applied"
+            } else {
+                "failed"
+            },
+            denied_name.unwrap_or_else(|| "no-reject".into())
+        ),
+        ok,
     )
 }
 
@@ -721,6 +764,7 @@ fn main() {
     let pressure = pressure_probe();
     let netinfo = network_information_probe();
     let eyedropper = eyedropper_probe();
+    let badging = badging_probe();
 
     dom::set_style_property(dom::body_id(), "margin", "0");
     dom::set_style_property(dom::body_id(), "background", "#101418");
@@ -865,6 +909,7 @@ fn main() {
     let (tts_text, tts_ok) = speech_synthesis_probe();
     row("speechSynthesis", &tts_text, tts_ok);
     row("EyeDropper", &eyedropper.0, eyedropper.1);
+    row("Badging", &badging.0, badging.1);
     row("hid", &hid.0, hid.1);
     row("usb", &usb.0, usb.1);
     let (sensor_text, sensor_ok) = sensor_probe();
@@ -876,7 +921,7 @@ fn main() {
     let (camera_text, camera_ok) = camera_probe();
     row("camera", &camera_text, camera_ok);
 
-    let frame = render_document_rgba_cpu(960, 1340).expect("cpu frame");
+    let frame = render_document_rgba_cpu(960, 1380).expect("cpu frame");
     let path = std::path::PathBuf::from("/opt/cursor/artifacts/native-gaps.png");
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);

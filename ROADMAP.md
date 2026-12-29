@@ -528,6 +528,11 @@ precede ecosystem breadth or migration tooling.
   `clearAppBadge()`) with Promise lifecycle, compatible flag/numeric state,
   and input validation. Calls warn that displaying the state on the host
   application icon still requires a platform adapter.
+- [x] Apply desktop Badging to the host application icon through
+  `host-badging` (Linux Unity `LauncherEntry`, macOS `NSDockTile`, Windows
+  `ITaskbarList3` overlay). A missing adapter keeps the warning and
+  process-local state. A failed host apply is `NotSupportedError` and does
+  not report success. Host injection remains for tests.
 - [x] Expose the Permissions API (`navigator.permissions.query()` and
   `PermissionStatus`) with conservative host-aware snapshots, Promise
   rejection for unknown permission names, and EventTarget-compatible status

@@ -3788,6 +3788,7 @@ mod tests {
         assert!(!manifest.contains("host-file-picker"));
         assert!(!manifest.contains("host-speech-synthesis"));
         assert!(!manifest.contains("host-eyedropper"));
+        assert!(!manifest.contains("host-badging"));
         assert!(!manifest.contains("host-tray"));
         assert!(!manifest.contains("host-keyring"));
     }
