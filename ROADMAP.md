@@ -287,8 +287,9 @@ suite is red.
   state, node connection/disconnection, source lifecycle/events, analyser and
   frequency-response output, AudioContext clock/state, media-node facades,
   AudioWorklet ports and deterministic OfflineAudioContext silent rendering.
-  Real-time output, compressed decoding, sink selection and worklet processor
-  execution remain explicit warning-backed native-adapter boundaries.
+  Real-time output, compressed decoding and sink selection are implemented;
+  worklet processor execution remains an explicit warning-backed native-adapter
+  boundary.
 - [x] Render connected Web Audio graphs: oscillator (built-in and
   `PeriodicWave`), buffer-source (rate, detune, offset, duration, loop),
   constant-source, gain, stereo-panner and `MediaStreamAudioSourceNode`
@@ -299,8 +300,13 @@ suite is red.
 - [ ] Render AudioParam automation timelines and AudioParam inputs, and the
   remaining processing nodes (biquad/IIR, delay, convolver, compressor,
   wave shaper, panner, analyser data, channel splitter/merger).
-- [ ] Add Android (AAudio) and iOS (AVAudioEngine) output adapters, output
-  device selection (`setSinkId`) and `decodeAudioData`.
+- [x] `BaseAudioContext.decodeAudioData` decodes WAV/PCM, MP3, OGG/Vorbis and
+  FLAC through `symphonia` into a real `AudioBuffer` (Promise plus optional
+  legacy callbacks). Corrupt or unsupported bytes reject `EncodingError`.
+- [x] `AudioContext.setSinkId` / `sinkId` / `sinkchange` and
+  `AudioContextOptions.sinkId` select a cpal output device or `{ type: "none" }`
+  silent output. Unknown ids reject `NotFoundError`.
+- [ ] Add Android (AAudio) and iOS (AVAudioEngine) output adapters.
 - [x] Implement `ImageDecoder`, `ImageTrack` and `ImageTrackList` over the
   existing native image codecs, including MIME capability queries, static
   PNG/JPEG-family decode, GIF/WebP/APNG frame extraction, repetition/frame

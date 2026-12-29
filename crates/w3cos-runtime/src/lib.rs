@@ -2,6 +2,8 @@
 extern crate objc2_06 as objc2;
 
 pub mod animations_web;
+#[cfg(feature = "web-media-advanced")]
+pub mod audio_decode;
 pub mod audio_device;
 pub mod audio_input;
 pub mod audio_render;

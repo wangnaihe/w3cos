@@ -16,7 +16,7 @@ web-graphics-advanced = ["dep:naga"]
 # Includes real-time Web Audio output and microphone capture through cpal
 # on desktop targets, plus macOS AVFoundation and Windows Media Foundation
 # cameras through nokhwa. Linux V4L2 capture does not use this feature.
-web-media-advanced = ["dep:cpal", "dep:nokhwa", "dep:nokhwa-bindings-macos"]
+web-media-advanced = ["dep:cpal", "dep:nokhwa", "dep:nokhwa-bindings-macos", "dep:symphonia"]
 # Gamepad discovery and dual-rumble through gilrs on macOS, Windows and Linux
 # desktop. Linux links libudev; CI images install libudev-dev. Android, iOS
 # and OHOS do not enable the adapter.
@@ -104,6 +104,10 @@ w3cos-vm = { workspace = true, optional = true }
 url = { workspace = true }
 base64 = { version = "0.22", optional = true }
 ring = "0.17"
+# Compressed decode for `BaseAudioContext.decodeAudioData`. Pure Rust; the
+# default codec set is trimmed to WAV/PCM, MP3, OGG/Vorbis, and FLAC.
+# Ordinary AOT linkage leaves `web-media-advanced` off, so this crate is not linked.
+symphonia = { version = "0.5", optional = true, default-features = false, features = ["wav", "pcm", "mp3", "ogg", "vorbis", "flac"] }
 # Web Crypto algorithms that `ring` does not cover (RSA, P-256/384/521,
 # Ed25519/X25519, AES-CBC/CTR/KW, AES-192, variable-length AES-GCM).
 aes = "0.9"
