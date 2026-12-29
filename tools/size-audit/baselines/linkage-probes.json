@@ -10,11 +10,11 @@
       "features": [],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 11633688,
-          "text_bytes": 7549480,
-          "data_bytes": 3421330,
-          "readonly_data_bytes": 2831601,
-          "gzip_bytes": 5224032,
+          "total_bytes": 11837400,
+          "text_bytes": 7703016,
+          "data_bytes": 3460430,
+          "readonly_data_bytes": 2867501,
+          "gzip_bytes": 5315983,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -31,7 +31,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "SubtleCrypto remaining algorithms: AES-CBC/CTR/KW, AES-192, variable AES-GCM IV/tag, RSA, ECDSA/ECDH P-256/P-384/P-521, Ed25519/X25519, and spki/pkcs8. SHA/HMAC/HKDF/PBKDF2 stay on ring; new algorithms use RustCrypto."
+          "note": "Owner-approved baseline refresh after qualified merges: main head 2e3fc553 (through #731). Measured by CI run 52616729679 (artifact 18187129497 size-audit-linkage-probes, zip SHA-256 e1fb23b2450f4d3c23a3e0e6f77d76dfe7b67b1a7b9e0f28b199f72453a4e2c0) on 2e3fc553, x86_64-unknown-linux-gnu, release-size. Stripped AOT probe 11837400 bytes (+203712 vs previous baseline 11633688). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     },
@@ -42,11 +42,11 @@
       ],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 15109440,
-          "text_bytes": 9759832,
-          "data_bytes": 4484582,
-          "readonly_data_bytes": 3718473,
-          "gzip_bytes": 6805381,
+          "total_bytes": 15295728,
+          "text_bytes": 9901272,
+          "data_bytes": 4527602,
+          "readonly_data_bytes": 3751917,
+          "gzip_bytes": 6887348,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -63,7 +63,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "SubtleCrypto remaining algorithms: AES-CBC/CTR/KW, AES-192, variable AES-GCM IV/tag, RSA, ECDSA/ECDH P-256/P-384/P-521, Ed25519/X25519, and spki/pkcs8. SHA/HMAC/HKDF/PBKDF2 stay on ring; new algorithms use RustCrypto."
+          "note": "Owner-approved baseline refresh after qualified merges: main head 2e3fc553 (through #731). Measured by CI run 52616729679 (artifact 18187129497 size-audit-linkage-probes, zip SHA-256 e1fb23b2450f4d3c23a3e0e6f77d76dfe7b67b1a7b9e0f28b199f72453a4e2c0) on 2e3fc553, x86_64-unknown-linux-gnu, release-size. Stripped dynamic-browser probe 15295728 bytes (+186288 vs previous baseline 15109440). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     }
