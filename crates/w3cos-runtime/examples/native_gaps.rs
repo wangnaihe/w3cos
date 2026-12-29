@@ -13,6 +13,8 @@
 //! or adapter rejection, then `NotFoundError` for a filter that matches
 //! nothing), Web MIDI (`midi` grant then truthful empty or real port maps),
 //! desktop `speechSynthesis` (or empty voices / `synthesis-unavailable`),
+//! EyeDropper host injection (native pointer grab is skipped so this demo
+//! never waits for a click),
 //! Compute Pressure live CPU telemetry (or the host-injection path when
 //! this platform has no `/proc` / host_statistics / GetSystemTimes source),
 //! Network Information live connection type (or the static snapshot when
@@ -115,6 +117,36 @@ fn speech_synthesis_probe() -> (String, bool) {
             voices.get_property("0").get_property("name").to_js_string()
         ),
         true,
+    )
+}
+
+fn eyedropper_probe() -> (String, bool) {
+    w3cos_runtime::user_mediated_web::reset_realm();
+    w3cos_runtime::eyedropper_host::set_eyedropper_color(Some("#Cc33AA"));
+    let dropper = w3cos_core::class::construct(
+        &w3cos_runtime::user_mediated_web::eye_dropper_class(),
+        vec![],
+    );
+    let picked = await_value(dropper.call_method("open", vec![]));
+    w3cos_runtime::eyedropper_host::set_eyedropper_aborted(true);
+    let cancelled = await_value(dropper.call_method("open", vec![]));
+    w3cos_runtime::eyedropper_host::reset();
+    w3cos_runtime::user_mediated_web::reset_realm();
+    let backend = w3cos_runtime::eyedropper_host::backend_name();
+    let picked_hex = picked
+        .as_ref()
+        .ok()
+        .map(|value| value.get_property("sRGBHex").to_js_string());
+    let cancel_name = cancelled.as_ref().err().cloned();
+    let ok =
+        picked_hex.as_deref() == Some("#cc33aa") && cancel_name.as_deref() == Some("AbortError");
+    (
+        format!(
+            "{backend} {} / {}",
+            picked_hex.unwrap_or_else(|| picked.err().unwrap_or_else(|| "unresolved".into())),
+            cancel_name.unwrap_or_else(|| "no-abort".into())
+        ),
+        ok,
     )
 }
 
@@ -688,6 +720,7 @@ fn main() {
     let usb = device_probe("usb");
     let pressure = pressure_probe();
     let netinfo = network_information_probe();
+    let eyedropper = eyedropper_probe();
 
     dom::set_style_property(dom::body_id(), "margin", "0");
     dom::set_style_property(dom::body_id(), "background", "#101418");
@@ -831,6 +864,7 @@ fn main() {
     row("gamepad", &gamepad_text, gamepad_ok);
     let (tts_text, tts_ok) = speech_synthesis_probe();
     row("speechSynthesis", &tts_text, tts_ok);
+    row("EyeDropper", &eyedropper.0, eyedropper.1);
     row("hid", &hid.0, hid.1);
     row("usb", &usb.0, usb.1);
     let (sensor_text, sensor_ok) = sensor_probe();
@@ -842,7 +876,7 @@ fn main() {
     let (camera_text, camera_ok) = camera_probe();
     row("camera", &camera_text, camera_ok);
 
-    let frame = render_document_rgba_cpu(960, 1260).expect("cpu frame");
+    let frame = render_document_rgba_cpu(960, 1340).expect("cpu frame");
     let path = std::path::PathBuf::from("/opt/cursor/artifacts/native-gaps.png");
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
