@@ -7358,6 +7358,60 @@ export function canvasObjectShape() {
     (clonedPixels instanceof ImageData) + ":" + (clonedPixels.data !== pixels.data) + ":" +
     clonedPixels.data[0] + ":" + clonedPixels.colorSpace;
 }
+export function webgl2GapShape() {
+  const canvas = document.createElement("canvas");
+  canvas.width = 4;
+  canvas.height = 4;
+  const gl = canvas.getContext("webgl2");
+  if (!gl) return "no-context";
+  const vs = gl.createShader(gl.VERTEX_SHADER);
+  gl.shaderSource(vs, `#version 300 es
+in vec2 a_position;
+void main() { gl_Position = vec4(a_position, 0.0, 1.0); }`);
+  gl.compileShader(vs);
+  const fs = gl.createShader(gl.FRAGMENT_SHADER);
+  gl.shaderSource(fs, `#version 300 es
+precision mediump float;
+layout(std140) uniform Colors { vec4 u_color; };
+out vec4 fragColor;
+void main() { fragColor = u_color; }`);
+  gl.compileShader(fs);
+  const program = gl.createProgram();
+  gl.attachShader(program, vs);
+  gl.attachShader(program, fs);
+  gl.linkProgram(program);
+  const compiled = gl.getShaderParameter(vs, gl.COMPILE_STATUS) &&
+    gl.getShaderParameter(fs, gl.COMPILE_STATUS);
+  const linked = gl.getProgramParameter(program, gl.LINK_STATUS);
+  const block = gl.getUniformBlockIndex(program, "Colors");
+  gl.useProgram(program);
+  gl.uniformBlockBinding(program, block, 0);
+  const ubo = gl.createBuffer();
+  gl.bindBuffer(gl.UNIFORM_BUFFER, ubo);
+  gl.bufferData(gl.UNIFORM_BUFFER, new Float32Array([0, 1, 0, 1]), gl.STATIC_DRAW);
+  gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, ubo);
+  const attrib = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, attrib);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.clearColor(0, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const pixels = new Uint8Array(16);
+  gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  const err = gl.getError();
+  gl.beginTransformFeedback(gl.TRIANGLES);
+  const rejected = gl.getError() === gl.INVALID_OPERATION;
+  const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+  const wait = sync ? gl.clientWaitSync(sync, 0, 0) : -1;
+  if (!compiled) return "compile:" + gl.getShaderInfoLog(vs) + "|" + gl.getShaderInfoLog(fs);
+  if (!linked) return "link:" + gl.getProgramInfoLog(program);
+  if (err) return "gated:" + err + ":" + compiled + ":" + linked + ":" + block + ":" + rejected;
+  return "pixels:" + pixels[0] + ":" + pixels[1] + ":" + pixels[2] + ":" + pixels[3] +
+    ":" + linked + ":" + block + ":" + rejected + ":" +
+    (wait === gl.ALREADY_SIGNALED || wait === gl.CONDITION_SATISFIED);
+}
 let performanceObserverLog = "pending";
 let intersectionObserverLog = "pending";
 let resizeObserverLog = "pending";
@@ -9159,6 +9213,25 @@ fn main() {
     assert!(
         matches_js_string!(&r, s, s == "function:function:function:true:true:24:3:true:true:4:5:function:image/png:4:5:255:0:0:255:true:true:255:srgb"),
         "ImageData clone, Path2D, OffscreenCanvas, and drawImage: {r:?}"
+    );
+    let r = m0::m0_webgl2GapShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, {
+            s == "no-context"
+                || (s.starts_with("gated:") && s.contains("true:true:0:true"))
+                || s.strip_prefix("pixels:").is_some_and(|rest| {
+                    let parts: Vec<&str> = rest.split(':').collect();
+                    parts.len() >= 7
+                        && parts[0] == "0"
+                        && parts[1] == "255"
+                        && parts[2] == "0"
+                        && parts[3] == "255"
+                        && parts[4] == "true"
+                        && parts[5] == "0"
+                        && parts[6] == "true"
+                })
+        }),
+        "compiled WebGL 2 UBO draw is real pixels or truthful adapter gating: {r:?}"
     );
     let r = m0::m0_observerShape(vec![]);
     assert!(
