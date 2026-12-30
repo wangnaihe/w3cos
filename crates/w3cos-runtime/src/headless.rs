@@ -2781,6 +2781,8 @@ fn reuse_retained_paint(
                 // and composites in full.
                 crate::render_skia::set_pending_paint_invalidation(None);
                 crate::retained_layers::set_quiet_content(0);
+                // Full re-render for verification: never take the scroll
+                // shift path, so the comparison is against a fresh raster.
                 let full = paint_retained_artifact(
                     width,
                     height,
@@ -2788,6 +2790,8 @@ fn reuse_retained_paint(
                     retained.scroller_hosts.as_slice(),
                     layout_results,
                     &retained.artifact,
+                    #[cfg(feature = "cpu-render")]
+                    None,
                 )?;
                 let differing = frame
                     .rgba
