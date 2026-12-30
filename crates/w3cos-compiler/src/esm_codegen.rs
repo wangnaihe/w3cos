@@ -2452,10 +2452,11 @@ fn parse_module_items(path: &Path) -> ParsedModuleItems {
 
     let mut items = Vec::new();
     let mut init = Vec::new();
+    let alias_guard = AliasGuard::from_module(&module);
     for (item_index, item) in module.body.iter().enumerate() {
         match item {
             ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => {
-                collect_decl_items(&export.decl, &mut items);
+                collect_decl_items(&export.decl, &mut items, &alias_guard);
                 // Exported var declarations still force/lower at init time.
                 if let Decl::Var(var_decl) = &export.decl
                     && !var_decl.declare
@@ -2510,7 +2511,7 @@ fn parse_module_items(path: &Path) -> ParsedModuleItems {
                 // statement to execute.
             }
             ModuleItem::Stmt(Stmt::Decl(decl)) => {
-                collect_decl_items(decl, &mut items);
+                collect_decl_items(decl, &mut items, &alias_guard);
                 if let Decl::Var(var_decl) = decl
                     && !var_decl.declare
                 {
@@ -2526,7 +2527,846 @@ fn parse_module_items(path: &Path) -> ParsedModuleItems {
     ParsedModuleItems { items, init }
 }
 
-fn collect_decl_items(decl: &Decl, items: &mut Vec<TopLevelItem>) {
+fn collect_top_level_binding_names(item: &ModuleItem, names: &mut HashSet<String>) {
+    match item {
+        ModuleItem::Stmt(Stmt::Decl(decl)) => collect_decl_binding_names(decl, names),
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => {
+            collect_decl_binding_names(&export.decl, names);
+        }
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(default_decl)) => {
+            match &default_decl.decl {
+                DefaultDecl::Fn(function) => {
+                    if let Some(ident) = &function.ident {
+                        names.insert(ident.sym.to_string());
+                    }
+                }
+                DefaultDecl::Class(class_expr) => {
+                    if let Some(ident) = &class_expr.ident {
+                        names.insert(ident.sym.to_string());
+                    }
+                }
+                DefaultDecl::TsInterfaceDecl(_) => {}
+            }
+        }
+        ModuleItem::Stmt(_) | ModuleItem::ModuleDecl(_) => {}
+    }
+}
+
+fn collect_decl_binding_names(decl: &Decl, names: &mut HashSet<String>) {
+    match decl {
+        Decl::Fn(function) if !function.declare => {
+            names.insert(function.ident.sym.to_string());
+        }
+        Decl::Class(class_decl) if !class_decl.declare => {
+            names.insert(class_decl.ident.sym.to_string());
+        }
+        Decl::Var(var_decl) if !var_decl.declare => {
+            for declarator in &var_decl.decls {
+                collect_pattern_binding_name_set(&declarator.name, names);
+            }
+        }
+        Decl::Using(using_decl) => {
+            for declarator in &using_decl.decls {
+                collect_pattern_binding_name_set(&declarator.name, names);
+            }
+        }
+        Decl::Fn(_)
+        | Decl::Class(_)
+        | Decl::Var(_)
+        | Decl::TsInterface(_)
+        | Decl::TsTypeAlias(_)
+        | Decl::TsEnum(_)
+        | Decl::TsModule(_) => {}
+    }
+}
+
+fn collect_pattern_binding_name_set(pattern: &Pat, names: &mut HashSet<String>) {
+    let mut collected = Vec::new();
+    collect_pattern_binding_names(pattern, &mut collected);
+    names.extend(collected);
+}
+
+fn collect_assigned_module_item(
+    item: &ModuleItem,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    match item {
+        ModuleItem::Stmt(stmt) => collect_assigned_stmt(stmt, assigned, var_decls),
+        ModuleItem::ModuleDecl(decl) => collect_assigned_module_decl(decl, assigned, var_decls),
+    }
+}
+
+fn collect_assigned_module_decl(
+    decl: &ModuleDecl,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    match decl {
+        ModuleDecl::ExportDecl(export) => collect_assigned_decl(&export.decl, assigned, var_decls),
+        ModuleDecl::ExportDefaultDecl(default_decl) => match &default_decl.decl {
+            DefaultDecl::Fn(function) => {
+                collect_assigned_function(&function.function, assigned, var_decls)
+            }
+            DefaultDecl::Class(class_expr) => {
+                collect_assigned_class(&class_expr.class, assigned, var_decls)
+            }
+            DefaultDecl::TsInterfaceDecl(_) => {}
+        },
+        ModuleDecl::ExportDefaultExpr(default_expr) => {
+            collect_assigned_expr(&default_expr.expr, assigned, var_decls);
+        }
+        ModuleDecl::TsExportAssignment(export) => {
+            collect_assigned_expr(&export.expr, assigned, var_decls);
+        }
+        ModuleDecl::Import(_)
+        | ModuleDecl::ExportNamed(_)
+        | ModuleDecl::ExportAll(_)
+        | ModuleDecl::TsImportEquals(_)
+        | ModuleDecl::TsNamespaceExport(_) => {}
+    }
+}
+
+fn collect_assigned_decl(
+    decl: &Decl,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    match decl {
+        Decl::Fn(function) => collect_assigned_function(&function.function, assigned, var_decls),
+        Decl::Class(class_decl) => collect_assigned_class(&class_decl.class, assigned, var_decls),
+        Decl::Var(var_decl) => collect_assigned_var_decl(var_decl, assigned, var_decls),
+        Decl::Using(using_decl) => {
+            for declarator in &using_decl.decls {
+                if let Some(init) = &declarator.init {
+                    collect_assigned_expr(init, assigned, var_decls);
+                }
+            }
+        }
+        Decl::TsEnum(ts_enum) => {
+            for member in &ts_enum.members {
+                if let Some(init) = &member.init {
+                    collect_assigned_expr(init, assigned, var_decls);
+                }
+            }
+        }
+        Decl::TsModule(ts_module) => {
+            if let Some(body) = &ts_module.body {
+                collect_assigned_ts_namespace(body, assigned, var_decls);
+            }
+        }
+        Decl::TsInterface(_) | Decl::TsTypeAlias(_) => {}
+    }
+}
+
+fn collect_assigned_ts_namespace(
+    body: &TsNamespaceBody,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    match body {
+        TsNamespaceBody::TsModuleBlock(block) => {
+            for item in &block.body {
+                collect_assigned_module_item(item, assigned, var_decls);
+            }
+        }
+        TsNamespaceBody::TsNamespaceDecl(decl) => {
+            collect_assigned_ts_namespace(&decl.body, assigned, var_decls);
+        }
+    }
+}
+
+fn collect_assigned_var_decl(
+    var_decl: &VarDecl,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    for declarator in &var_decl.decls {
+        if var_decl.kind == VarDeclKind::Var {
+            let mut names = Vec::new();
+            collect_pattern_binding_names(&declarator.name, &mut names);
+            for name in names {
+                *var_decls.entry(name).or_insert(0) += 1;
+            }
+        }
+        collect_assigned_pat_defaults(&declarator.name, assigned, var_decls);
+        if let Some(init) = &declarator.init {
+            collect_assigned_expr(init, assigned, var_decls);
+        }
+    }
+}
+
+fn collect_assigned_function(
+    function: &Function,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    for param in &function.params {
+        collect_assigned_pat_defaults(&param.pat, assigned, var_decls);
+    }
+    if let Some(body) = &function.body {
+        collect_assigned_block(body, assigned, var_decls);
+    }
+}
+
+fn collect_assigned_class(
+    class: &Class,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    if let Some(super_class) = &class.super_class {
+        collect_assigned_expr(super_class, assigned, var_decls);
+    }
+    for member in &class.body {
+        match member {
+            ClassMember::Constructor(constructor) => {
+                for param in &constructor.params {
+                    match param {
+                        ParamOrTsParamProp::Param(param) => {
+                            collect_assigned_pat_defaults(&param.pat, assigned, var_decls);
+                        }
+                        ParamOrTsParamProp::TsParamProp(param) => match &param.param {
+                            TsParamPropParam::Ident(binding) => {
+                                let _ = binding;
+                            }
+                            TsParamPropParam::Assign(assign) => {
+                                collect_assigned_expr(&assign.right, assigned, var_decls);
+                            }
+                        },
+                    }
+                }
+                if let Some(body) = &constructor.body {
+                    collect_assigned_block(body, assigned, var_decls);
+                }
+            }
+            ClassMember::Method(method) => {
+                collect_assigned_prop_name(&method.key, assigned, var_decls);
+                collect_assigned_function(&method.function, assigned, var_decls);
+            }
+            ClassMember::PrivateMethod(method) => {
+                collect_assigned_function(&method.function, assigned, var_decls);
+            }
+            ClassMember::ClassProp(prop) => {
+                collect_assigned_prop_name(&prop.key, assigned, var_decls);
+                if let Some(value) = &prop.value {
+                    collect_assigned_expr(value, assigned, var_decls);
+                }
+            }
+            ClassMember::PrivateProp(prop) => {
+                if let Some(value) = &prop.value {
+                    collect_assigned_expr(value, assigned, var_decls);
+                }
+            }
+            ClassMember::StaticBlock(block) => {
+                collect_assigned_block(&block.body, assigned, var_decls)
+            }
+            ClassMember::AutoAccessor(accessor) => {
+                if let Key::Public(name) = &accessor.key {
+                    collect_assigned_prop_name(name, assigned, var_decls);
+                }
+                if let Some(value) = &accessor.value {
+                    collect_assigned_expr(value, assigned, var_decls);
+                }
+            }
+            ClassMember::TsIndexSignature(_) | ClassMember::Empty(_) => {}
+        }
+    }
+}
+
+fn collect_assigned_block(
+    block: &BlockStmt,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    for stmt in &block.stmts {
+        collect_assigned_stmt(stmt, assigned, var_decls);
+    }
+}
+
+fn collect_assigned_stmt(
+    stmt: &Stmt,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    match stmt {
+        Stmt::Block(block) => collect_assigned_block(block, assigned, var_decls),
+        Stmt::With(with_stmt) => {
+            collect_assigned_expr(&with_stmt.obj, assigned, var_decls);
+            collect_assigned_stmt(&with_stmt.body, assigned, var_decls);
+        }
+        Stmt::Return(ret) => {
+            if let Some(expr) = &ret.arg {
+                collect_assigned_expr(expr, assigned, var_decls);
+            }
+        }
+        Stmt::Labeled(labeled) => collect_assigned_stmt(&labeled.body, assigned, var_decls),
+        Stmt::If(if_stmt) => {
+            collect_assigned_expr(&if_stmt.test, assigned, var_decls);
+            collect_assigned_stmt(&if_stmt.cons, assigned, var_decls);
+            if let Some(alt) = &if_stmt.alt {
+                collect_assigned_stmt(alt, assigned, var_decls);
+            }
+        }
+        Stmt::Switch(switch) => {
+            collect_assigned_expr(&switch.discriminant, assigned, var_decls);
+            for case in &switch.cases {
+                if let Some(test) = &case.test {
+                    collect_assigned_expr(test, assigned, var_decls);
+                }
+                for stmt in &case.cons {
+                    collect_assigned_stmt(stmt, assigned, var_decls);
+                }
+            }
+        }
+        Stmt::Throw(throw) => collect_assigned_expr(&throw.arg, assigned, var_decls),
+        Stmt::Try(try_stmt) => {
+            collect_assigned_block(&try_stmt.block, assigned, var_decls);
+            if let Some(handler) = &try_stmt.handler {
+                if let Some(param) = &handler.param {
+                    collect_assigned_pat_defaults(param, assigned, var_decls);
+                }
+                collect_assigned_block(&handler.body, assigned, var_decls);
+            }
+            if let Some(finalizer) = &try_stmt.finalizer {
+                collect_assigned_block(finalizer, assigned, var_decls);
+            }
+        }
+        Stmt::While(while_stmt) => {
+            collect_assigned_expr(&while_stmt.test, assigned, var_decls);
+            collect_assigned_stmt(&while_stmt.body, assigned, var_decls);
+        }
+        Stmt::DoWhile(do_while) => {
+            collect_assigned_stmt(&do_while.body, assigned, var_decls);
+            collect_assigned_expr(&do_while.test, assigned, var_decls);
+        }
+        Stmt::For(for_stmt) => {
+            if let Some(init) = &for_stmt.init {
+                match init {
+                    VarDeclOrExpr::VarDecl(var_decl) => {
+                        collect_assigned_var_decl(var_decl, assigned, var_decls);
+                    }
+                    VarDeclOrExpr::Expr(expr) => collect_assigned_expr(expr, assigned, var_decls),
+                }
+            }
+            if let Some(test) = &for_stmt.test {
+                collect_assigned_expr(test, assigned, var_decls);
+            }
+            if let Some(update) = &for_stmt.update {
+                collect_assigned_expr(update, assigned, var_decls);
+            }
+            collect_assigned_stmt(&for_stmt.body, assigned, var_decls);
+        }
+        Stmt::ForIn(for_in) => {
+            collect_assigned_for_head(&for_in.left, assigned, var_decls);
+            collect_assigned_expr(&for_in.right, assigned, var_decls);
+            collect_assigned_stmt(&for_in.body, assigned, var_decls);
+        }
+        Stmt::ForOf(for_of) => {
+            collect_assigned_for_head(&for_of.left, assigned, var_decls);
+            collect_assigned_expr(&for_of.right, assigned, var_decls);
+            collect_assigned_stmt(&for_of.body, assigned, var_decls);
+        }
+        Stmt::Decl(decl) => collect_assigned_decl(decl, assigned, var_decls),
+        Stmt::Expr(expr_stmt) => collect_assigned_expr(&expr_stmt.expr, assigned, var_decls),
+        Stmt::Empty(_) | Stmt::Debugger(_) | Stmt::Break(_) | Stmt::Continue(_) => {}
+    }
+}
+
+fn collect_assigned_for_head(
+    head: &ForHead,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    match head {
+        ForHead::VarDecl(var_decl) => collect_assigned_var_decl(var_decl, assigned, var_decls),
+        ForHead::UsingDecl(using_decl) => {
+            for declarator in &using_decl.decls {
+                if let Some(init) = &declarator.init {
+                    collect_assigned_expr(init, assigned, var_decls);
+                }
+            }
+        }
+        ForHead::Pat(pattern) => collect_assigned_pat_target(pattern, assigned, var_decls),
+    }
+}
+
+fn collect_assigned_expr(
+    expr: &Expr,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    match expr {
+        Expr::Array(array) => {
+            for element in array.elems.iter().flatten() {
+                collect_assigned_expr(&element.expr, assigned, var_decls);
+            }
+        }
+        Expr::Object(object) => {
+            for prop in &object.props {
+                match prop {
+                    PropOrSpread::Spread(spread) => {
+                        collect_assigned_expr(&spread.expr, assigned, var_decls);
+                    }
+                    PropOrSpread::Prop(prop) => {
+                        collect_assigned_prop(prop, assigned, var_decls);
+                    }
+                }
+            }
+        }
+        Expr::Fn(function) => collect_assigned_function(&function.function, assigned, var_decls),
+        Expr::Unary(unary) => collect_assigned_expr(&unary.arg, assigned, var_decls),
+        Expr::Update(update) => {
+            collect_assigned_update_target(&update.arg, assigned);
+            collect_assigned_expr(&update.arg, assigned, var_decls);
+        }
+        Expr::Bin(binary) => {
+            collect_assigned_expr(&binary.left, assigned, var_decls);
+            collect_assigned_expr(&binary.right, assigned, var_decls);
+        }
+        Expr::Assign(assign) => {
+            collect_assigned_assign_target(&assign.left, assigned, var_decls);
+            collect_assigned_expr(&assign.right, assigned, var_decls);
+        }
+        Expr::Member(member) => {
+            collect_assigned_expr(&member.obj, assigned, var_decls);
+            if let MemberProp::Computed(computed) = &member.prop {
+                collect_assigned_expr(&computed.expr, assigned, var_decls);
+            }
+        }
+        Expr::SuperProp(super_prop) => {
+            if let SuperProp::Computed(computed) = &super_prop.prop {
+                collect_assigned_expr(&computed.expr, assigned, var_decls);
+            }
+        }
+        Expr::Cond(cond) => {
+            collect_assigned_expr(&cond.test, assigned, var_decls);
+            collect_assigned_expr(&cond.cons, assigned, var_decls);
+            collect_assigned_expr(&cond.alt, assigned, var_decls);
+        }
+        Expr::Call(call) => {
+            if let Callee::Expr(callee) = &call.callee {
+                collect_assigned_expr(callee, assigned, var_decls);
+            }
+            for arg in &call.args {
+                collect_assigned_expr(&arg.expr, assigned, var_decls);
+            }
+        }
+        Expr::New(new_expr) => {
+            collect_assigned_expr(&new_expr.callee, assigned, var_decls);
+            if let Some(args) = &new_expr.args {
+                for arg in args {
+                    collect_assigned_expr(&arg.expr, assigned, var_decls);
+                }
+            }
+        }
+        Expr::Seq(sequence) => {
+            for expr in &sequence.exprs {
+                collect_assigned_expr(expr, assigned, var_decls);
+            }
+        }
+        Expr::Arrow(arrow) => {
+            for param in &arrow.params {
+                collect_assigned_pat_defaults(param, assigned, var_decls);
+            }
+            match arrow.body.as_ref() {
+                BlockStmtOrExpr::BlockStmt(block) => {
+                    collect_assigned_block(block, assigned, var_decls);
+                }
+                BlockStmtOrExpr::Expr(expr) => collect_assigned_expr(expr, assigned, var_decls),
+            }
+        }
+        Expr::Class(class_expr) => collect_assigned_class(&class_expr.class, assigned, var_decls),
+        Expr::Yield(yield_expr) => {
+            if let Some(arg) = &yield_expr.arg {
+                collect_assigned_expr(arg, assigned, var_decls);
+            }
+        }
+        Expr::Await(await_expr) => collect_assigned_expr(&await_expr.arg, assigned, var_decls),
+        Expr::Tpl(tpl) => {
+            for expr in &tpl.exprs {
+                collect_assigned_expr(expr, assigned, var_decls);
+            }
+        }
+        Expr::TaggedTpl(tagged) => {
+            collect_assigned_expr(&tagged.tag, assigned, var_decls);
+            for expr in &tagged.tpl.exprs {
+                collect_assigned_expr(expr, assigned, var_decls);
+            }
+        }
+        Expr::Paren(paren) => collect_assigned_expr(&paren.expr, assigned, var_decls),
+        Expr::JSXElement(element) => collect_assigned_jsx_element(element, assigned, var_decls),
+        Expr::JSXFragment(fragment) => {
+            for child in &fragment.children {
+                collect_assigned_jsx_child(child, assigned, var_decls);
+            }
+        }
+        Expr::TsTypeAssertion(assertion) => {
+            collect_assigned_expr(&assertion.expr, assigned, var_decls);
+        }
+        Expr::TsConstAssertion(assertion) => {
+            collect_assigned_expr(&assertion.expr, assigned, var_decls);
+        }
+        Expr::TsNonNull(assertion) => collect_assigned_expr(&assertion.expr, assigned, var_decls),
+        Expr::TsAs(assertion) => collect_assigned_expr(&assertion.expr, assigned, var_decls),
+        Expr::TsInstantiation(instantiation) => {
+            collect_assigned_expr(&instantiation.expr, assigned, var_decls);
+        }
+        Expr::TsSatisfies(assertion) => collect_assigned_expr(&assertion.expr, assigned, var_decls),
+        Expr::OptChain(chain) => match chain.base.as_ref() {
+            OptChainBase::Member(member) => {
+                collect_assigned_expr(&member.obj, assigned, var_decls);
+                if let MemberProp::Computed(computed) = &member.prop {
+                    collect_assigned_expr(&computed.expr, assigned, var_decls);
+                }
+            }
+            OptChainBase::Call(call) => {
+                collect_assigned_expr(&call.callee, assigned, var_decls);
+                for arg in &call.args {
+                    collect_assigned_expr(&arg.expr, assigned, var_decls);
+                }
+            }
+        },
+        Expr::JSXMember(_)
+        | Expr::JSXNamespacedName(_)
+        | Expr::JSXEmpty(_)
+        | Expr::This(_)
+        | Expr::Ident(_)
+        | Expr::Lit(_)
+        | Expr::MetaProp(_)
+        | Expr::PrivateName(_)
+        | Expr::Invalid(_) => {}
+    }
+}
+
+fn collect_assigned_prop(
+    prop: &Prop,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    match prop {
+        Prop::Shorthand(_) => {}
+        Prop::KeyValue(key_value) => {
+            collect_assigned_prop_name(&key_value.key, assigned, var_decls);
+            collect_assigned_expr(&key_value.value, assigned, var_decls);
+        }
+        Prop::Assign(assign) => collect_assigned_expr(&assign.value, assigned, var_decls),
+        Prop::Getter(getter) => {
+            collect_assigned_prop_name(&getter.key, assigned, var_decls);
+            if let Some(body) = &getter.body {
+                collect_assigned_block(body, assigned, var_decls);
+            }
+        }
+        Prop::Setter(setter) => {
+            collect_assigned_prop_name(&setter.key, assigned, var_decls);
+            if let Some(body) = &setter.body {
+                collect_assigned_block(body, assigned, var_decls);
+            }
+        }
+        Prop::Method(method) => {
+            collect_assigned_prop_name(&method.key, assigned, var_decls);
+            collect_assigned_function(&method.function, assigned, var_decls);
+        }
+    }
+}
+
+fn collect_assigned_prop_name(
+    name: &PropName,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    if let PropName::Computed(computed) = name {
+        collect_assigned_expr(&computed.expr, assigned, var_decls);
+    }
+}
+
+fn collect_assigned_jsx_element(
+    element: &JSXElement,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    for attr in &element.opening.attrs {
+        match attr {
+            JSXAttrOrSpread::JSXAttr(attr) => {
+                if let Some(value) = &attr.value {
+                    match value {
+                        JSXAttrValue::JSXExprContainer(container) => {
+                            collect_assigned_jsx_expr(&container.expr, assigned, var_decls);
+                        }
+                        JSXAttrValue::JSXElement(element) => {
+                            collect_assigned_jsx_element(element, assigned, var_decls);
+                        }
+                        JSXAttrValue::JSXFragment(fragment) => {
+                            for child in &fragment.children {
+                                collect_assigned_jsx_child(child, assigned, var_decls);
+                            }
+                        }
+                        JSXAttrValue::Str(_) => {}
+                    }
+                }
+            }
+            JSXAttrOrSpread::SpreadElement(spread) => {
+                collect_assigned_expr(&spread.expr, assigned, var_decls);
+            }
+        }
+    }
+    for child in &element.children {
+        collect_assigned_jsx_child(child, assigned, var_decls);
+    }
+}
+
+fn collect_assigned_jsx_child(
+    child: &JSXElementChild,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    match child {
+        JSXElementChild::JSXExprContainer(container) => {
+            collect_assigned_jsx_expr(&container.expr, assigned, var_decls);
+        }
+        JSXElementChild::JSXSpreadChild(spread) => {
+            collect_assigned_expr(&spread.expr, assigned, var_decls);
+        }
+        JSXElementChild::JSXElement(element) => {
+            collect_assigned_jsx_element(element, assigned, var_decls);
+        }
+        JSXElementChild::JSXFragment(fragment) => {
+            for child in &fragment.children {
+                collect_assigned_jsx_child(child, assigned, var_decls);
+            }
+        }
+        JSXElementChild::JSXText(_) => {}
+    }
+}
+
+fn collect_assigned_jsx_expr(
+    expr: &JSXExpr,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    if let JSXExpr::Expr(expr) = expr {
+        collect_assigned_expr(expr, assigned, var_decls);
+    }
+}
+
+fn collect_assigned_assign_target(
+    target: &AssignTarget,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    match target {
+        AssignTarget::Simple(simple) => collect_assigned_simple_target(simple, assigned, var_decls),
+        AssignTarget::Pat(pattern) => match pattern {
+            AssignTargetPat::Array(array) => {
+                for element in array.elems.iter().flatten() {
+                    collect_assigned_pat_target(element, assigned, var_decls);
+                }
+            }
+            AssignTargetPat::Object(object) => {
+                collect_assigned_object_pat_targets(object, assigned, var_decls);
+            }
+            AssignTargetPat::Invalid(_) => {}
+        },
+    }
+}
+
+fn collect_assigned_simple_target(
+    target: &SimpleAssignTarget,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    match target {
+        SimpleAssignTarget::Ident(binding) => {
+            assigned.insert(binding.id.sym.to_string());
+        }
+        SimpleAssignTarget::Member(member) => {
+            collect_assigned_expr(&member.obj, assigned, var_decls);
+            if let MemberProp::Computed(computed) = &member.prop {
+                collect_assigned_expr(&computed.expr, assigned, var_decls);
+            }
+        }
+        SimpleAssignTarget::SuperProp(super_prop) => {
+            if let SuperProp::Computed(computed) = &super_prop.prop {
+                collect_assigned_expr(&computed.expr, assigned, var_decls);
+            }
+        }
+        SimpleAssignTarget::Paren(paren) => {
+            collect_assigned_update_target(&paren.expr, assigned);
+            collect_assigned_expr(&paren.expr, assigned, var_decls);
+        }
+        SimpleAssignTarget::OptChain(chain) => {
+            collect_assigned_expr(&Expr::OptChain(chain.clone()), assigned, var_decls);
+        }
+        SimpleAssignTarget::TsAs(assertion) => {
+            collect_assigned_update_target(&assertion.expr, assigned);
+            collect_assigned_expr(&assertion.expr, assigned, var_decls);
+        }
+        SimpleAssignTarget::TsSatisfies(assertion) => {
+            collect_assigned_update_target(&assertion.expr, assigned);
+            collect_assigned_expr(&assertion.expr, assigned, var_decls);
+        }
+        SimpleAssignTarget::TsNonNull(assertion) => {
+            collect_assigned_update_target(&assertion.expr, assigned);
+            collect_assigned_expr(&assertion.expr, assigned, var_decls);
+        }
+        SimpleAssignTarget::TsTypeAssertion(assertion) => {
+            collect_assigned_update_target(&assertion.expr, assigned);
+            collect_assigned_expr(&assertion.expr, assigned, var_decls);
+        }
+        SimpleAssignTarget::TsInstantiation(instantiation) => {
+            collect_assigned_update_target(&instantiation.expr, assigned);
+            collect_assigned_expr(&instantiation.expr, assigned, var_decls);
+        }
+        SimpleAssignTarget::Invalid(_) => {}
+    }
+}
+
+fn collect_assigned_update_target(expr: &Expr, assigned: &mut HashSet<String>) {
+    match expr {
+        Expr::Ident(ident) => {
+            assigned.insert(ident.sym.to_string());
+        }
+        Expr::Paren(paren) => collect_assigned_update_target(&paren.expr, assigned),
+        Expr::TsAs(assertion) => collect_assigned_update_target(&assertion.expr, assigned),
+        Expr::TsSatisfies(assertion) => collect_assigned_update_target(&assertion.expr, assigned),
+        Expr::TsNonNull(assertion) => collect_assigned_update_target(&assertion.expr, assigned),
+        Expr::TsTypeAssertion(assertion) => {
+            collect_assigned_update_target(&assertion.expr, assigned);
+        }
+        Expr::TsInstantiation(instantiation) => {
+            collect_assigned_update_target(&instantiation.expr, assigned);
+        }
+        _ => {}
+    }
+}
+
+fn collect_assigned_pat_target(
+    pattern: &Pat,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    match pattern {
+        Pat::Ident(binding) => {
+            assigned.insert(binding.id.sym.to_string());
+        }
+        Pat::Array(array) => {
+            for element in array.elems.iter().flatten() {
+                collect_assigned_pat_target(element, assigned, var_decls);
+            }
+        }
+        Pat::Object(object) => collect_assigned_object_pat_targets(object, assigned, var_decls),
+        Pat::Assign(assign) => {
+            collect_assigned_pat_target(&assign.left, assigned, var_decls);
+            collect_assigned_expr(&assign.right, assigned, var_decls);
+        }
+        Pat::Rest(rest) => collect_assigned_pat_target(&rest.arg, assigned, var_decls),
+        Pat::Expr(expr) => {
+            collect_assigned_update_target(expr, assigned);
+            collect_assigned_expr(expr, assigned, var_decls);
+        }
+        Pat::Invalid(_) => {}
+    }
+}
+
+fn collect_assigned_object_pat_targets(
+    object: &ObjectPat,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    for prop in &object.props {
+        match prop {
+            ObjectPatProp::Assign(assign) => {
+                assigned.insert(assign.key.sym.to_string());
+                if let Some(value) = &assign.value {
+                    collect_assigned_expr(value, assigned, var_decls);
+                }
+            }
+            ObjectPatProp::KeyValue(key_value) => {
+                collect_assigned_prop_name(&key_value.key, assigned, var_decls);
+                collect_assigned_pat_target(&key_value.value, assigned, var_decls);
+            }
+            ObjectPatProp::Rest(rest) => {
+                collect_assigned_pat_target(&rest.arg, assigned, var_decls);
+            }
+        }
+    }
+}
+
+fn collect_assigned_pat_defaults(
+    pattern: &Pat,
+    assigned: &mut HashSet<String>,
+    var_decls: &mut HashMap<String, u32>,
+) {
+    match pattern {
+        Pat::Assign(assign) => {
+            collect_assigned_pat_defaults(&assign.left, assigned, var_decls);
+            collect_assigned_expr(&assign.right, assigned, var_decls);
+        }
+        Pat::Array(array) => {
+            for element in array.elems.iter().flatten() {
+                collect_assigned_pat_defaults(element, assigned, var_decls);
+            }
+        }
+        Pat::Object(object) => {
+            for prop in &object.props {
+                match prop {
+                    ObjectPatProp::Assign(assign) => {
+                        if let Some(value) = &assign.value {
+                            collect_assigned_expr(value, assigned, var_decls);
+                        }
+                    }
+                    ObjectPatProp::KeyValue(key_value) => {
+                        collect_assigned_pat_defaults(&key_value.value, assigned, var_decls);
+                    }
+                    ObjectPatProp::Rest(rest) => {
+                        collect_assigned_pat_defaults(&rest.arg, assigned, var_decls);
+                    }
+                }
+            }
+        }
+        Pat::Rest(rest) => collect_assigned_pat_defaults(&rest.arg, assigned, var_decls),
+        Pat::Ident(_) | Pat::Invalid(_) | Pat::Expr(_) => {}
+    }
+}
+
+/// Names whose module binding can change after initialization, plus the
+/// local declarations an identifier initializer may legally alias.
+struct AliasGuard {
+    assigned: HashSet<String>,
+    local_bindings: HashSet<String>,
+}
+
+impl AliasGuard {
+    fn from_module(module: &Module) -> Self {
+        let mut assigned = HashSet::new();
+        let mut local_bindings = HashSet::new();
+        let mut var_decls = HashMap::<String, u32>::new();
+        for item in &module.body {
+            collect_top_level_binding_names(item, &mut local_bindings);
+            collect_assigned_module_item(item, &mut assigned, &mut var_decls);
+        }
+        // A second `var` declarator writes the same module binding. Nested
+        // `var` names are counted too: a function-local redeclaration only
+        // drops the alias fast path, which stays correct.
+        for (name, count) in var_decls {
+            if count > 1 {
+                assigned.insert(name);
+            }
+        }
+        Self {
+            assigned,
+            local_bindings,
+        }
+    }
+
+    fn can_alias(&self, kind: VarDeclKind, name: &str, target: &str) -> bool {
+        name != target
+            && self.local_bindings.contains(target)
+            && !self.assigned.contains(target)
+            && (kind == VarDeclKind::Const || !self.assigned.contains(name))
+    }
+}
+
+fn collect_decl_items(decl: &Decl, items: &mut Vec<TopLevelItem>, alias_guard: &AliasGuard) {
     match decl {
         Decl::Fn(fn_decl) if !fn_decl.declare => {
             let name = fn_decl.ident.sym.to_string();
@@ -2569,7 +3409,9 @@ fn collect_decl_items(decl: &Decl, items: &mut Vec<TopLevelItem>) {
                     Expr::Fn(function) => {
                         (function.function.is_async, function.function.is_generator)
                     }
-                    Expr::Ident(target) => {
+                    Expr::Ident(target)
+                        if alias_guard.can_alias(var_decl.kind, &binding.id.sym, &target.sym) =>
+                    {
                         items.push(TopLevelItem::Alias {
                             name: binding.id.sym.to_string(),
                             target: target.sym.to_string(),
@@ -2588,10 +3430,17 @@ fn collect_decl_items(decl: &Decl, items: &mut Vec<TopLevelItem>) {
                         let Expr::Ident(target) = condition.cons.as_ref() else {
                             unreachable!()
                         };
-                        items.push(TopLevelItem::Alias {
-                            name: binding.id.sym.to_string(),
-                            target: target.sym.to_string(),
-                        });
+                        if alias_guard.can_alias(var_decl.kind, &binding.id.sym, &target.sym) {
+                            items.push(TopLevelItem::Alias {
+                                name: binding.id.sym.to_string(),
+                                target: target.sym.to_string(),
+                            });
+                        } else {
+                            items.push(TopLevelItem::Variable {
+                                name: binding.id.sym.to_string(),
+                                initializer: init.clone(),
+                            });
+                        }
                         continue;
                     }
                     _ => {
@@ -4298,6 +5147,95 @@ export function main() { return effect; }"#,
         assert!(
             !code.contains("alias effect → fallback"),
             "native window host must not select the SSR fallback: {code}"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn reassigned_top_level_identifier_bindings_are_not_read_only_aliases() {
+        let root = fixture_root("w3cos_esm_codegen_reassigned_alias");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/app.js"),
+            r#"var root = 1;
+var deep = root;
+deep = 2;
+let cursor = root;
+for (let i = 0; i < 3; i++) { cursor = cursor + 1; }
+var fromFn = root;
+function bump() { fromFn = 9; }
+bump();
+var fromClosure = root;
+const hold = () => { fromClosure = 7; };
+hold();
+var snapshot = root;
+root = 5;
+const frozen = snapshot;
+const stable = snapshot;
+export function main() {
+  return deep * 1000000 + cursor * 100000 + fromFn * 10000 + fromClosure * 1000 + snapshot * 100 + frozen * 10 + stable;
+}"#,
+        )
+        .unwrap();
+
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.js"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.js"));
+        let code = try_generate_with_bodies(&bundle).unwrap();
+
+        for name in ["deep", "cursor", "fromFn", "fromClosure", "snapshot"] {
+            assert!(
+                !code.contains(&format!("alias {name} →")),
+                "reassigned or snapshot binding {name} must not stay a live alias: {code}"
+            );
+            assert!(
+                !code.contains(&format!(
+                    "pub fn m0_{name}_set(value: w3cos_core::Value) -> w3cos_core::Value {{ value }}"
+                )),
+                "reassigned binding {name} must keep a real setter: {code}"
+            );
+        }
+        assert!(
+            code.contains("alias frozen → snapshot") && code.contains("alias stable → snapshot"),
+            "unreassigned const and never-written bindings may keep the alias fast path: {code}"
+        );
+
+        let crate_dir = root.join("bundle_run");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        let core_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/w3cos-core");
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"reassigned_alias_bundle_run\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nw3cos-core = {{ path = {core_path:?} }}\n\n[workspace]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            crate_dir.join("src/main.rs"),
+            format!(
+                "#![allow(warnings)]\n{code}\nfn main() {{ assert_eq!(run_entry().to_u32(), 2497111); println!(\"W3COS_REASSIGNED_ALIAS_OK\"); }}\n"
+            ),
+        )
+        .unwrap();
+        let output = std::process::Command::new("cargo")
+            .args(["run", "--quiet", "--offline"])
+            .current_dir(&crate_dir)
+            .env("RUSTUP_TOOLCHAIN", "1.99.1")
+            .output()
+            .expect("cargo should be available");
+        assert!(
+            output.status.success(),
+            "reassigned top-level bindings should keep their writes.\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("W3COS_REASSIGNED_ALIAS_OK"),
+            "stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
         );
         std::fs::remove_dir_all(root).ok();
     }

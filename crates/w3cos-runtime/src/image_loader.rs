@@ -273,6 +273,44 @@ fn install_decoded(src: &str, decoded: DecodedImage) {
     });
 }
 
+/// Publish raw RGBA pixels for a renderer-facing source such as a live
+/// camera `<video>` preview. Invalid dimensions are ignored.
+pub fn install_rgba(src: &str, width: u32, height: u32, rgba: Vec<u8>) {
+    let pixels = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width == 0 || height == 0 || rgba.len() < pixels {
+        return;
+    }
+    let mut rgba = rgba;
+    rgba.truncate(pixels);
+    install_decoded(
+        src,
+        DecodedImage {
+            width,
+            height,
+            intrinsic_width: width,
+            intrinsic_height: height,
+            svg_intrinsic_size: None,
+            svg_source: None,
+            data: Arc::new(rgba),
+        },
+    );
+}
+
+/// Drop a previously installed decoded image. Missing keys are ignored.
+pub fn forget(src: &str) {
+    CACHE.with(|cache| {
+        cache.borrow_mut().remove(src);
+    });
+    FINGERPRINTS.with(|fps| {
+        fps.borrow_mut().remove(src);
+    });
+    ANIMATIONS.with(|animations| {
+        animations.borrow_mut().remove(src);
+    });
+}
+
 fn install_decoded_bytes(src: &str, decoded: DecodedImage, fingerprint: u64) {
     install_decoded(src, decoded);
     FINGERPRINTS.with(|fps| {
@@ -1005,6 +1043,20 @@ mod tests {
         };
         decode_and_install("cache/pixel.png", &other).unwrap();
         assert_eq!(decode_count(), 2);
+        clear_cache();
+    }
+
+    #[test]
+    fn install_rgba_publishes_pixels_and_forget_drops_them() {
+        clear_cache();
+        install_rgba("w3cos-camera-preview:test", 1, 1, vec![9, 8, 7, 255]);
+        let decoded = get_or_load("w3cos-camera-preview:test").expect("rgba");
+        assert_eq!((decoded.width, decoded.height), (1, 1));
+        assert_eq!(&decoded.data[..], &[9, 8, 7, 255]);
+        forget("w3cos-camera-preview:test");
+        assert!(get_or_load("w3cos-camera-preview:test").is_none());
+        install_rgba("w3cos-camera-preview:test", 0, 1, vec![1, 2, 3, 255]);
+        assert!(get_or_load("w3cos-camera-preview:test").is_none());
         clear_cache();
     }
 }
