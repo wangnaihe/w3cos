@@ -24033,7 +24033,9 @@ pub fn next_timer_deadline() -> Option<Instant> {
         crate::device_access_web::next_device_deadline(),
         crate::sensors_web::next_sample_deadline(),
         crate::pressure_web::next_sample_deadline(),
-        crate::network_information_web::next_sample_deadline(),
+        // Network Information monitoring starts with every navigator and is
+        // passive: it must not keep Node workers or standalone programs alive.
+        // The window event loop wakes itself separately to deliver changes.
         crate::geolocation_web::next_deadline(),
     ]
     .into_iter()
