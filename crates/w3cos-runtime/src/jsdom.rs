@@ -2207,7 +2207,11 @@ fn clone_node_on(node: u32, args: &[Value]) -> Value {
 
 fn query_selector_on(node: u32, args: &[Value]) -> Value {
     let sel = query_selector_argument(args, node);
-    element_or_null(query_selector_first_scoped(Some(node), &sel))
+    element_or_null(
+        query_selector_all_scoped(Some(node), &sel)
+            .into_iter()
+            .next(),
+    )
 }
 
 fn query_selector_all_on(node: u32, args: &[Value]) -> Value {

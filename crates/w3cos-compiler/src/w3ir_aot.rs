@@ -601,7 +601,7 @@ thread_local! {
 pub(crate) struct DirectCalleeGuard {
     typed: HashMap<u32, (String, usize)>,
     boxed: HashMap<u32, (String, usize)>,
-    strings: HashMap<u32, (String, Vec<usize>)>,
+    strings: HashMap<u32, (String, Vec<usize>, Vec<usize>)>,
 }
 
 impl Drop for DirectCalleeGuard {
