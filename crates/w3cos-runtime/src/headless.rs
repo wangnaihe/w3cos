@@ -780,6 +780,21 @@ fn incremental_skip_boxes(
     {
         return None;
     }
+    // Reject a full rebuild before scanning boxes and text fragments. The
+    // retained initial flat tree now reaches this function on such frames.
+    if crate::paint_artifact::fallback_reuse_mode() != 0 {
+        let applicable = crate::incremental_layout::with_paint_changes(|changes| {
+            changes.is_some_and(|changes| {
+                changes.generation == generation
+                    && changes.len == flat.len()
+                    && changes.base_len == previous.flat_len
+                    && !changes.segments.is_empty()
+            })
+        });
+        if !applicable {
+            return None;
+        }
+    }
     if layout_results
         .layout_cache
         .iter()
@@ -1609,6 +1624,9 @@ thread_local! {
     /// frame that replaced their artifact, when that frame used a touched set
     /// (`W3COS_PAINT_KIND_KEEP`).
     static RECYCLED_CHANGED: RefCell<Option<(usize, Vec<(u32, u32)>)>> = const { RefCell::new(None) };
+    /// With `RECYCLED_NODE_VEC`: unshifted, unchanged prefix length of the
+    /// frame that replaced the recycled artifact (for length-changing splices).
+    static RECYCLED_PREFIX: Cell<usize> = const { Cell::new(0) };
     /// `W3COS_PAINT_PERSIST_INPLACE`: the whole nodes of the artifact the
     /// last frame replaced (instead of `RECYCLED_KINDS`), and its trimmed
     /// boxes.
@@ -1938,6 +1956,7 @@ fn finish_headless_frame(
     #[cfg_attr(not(feature = "skia"), allow(unused_variables))]
     let changes = crate::incremental_layout::take_paint_changes();
     let mut frame_changed: Option<Vec<(u32, u32)>> = None;
+    let mut cur_prefix: usize = 0;
     let touched_on = crate::paint_artifact::paint_touched_mode() != 0;
     if touched_on {
         // Paint-only UA boxes come after every layout box; a set that does
@@ -1956,6 +1975,14 @@ fn finish_headless_frame(
             .filter(|changes| changes.len == flat.len())
             .cloned();
         frame_changed = touched.as_ref().map(|touched| touched.changed.clone());
+        cur_prefix = touched.as_ref().map_or(0, |touched| {
+            let min_shifted = touched
+                .segments
+                .iter()
+                .find(|&&(_, offset)| offset != 0)
+                .map_or(touched.len, |&(from, _)| from as usize);
+            min_shifted.min(touched.base_len).min(touched.len)
+        });
         crate::paint_artifact::set_paint_touched(touched);
     }
     let frame_len = flat.len();
@@ -1981,6 +2008,7 @@ fn finish_headless_frame(
         recycled.len()
     };
     let previous_changed = RECYCLED_CHANGED.with(|slot| slot.borrow_mut().take());
+    let prev_prefix = RECYCLED_PREFIX.with(|slot| slot.replace(0));
     // Boxes either of the last two splices touched; the rest keep their kind.
     let dirty = (keep_mode != 0 && recycled_len == frame_len)
         .then_some(())
@@ -2075,13 +2103,102 @@ fn finish_headless_frame(
             Some(nodes)
         }
         _ => {
-            if splice_mode != 0 && !recycled_vec.is_empty() {
-                recycled_nodes = std::mem::take(&mut recycled_vec)
-                    .into_iter()
-                    .map(Some)
-                    .collect();
+            let suffix_ranges = if crate::paint_artifact::fallback_reuse_mode() != 0
+                && splice_mode != 0
+                && keep_mode != 0
+                && inplace
+                && !recycled_vec.is_empty()
+            {
+                previous_changed
+                    .as_ref()
+                    .zip(frame_changed.as_ref())
+                    .map(|((_, prev), now)| {
+                        let safe_prefix = prev_prefix
+                            .min(cur_prefix)
+                            .min(recycled_vec.len())
+                            .min(frame_len);
+                        (safe_prefix, prev, now)
+                    })
+                    .filter(|(safe_prefix, _, _)| *safe_prefix >= 64)
+            } else {
+                None
+            };
+            if let Some((safe_prefix, prev_ranges, now_ranges)) = suffix_ranges {
+                let mut nodes = std::mem::take(&mut recycled_vec);
+                nodes.truncate(safe_prefix);
+                nodes.reserve(frame_len - safe_prefix);
+                let mut rebuilt = (frame_len - safe_prefix) as u64;
+                {
+                    let mut moved = moved.borrow_mut();
+                    moved[..safe_prefix].fill(true);
+                    let mut prefix_dirty = prev_ranges.clone();
+                    prefix_dirty.extend_from_slice(now_ranges);
+                    crate::incremental_layout::normalize_ranges(&mut prefix_dirty);
+                    for &(start, end) in &prefix_dirty {
+                        for index in start as usize..(end as usize).min(safe_prefix) {
+                            let node = &flat[index];
+                            moved[index] = false;
+                            rebuilt += 1;
+                            let slot = &mut nodes[index];
+                            let kind =
+                                crate::paint_artifact::refill_kind(Some(&mut slot.kind), node.kind);
+                            *slot = PaintNode {
+                                kind,
+                                style: crate::paint_artifact::shared_paint_style(
+                                    node.component,
+                                    node.style,
+                                ),
+                                parent: node.parent,
+                                sticky_counter_signal: node.sticky_counter_signal,
+                                source_run: node.text_source_run().map(std::sync::Arc::<str>::from),
+                            };
+                        }
+                    }
+                }
+                for node in &flat[safe_prefix..] {
+                    nodes.push(PaintNode {
+                        kind: node.kind.clone(),
+                        style: crate::paint_artifact::shared_paint_style(
+                            node.component,
+                            node.style,
+                        ),
+                        parent: node.parent,
+                        sticky_counter_signal: node.sticky_counter_signal,
+                        source_run: node.text_source_run().map(std::sync::Arc::<str>::from),
+                    });
+                }
+                if splice_mode == 2 {
+                    let mut mismatched = 0u64;
+                    for index in 0..safe_prefix {
+                        if nodes[index].parent != flat[index].parent
+                            || nodes[index].sticky_counter_signal
+                                != flat[index].sticky_counter_signal
+                        {
+                            mismatched += 1;
+                        }
+                    }
+                    if mismatched > 0 {
+                        eprintln!(
+                            "[paint-nodes-splice-verify] suffix splice mismatch: {mismatched} of {safe_prefix}"
+                        );
+                    }
+                }
+                kept += frame_len as u64 - rebuilt;
+                copied += rebuilt;
+                PAINT_NODES_SPLICE_STATS.with(|stats| {
+                    let (f, r, m) = stats.get();
+                    stats.set((f + 1, r + rebuilt, m));
+                });
+                Some(nodes)
+            } else {
+                if splice_mode != 0 && !recycled_vec.is_empty() {
+                    recycled_nodes = std::mem::take(&mut recycled_vec)
+                        .into_iter()
+                        .map(Some)
+                        .collect();
+                }
+                None
             }
-            None
         }
     };
     let paint_nodes = flat.iter().enumerate().map(|(index, node)| {
@@ -2461,6 +2578,7 @@ fn finish_headless_frame(
         {
             RECYCLED_CHANGED.with(|slot| *slot.borrow_mut() = Some((frame_len, changed)));
         }
+        RECYCLED_PREFIX.with(|slot| slot.set(cur_prefix));
     }
 
     Ok(HeadlessFrame {
@@ -4337,6 +4455,88 @@ mod tests {
         assert!(
             reused == fresh,
             "frames with a kept paint scroll plan differ"
+        );
+    }
+
+    #[test]
+    fn paint_scroll_plan_and_nodes_splice_suffix_append_and_adversarial_scroller() {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                crate::incremental_layout::force_paint_splice(None);
+                crate::layout::PAINT_SCROLL_PLAN_OVERRIDE.with(|v| v.set(None));
+                crate::paint_artifact::FALLBACK_REUSE_OVERRIDE.with(|v| v.set(None));
+            }
+        }
+        let _off = Off;
+        let run = |fb: u8, plan_mode: u8| {
+            crate::paint_artifact::FALLBACK_REUSE_OVERRIDE.with(|v| v.set(Some(fb)));
+            crate::layout::PAINT_SCROLL_PLAN_OVERRIDE.with(|v| v.set(Some(plan_mode)));
+            crate::dom::reset_document();
+            crate::incremental_layout::invalidate();
+            invalidate_retained_frame();
+            crate::incremental_layout::force_paint_splice(Some(true));
+            crate::jsdom::set_viewport(160.0, 240.0);
+            let body = crate::dom::body_id();
+            let scroller = crate::dom::create_element("div");
+            crate::dom::set_style_property(scroller, "height", "120px");
+            crate::dom::set_style_property(scroller, "width", "150px");
+            crate::dom::set_style_property(scroller, "overflow-y", "auto");
+            crate::dom::set_style_property(scroller, "padding-bottom", "2px");
+            for i in 0..18 {
+                let p = crate::dom::create_element("p");
+                let t = crate::dom::create_text_node(&format!("item {i}"));
+                crate::dom::append_child(p, t);
+                crate::dom::append_child(scroller, p);
+            }
+            let tail = crate::dom::create_element("div");
+            crate::dom::set_style_property(tail, "padding-bottom", "2px");
+            let p0 = crate::dom::create_element("p");
+            let text = crate::dom::create_text_node("initial");
+            crate::dom::append_child(p0, text);
+            crate::dom::append_child(tail, p0);
+            crate::dom::append_child(scroller, tail);
+            crate::dom::append_child(body, scroller);
+            assert!(crate::incremental_layout::flush());
+            let before = crate::layout::paint_scroll_plan_stats();
+            let mut frames = vec![render_document_rgba(160, 240).expect("f0").rgba];
+            // Frame 1: in-place text edit (hits seeded scroll plan & kept_flat from f0).
+            crate::dom::set_text_content(text, "initial plus");
+            frames.push(render_document_rgba(160, 240).expect("f1").rgba);
+            // Frame 2: plain tail append (length grows; exercises suffix scroll plan & nodes splice).
+            for j in 0..3 {
+                let p = crate::dom::create_element("p");
+                let t = crate::dom::create_text_node(&format!("appended {j}"));
+                crate::dom::append_child(p, t);
+                crate::dom::append_child(tail, p);
+            }
+            frames.push(render_document_rgba(160, 240).expect("f2").rgba);
+            // Frame 3 (adversarial): append a nested scroll container + absolute box at the tail.
+            let nested = crate::dom::create_element("div");
+            crate::dom::set_style_property(nested, "height", "30px");
+            crate::dom::set_style_property(nested, "overflow-y", "auto");
+            let abs = crate::dom::create_element("div");
+            crate::dom::set_style_property(abs, "position", "absolute");
+            crate::dom::set_style_property(abs, "top", "4px");
+            crate::dom::set_style_property(abs, "left", "4px");
+            crate::dom::append_child(nested, abs);
+            crate::dom::append_child(tail, nested);
+            frames.push(render_document_rgba(160, 240).expect("f3").rgba);
+            let after = crate::layout::paint_scroll_plan_stats();
+            (frames, (after.0 - before.0, after.2 - before.2))
+        };
+        let (verified, (kept, mismatched)) = run(1, 2);
+        assert_eq!(mismatched, 0, "scroll plan verify mismatch");
+        if crate::layout_ng::mode() == crate::layout_ng::Mode::On {
+            assert!(
+                kept >= 2,
+                "expected frame 1 + suffix append to keep scroll plan, got {kept}"
+            );
+        }
+        let (baseline, _) = run(0, 0);
+        assert!(
+            verified == baseline,
+            "frames with fallback=1 differ from baseline"
         );
     }
 

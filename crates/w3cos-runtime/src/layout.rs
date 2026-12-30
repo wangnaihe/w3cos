@@ -21435,7 +21435,7 @@ fn refresh_scroll_container_rects(
 /// scroll container, the scroll-container candidates (with whether they
 /// clip as `hidden`), and the accumulated transform shifts. Box-tree mode
 /// keeps it per structure (Blink keeps these bits on the LayoutObject).
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct ScrollPlan {
     scroll_ancestor: Vec<Option<usize>>,
     /// Per box: the scroll container whose extent it extends (its scroll
@@ -21492,11 +21492,17 @@ thread_local! {
 
 pub(crate) fn forget_scroll_plan() {
     SCROLL_PLAN.with(|slot| *slot.borrow_mut() = None);
+    LAST_COMPUTED_SCROLL_PLAN.with(|slot| *slot.borrow_mut() = None);
 }
 
 fn scroll_plan(flat: &[FlatNodeInfo<'_>]) -> std::rc::Rc<ScrollPlan> {
     let Some(key) = crate::layout_ng::box_tree_key(flat) else {
-        return std::rc::Rc::new(build_scroll_plan(flat));
+        let plan = std::rc::Rc::new(build_scroll_plan(flat));
+        if crate::paint_artifact::fallback_reuse_mode() != 0 {
+            LAST_COMPUTED_SCROLL_PLAN
+                .with(|slot| *slot.borrow_mut() = Some((flat.len(), plan.clone())));
+        }
+        return plan;
     };
     let seq = crate::layout_ng::restyle_position();
     let kept = SCROLL_PLAN
@@ -21522,6 +21528,10 @@ fn scroll_plan(flat: &[FlatNodeInfo<'_>]) -> std::rc::Rc<ScrollPlan> {
     });
     let plan = kept.plan.clone();
     SCROLL_PLAN.with(|slot| *slot.borrow_mut() = Some(kept));
+    if crate::paint_artifact::fallback_reuse_mode() != 0 {
+        LAST_COMPUTED_SCROLL_PLAN
+            .with(|slot| *slot.borrow_mut() = Some((flat.len(), plan.clone())));
+    }
     plan
 }
 
@@ -21732,12 +21742,153 @@ fn paint_scroll_input(info: &FlatNodeInfo<'_>, body_host: u32) -> PaintScrollInp
     }
 }
 
+struct TaggedScrollPlan {
+    generation: u64,
+    body_host: u32,
+    len: usize,
+    plan: std::rc::Rc<ScrollPlan>,
+}
+
+thread_local! {
+    /// Last `ScrollPlan` computed by `scroll_plan()` (zero extra work on
+    /// frame 0), lazily tagged by `mark_scroll_plan_for_paint`.
+    static LAST_COMPUTED_SCROLL_PLAN: std::cell::RefCell<Option<(usize, std::rc::Rc<ScrollPlan>)>> =
+        const { std::cell::RefCell::new(None) };
+    static TAGGED_PAINT_SCROLL_PLAN: std::cell::RefCell<Option<TaggedScrollPlan>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 struct PaintScrollPlan {
     /// The paint layout whose tree `plan` describes.
     generation: u64,
     body_host: u32,
     inputs: Vec<PaintScrollInput>,
     plan: std::rc::Rc<ScrollPlan>,
+}
+
+fn plain_suffix_scroll_node(
+    index: usize,
+    info: &FlatNodeInfo<'_>,
+    body_host: u32,
+    plan: &ScrollPlan,
+) -> bool {
+    let Some(parent) = info.parent else {
+        return false;
+    };
+    let is_body = matches!(
+        info.on_click,
+        EventAction::NativeHost { id, .. } if *id == u64::from(body_host)
+    );
+    if parent >= index
+        || is_body
+        || establishes_column_context(info.style)
+        || matches!(info.style.position, WPos::Absolute | WPos::Fixed)
+        || info.style.transform().translate_x != 0.0
+        || info.style.transform().translate_y != 0.0
+    {
+        return false;
+    }
+    if !plan.shifts.is_empty()
+        && plan
+            .shifts
+            .binary_search_by_key(&parent, |&(s, _)| s)
+            .is_ok()
+    {
+        return false;
+    }
+    let ox = info.style.resolved_overflow_x();
+    let oy = info.style.resolved_overflow_y();
+    let clips_or_scrolls =
+        |o: WOverflow| matches!(o, WOverflow::Hidden | WOverflow::Scroll | WOverflow::Auto);
+    !(info.style.display.establishes_overflow_clip()
+        && (clips_or_scrolls(ox) || clips_or_scrolls(oy)))
+}
+
+fn plain_unchanged_in_plan(
+    index: usize,
+    flat: &[FlatNodeInfo<'_>],
+    body_host: u32,
+    plan: &ScrollPlan,
+) -> bool {
+    let info = &flat[index];
+    if establishes_column_context(info.style)
+        || matches!(info.style.position, WPos::Absolute | WPos::Fixed)
+        || info.style.transform().translate_x != 0.0
+        || info.style.transform().translate_y != 0.0
+    {
+        return false;
+    }
+    if !plan.shifts.is_empty()
+        && plan
+            .shifts
+            .binary_search_by_key(&index, |&(s, _)| s)
+            .is_ok()
+    {
+        return false;
+    }
+    let ox = info.style.resolved_overflow_x();
+    let oy = info.style.resolved_overflow_y();
+    let clips = |o: WOverflow| matches!(o, WOverflow::Hidden);
+    let scrolls = |o: WOverflow| matches!(o, WOverflow::Scroll | WOverflow::Auto);
+    let now_scrolls = scrolls(ox) || scrolls(oy);
+    let root_overflow_visible = flat.first().is_some_and(|root| {
+        root.style.resolved_overflow_x() == WOverflow::Visible
+            && root.style.resolved_overflow_y() == WOverflow::Visible
+    });
+    let is_body = matches!(
+        info.on_click,
+        EventAction::NativeHost { id, .. } if *id == u64::from(body_host)
+    );
+    if index == 0 && !root_overflow_visible {
+        return false;
+    }
+    let viewport_host = index == 0 || (root_overflow_visible && is_body);
+    let now_container = !(viewport_host && !now_scrolls)
+        && info.style.display.establishes_overflow_clip()
+        && (now_scrolls || clips(ox) || clips(oy));
+    match plan.containers.binary_search_by_key(&index, |&(c, _)| c) {
+        Ok(pos) => {
+            let was_clips = plan.containers[pos].1;
+            if !now_container || (clips(ox) || clips(oy)) != was_clips {
+                return false;
+            }
+        }
+        Err(_) => {
+            if now_container {
+                return false;
+            }
+        }
+    }
+    let eff = match info.parent {
+        None => {
+            if index != 0 {
+                return false;
+            }
+            None
+        }
+        Some(parent) => {
+            if parent >= index
+                || (!plan.shifts.is_empty()
+                    && plan
+                        .shifts
+                        .binary_search_by_key(&parent, |&(s, _)| s)
+                        .is_ok())
+            {
+                return false;
+            }
+            if plan
+                .containers
+                .binary_search_by_key(&parent, |&(c, _)| c)
+                .is_ok()
+            {
+                Some(parent)
+            } else {
+                plan.scroll_ancestor[parent]
+            }
+        }
+    };
+    plan.scroll_ancestor[index] == eff
+        && plan.extent_ancestor[index] == eff.map_or(u32::MAX, |clip| clip as u32)
 }
 
 thread_local! {
@@ -21761,6 +21912,28 @@ pub(crate) fn paint_scroll_plan_stats() -> (u64, u64, u64) {
 
 pub(crate) fn forget_paint_scroll_plan() {
     PAINT_SCROLL_PLAN.with(|slot| *slot.borrow_mut() = None);
+    TAGGED_PAINT_SCROLL_PLAN.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// Tag the already-computed `ScrollPlan` with `generation` in O(1) so the
+/// first paint splice can reuse it lazily without any frame-0 allocation or
+/// scan.
+pub(crate) fn mark_scroll_plan_for_paint(generation: u64, len: usize) {
+    let body_host = crate::dom::body_id();
+    let plan = LAST_COMPUTED_SCROLL_PLAN.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|(l, _)| *l == len)
+            .map(|(_, p)| p.clone())
+    });
+    TAGGED_PAINT_SCROLL_PLAN.with(|slot| {
+        *slot.borrow_mut() = plan.map(|plan| TaggedScrollPlan {
+            generation,
+            body_host,
+            len,
+            plan,
+        });
+    });
 }
 
 /// [`scroll_containers_from_layout`] for the paint tree a splice replay
@@ -21780,23 +21953,157 @@ pub(crate) fn scroll_containers_after_paint_splice(
     Vec<Option<usize>>,
 ) {
     let body_host = crate::dom::body_id();
+    if crate::paint_artifact::fallback_reuse_mode() != 0
+        && let Some(changes) = changes
+        && changes.generation == generation
+        && changes.len == flat.len()
+    {
+        let tagged = TAGGED_PAINT_SCROLL_PLAN.with(|slot| slot.borrow_mut().take());
+        if let Some(mut tagged) = tagged
+            && tagged.generation + 1 == generation
+            && tagged.body_host == body_host
+            && !tagged.plan.columns
+        {
+            let reused = if tagged.len == flat.len()
+                && changes.segments.iter().all(|&(_, off)| off == 0)
+            {
+                let ok = changes.changed.iter().all(|&(start, end)| {
+                    (start as usize..(end as usize).min(flat.len()))
+                        .all(|index| plain_unchanged_in_plan(index, flat, body_host, &tagged.plan))
+                });
+                ok.then(|| {
+                    tagged.generation = generation;
+                    tagged
+                })
+            } else {
+                let min_shifted = changes
+                    .segments
+                    .iter()
+                    .find(|&&(_, offset)| offset != 0)
+                    .map_or(flat.len(), |&(from, _)| from as usize);
+                let prefix = min_shifted.min(tagged.len).min(flat.len());
+                let ok = prefix > 0
+                    && !tagged.plan.containers.iter().any(|&(idx, _)| idx >= prefix)
+                    && !tagged.plan.shifts.iter().any(|&(idx, _)| idx >= prefix)
+                    && changes.changed.iter().all(|&(start, end)| {
+                        (start as usize..(end as usize).min(prefix)).all(|index| {
+                            plain_unchanged_in_plan(index, flat, body_host, &tagged.plan)
+                        })
+                    })
+                    && flat.iter().enumerate().skip(prefix).all(|(index, info)| {
+                        plain_suffix_scroll_node(index, info, body_host, &tagged.plan)
+                    });
+                ok.then(|| {
+                    let plan = std::rc::Rc::make_mut(&mut tagged.plan);
+                    plan.scroll_ancestor.truncate(prefix);
+                    plan.extent_ancestor.truncate(prefix);
+                    for info in flat.iter().skip(prefix) {
+                        let parent = info.parent.unwrap();
+                        let eff = if parent < prefix
+                            && plan
+                                .containers
+                                .binary_search_by_key(&parent, |&(c, _)| c)
+                                .is_ok()
+                        {
+                            Some(parent)
+                        } else {
+                            plan.scroll_ancestor[parent]
+                        };
+                        plan.scroll_ancestor.push(eff);
+                        plan.extent_ancestor
+                            .push(eff.map_or(u32::MAX, |clip| clip as u32));
+                    }
+                    tagged.len = flat.len();
+                    tagged.generation = generation;
+                    tagged
+                })
+            };
+            if let Some(tagged) = reused {
+                let mut stats = PAINT_SCROLL_PLAN_STATS.with(std::cell::Cell::get);
+                stats.0 += 1;
+                w3cos_dom::verify_hit!("W3COS_PAINT_SCROLL_PLAN");
+                if paint_scroll_plan_mode() == 2 && build_scroll_plan(flat) != *tagged.plan {
+                    stats.2 += 1;
+                    eprintln!(
+                        "[paint-scroll-plan-verify] kept plan differs at generation {generation}"
+                    );
+                }
+                PAINT_SCROLL_PLAN_STATS.with(|cell| cell.set(stats));
+                let plan = tagged.plan.clone();
+                TAGGED_PAINT_SCROLL_PLAN.with(|slot| *slot.borrow_mut() = Some(tagged));
+                return scroll_containers_with_plan(layouts, flat, viewport, layout_slot, &plan);
+            }
+        }
+    }
     let kept = PAINT_SCROLL_PLAN.with(|slot| slot.borrow_mut().take());
     let kept = kept.and_then(|mut kept| {
         let changes = changes?;
         if kept.generation + 1 != generation
             || changes.generation != generation
             || changes.len != flat.len()
-            || kept.inputs.len() != flat.len()
             || kept.body_host != body_host
         {
             return None;
         }
+        if kept.inputs.len() == flat.len() {
+            for &(start, end) in &changes.changed {
+                for index in start as usize..(end as usize).min(flat.len()) {
+                    if kept.inputs[index] != paint_scroll_input(&flat[index], body_host) {
+                        return None;
+                    }
+                }
+            }
+            kept.generation = generation;
+            return Some(kept);
+        }
+        if crate::paint_artifact::fallback_reuse_mode() == 0 {
+            return None;
+        }
+        let min_shifted = changes
+            .segments
+            .iter()
+            .find(|&&(_, offset)| offset != 0)
+            .map_or(flat.len(), |&(from, _)| from as usize);
+        let prefix = min_shifted.min(kept.inputs.len()).min(flat.len());
+        if prefix == 0
+            || kept.plan.columns
+            || kept.plan.containers.iter().any(|&(idx, _)| idx >= prefix)
+            || kept.plan.shifts.iter().any(|&(idx, _)| idx >= prefix)
+        {
+            return None;
+        }
         for &(start, end) in &changes.changed {
-            for index in start as usize..(end as usize).min(flat.len()) {
+            for index in start as usize..(end as usize).min(prefix) {
                 if kept.inputs[index] != paint_scroll_input(&flat[index], body_host) {
                     return None;
                 }
             }
+        }
+        for (index, info) in flat.iter().enumerate().skip(prefix) {
+            if !plain_suffix_scroll_node(index, info, body_host, &kept.plan) {
+                return None;
+            }
+        }
+        kept.inputs.truncate(prefix);
+        let plan = std::rc::Rc::make_mut(&mut kept.plan);
+        plan.scroll_ancestor.truncate(prefix);
+        plan.extent_ancestor.truncate(prefix);
+        for info in flat.iter().skip(prefix) {
+            let parent = info.parent.unwrap();
+            let eff = if parent < prefix
+                && plan
+                    .containers
+                    .binary_search_by_key(&parent, |&(c, _)| c)
+                    .is_ok()
+            {
+                Some(parent)
+            } else {
+                plan.scroll_ancestor[parent]
+            };
+            plan.scroll_ancestor.push(eff);
+            plan.extent_ancestor
+                .push(eff.map_or(u32::MAX, |clip| clip as u32));
+            kept.inputs.push(paint_scroll_input(info, body_host));
         }
         kept.generation = generation;
         Some(kept)

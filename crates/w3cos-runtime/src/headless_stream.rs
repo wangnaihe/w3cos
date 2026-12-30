@@ -20,6 +20,30 @@ pub(super) fn mode() -> u8 {
     )
 }
 
+/// `W3COS_MD_STREAM_FALLBACK_REUSE` (default off): also reuse the retained
+/// raster on frames the base guards reject for reasons that are still
+/// pixel-exact to repaint partially (see `try_render` and `unchanged_frame`).
+/// `verify` additionally compares every reused frame with a full raster.
+pub(super) fn fallback_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = FALLBACK_OVERRIDE.with(Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_MD_STREAM_FALLBACK_REUSE").as_deref() {
+            Ok("1" | "true" | "yes") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static FALLBACK_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
 #[cfg(test)]
 thread_local! {
     static MODE_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
@@ -125,6 +149,113 @@ pub(super) fn current_state(
     })
 }
 
+/// Whether `style` paints a background image or gradient. `background:
+/// <color>` stores `background-image: none`, which paints nothing.
+fn has_background_image(style: &Style) -> bool {
+    style.background_image().as_deref().is_some_and(|value| {
+        value.split(',').any(|layer| {
+            let layer = layer.trim();
+            !layer.is_empty() && !layer.eq_ignore_ascii_case("none")
+        })
+    })
+}
+
+/// Whether box `i` of `artifact` has any child.
+fn has_children(artifact: &PaintArtifact, i: usize) -> bool {
+    artifact
+        .nodes
+        .iter()
+        .skip(i + 1)
+        .any(|node| node.parent == Some(i))
+}
+
+/// Whether box `i` is `ancestor` or lies in its subtree.
+fn in_subtree(artifact: &PaintArtifact, mut i: usize, ancestor: usize) -> bool {
+    loop {
+        if i == ancestor {
+            return true;
+        }
+        match artifact.nodes.get(i).and_then(|node| node.parent) {
+            Some(parent) if parent < i => i = parent,
+            _ => return false,
+        }
+    }
+}
+
+/// A journaled box whose kind, parent or container style changed between
+/// the retained and the current artifact (the markdown stream replacing its
+/// open text block by rendered blocks at a line break). Reusing the retained
+/// raster is still exact when the change cannot reach pixels outside the
+/// damaged rows:
+/// - the old box is a leaf, so no old descendant keeps its index and its
+///   old pixels lie inside the old box (damaged through `add_node`);
+/// - every box of the new subtree is new (index >= the previous length), so
+///   it is in the appended tail, which the journal loop checks and damages.
+/// `add_node` still requires both boxes (and every tail box) to be plain,
+/// simple and inside the scroll container.
+fn confined_replacement(prev: &PaintArtifact, cur: &PaintArtifact, i: usize) -> bool {
+    let base_len = prev.nodes.len();
+    if prev.nodes.get(i).is_none() || cur.nodes.get(i).is_none() || has_children(prev, i) {
+        return false;
+    }
+    !(i + 1..cur.nodes.len()).any(|j| j < base_len && in_subtree(cur, j, i))
+}
+
+/// A frame without a change journal: the paint layout was reused or rebuilt
+/// without replaying a splice. When the retained artifact shows the previous
+/// layout, the view state and every style generation are unchanged and every
+/// paint input of the current artifact equals the retained one, the retained
+/// pixmap already holds this frame's pixels.
+fn unchanged_frame(
+    previous: State,
+    state: State,
+    artifact: &PaintArtifact,
+) -> std::result::Result<(), &'static str> {
+    if previous.generation + 1 != state.generation {
+        return Err("nonconsecutive frame");
+    }
+    if previous.width != state.width
+        || previous.height != state.height
+        || previous.scroller != state.scroller
+        || previous.host != state.host
+        || previous.clip != state.clip
+        || previous.window_scroll != state.window_scroll
+        || previous.offset != state.offset
+        || previous.versions != state.versions
+        || previous.clip_only != state.clip_only
+    {
+        return Err("viewport, scroller or global style changed");
+    }
+    RETAINED_PAINT.with(|slot| {
+        let slot = slot.borrow();
+        let retained = slot.as_ref().ok_or("no retained artifact")?;
+        let prev = &retained.artifact;
+        if retained.layout_generation != previous.generation {
+            return Err("retained artifact mismatch");
+        }
+        if prev.nodes.len() != artifact.nodes.len()
+            || prev.rect_by_index != artifact.rect_by_index
+            || prev.canvas_background != artifact.canvas_background
+            || prev.canvas_background_style != artifact.canvas_background_style
+            || prev.canvas_background_source != artifact.canvas_background_source
+            || prev.canvas_background_positioning_rect != artifact.canvas_background_positioning_rect
+            || prev.body_index != artifact.body_index
+            || prev.viewport_scroll != artifact.viewport_scroll
+            // Nested scroll offsets move descendants without changing their
+            // layout rects; the artifact records them for paint culling.
+            || prev.cull_scroller_y != artifact.cull_scroller_y
+            || prev.cull_shift_y != artifact.cull_shift_y
+            || prev.vertical_text != artifact.vertical_text
+        {
+            return Err("artifact changed without journal");
+        }
+        if !(0..artifact.nodes.len()).all(|i| same_node(prev, artifact, i)) {
+            return Err("artifact changed without journal");
+        }
+        Ok(())
+    })
+}
+
 fn simple(style: &Style) -> bool {
     style.transform().is_identity()
         && style.filter().is_none()
@@ -147,6 +278,36 @@ fn plain(kind: &ComponentKind) -> bool {
 
 fn padding(style: &Style) -> f32 {
     style.font_size.max(16.0) * 2.0 + 16.0 + style.border_width().max(0.0)
+}
+
+/// Tight ink padding for a `simple(style)` non-text box (no shadow, outline,
+/// filter, or transform): only borders and 2 px of subpixel antialiasing.
+fn box_padding(style: &Style) -> f32 {
+    let bw = style
+        .border_width()
+        .max(0.0)
+        .max(style.border_top_width().unwrap_or(0.0))
+        .max(style.border_bottom_width().unwrap_or(0.0));
+    bw + 2.0
+}
+
+fn merge_bands(bands: &mut Vec<(usize, usize)>) {
+    bands.retain(|&(a, b)| a < b);
+    if bands.len() <= 1 {
+        return;
+    }
+    bands.sort_unstable();
+    let mut write = 0usize;
+    for read in 1..bands.len() {
+        let (a, b) = bands[read];
+        if a <= bands[write].1 + 2 {
+            bands[write].1 = bands[write].1.max(b);
+        } else {
+            write += 1;
+            bands[write] = (a, b);
+        }
+    }
+    bands.truncate(write + 1);
 }
 
 fn add_band(band: &mut Option<(f32, f32)>, top: f32, bottom: f32, height: u32) {
@@ -258,6 +419,7 @@ fn try_render(
     artifact: &PaintArtifact,
     layout_results: &layout::LayoutResults,
     changes: Option<&crate::incremental_layout::PaintChanges>,
+    fallback_reuse: bool,
 ) -> std::result::Result<(usize, usize), &'static str> {
     let changes = changes.ok_or("no change journal")?;
     let c = state.clip;
@@ -338,7 +500,9 @@ fn try_render(
                 if a.parent != b.parent
                     || (!same_style && !matches!(b.kind, ComponentKind::Text { .. }))
                 {
-                    return Err("container style or parent changed");
+                    if !(fallback_reuse && confined_replacement(prev, artifact, i)) {
+                        return Err("container style or parent changed");
+                    }
                 }
             }
             // Root, html/body and the scroller itself are often journaled as
@@ -392,9 +556,11 @@ fn try_render(
         }
     }
 
-    let (top, bottom) = band
-        .map(|(a, b)| (a as usize, b as usize))
-        .unwrap_or((0, 0));
+    let band_rows = |band: Option<(f32, f32)>| {
+        band.map(|(a, b)| (a as usize, b as usize))
+            .unwrap_or((0, 0))
+    };
+    let (top, bottom) = band_rows(band);
     if bottom - top > (state.height as usize) * 3 / 4 {
         return Err("damage covers most of the frame");
     }
@@ -403,6 +569,11 @@ fn try_render(
     // read neighbouring pixels and, when shifting, overlays over the scroller.
     let mut selected = Vec::new();
     let mut after_scroller = false;
+    // Disjoint row bands for scrolled boxes painted without a scroll offset
+    // (outside list markers) and downward-scroll top-edge glyphs.
+    let mut extra_bands: Vec<(usize, usize)> = Vec::new();
+    let check_top_edge = fallback_reuse && delta > 0.0 && c.y <= 0.0;
+    let mut edge_bottom: Option<f32> = None;
     let scroller_opaque = artifact
         .nodes
         .get(state.scroller)
@@ -448,9 +619,47 @@ fn try_render(
         if on_screen && !simple(style) {
             return Err("visible paint effect");
         }
+        let mut stays = false;
         if delta != 0.0 && idx != state.scroller {
-            let inside =
+            let mut inside =
                 layout_results.scroll_ancestor.get(idx).copied().flatten() == Some(state.scroller);
+            // Content of a nested scroll container (a code block with
+            // `overflow: auto`) names the nested container as its scroll
+            // ancestor. It still scrolls with the stream scroller when it
+            // lies in the scroller's subtree and its scroll offset is the
+            // scroller's (the nested container is not scrolled), so shifting
+            // the retained raster moves it exactly like direct content.
+            inside |= fallback_reuse
+                && !inside
+                && idx > state.scroller
+                && in_subtree(artifact, idx, state.scroller)
+                && scroll_info
+                    .get(idx)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|(sx, sy, _)| (sx, sy) == state.offset);
+            // A box in the scroller's subtree that is painted without any
+            // scroll offset (outside list markers) keeps its place on screen
+            // while the shift moves its retained pixels. It is not an overlay
+            // as long as it did not change; its rows are repainted below.
+            if fallback_reuse
+                && !inside
+                && after_scroller
+                && idx > state.scroller
+                && scroll_info.get(idx).copied().flatten().is_none()
+                && in_subtree(artifact, idx, state.scroller)
+            {
+                let unchanged = RETAINED_PAINT.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .is_some_and(|retained| same_node(&retained.artifact, artifact, idx))
+                });
+                if !unchanged {
+                    return Err("unscrolled box in scroller changed");
+                }
+                stays = true;
+                inside = true;
+            }
             // Sticky, fixed and translucent scrolled content does not move
             // with the scrolled pixels (or blends with a background that does
             // not), so shifting the retained raster would move it wrongly.
@@ -479,7 +688,11 @@ fn try_render(
                     }
                 } else if !scroller_opaque
                     && (matches!(kind, ComponentKind::Text { .. })
-                        || style.background_image().is_some()
+                        || if fallback_reuse {
+                            has_background_image(style)
+                        } else {
+                            style.background_image().is_some()
+                        }
                         || style.border_radius() > 0.0
                         || style.border_width() > 0.0
                         || style.border_top_width().unwrap_or(0.0) > 0.0
@@ -496,9 +709,121 @@ fn try_render(
                 }
             }
         }
+        if stays {
+            // Only boxes the scrollport shows (before or after the shift)
+            // leave or receive moved pixels. Non-text simple boxes have no
+            // shadow/outline/filter/transform, so their ink stays within
+            // borders + 2 px AA.
+            let stays_pad = if matches!(kind, ComponentKind::Text { .. }) {
+                pad
+            } else {
+                box_padding(style)
+            };
+            let by0 = visual.y - stays_pad;
+            let by1 = visual.y + visual.height + stays_pad;
+            let inside_port = |a: f32, b: f32| b > c.y && a < c.y + c.height;
+            if inside_port(by0, by1) || inside_port(by0 - delta, by1 - delta) {
+                let lo = by0
+                    .min(by0 - delta)
+                    .max(c.y.floor())
+                    .floor()
+                    .clamp(0.0, state.height as f32) as usize;
+                let hi = by1
+                    .max(by1 - delta)
+                    .min(c.y + c.height)
+                    .ceil()
+                    .clamp(0.0, state.height as f32) as usize;
+                if lo < hi {
+                    extra_bands.push((lo, hi));
+                }
+            }
+        }
+        // Glyph origins are rounded half away from zero. When a downward scroll
+        // carries a glyph origin from a non-negative half-pixel position to a
+        // negative one, the full raster places that glyph one pixel higher than
+        // the shifted retained pixels. Only origins that cross the pixmap top
+        // (y = 0) can change this way.
+        if check_top_edge
+            && matches!(kind, ComponentKind::Text { .. })
+            && y0 < y1
+            && expanded.y < 0.0
+            && (expanded.y + expanded.height) > 0.0
+            && y1 > 0.0
+        {
+            // Keep tight bottom bound: actual glyph box + 4 px AA instead of
+            // 48 px of font padding below the line.
+            let mut tight_y1 = visual.y + visual.height + 4.0;
+            for (piece, _) in artifact.text_fragments_of(idx) {
+                tight_y1 = tight_y1.max(visual.y + (piece.y - rect.y) + piece.height + 4.0);
+            }
+            let tight_y1 = tight_y1.min(clip.y + clip.height);
+            if tight_y1 > 0.0 {
+                edge_bottom = Some(edge_bottom.map_or(tight_y1, |b: f32| b.max(tight_y1)));
+            }
+        }
         if top < bottom && y0 < bottom as f32 && y1 > top as f32 && on_screen {
             selected.push(node);
         }
+    }
+    if let Some(bottom_edge) = edge_bottom {
+        let hi = bottom_edge
+            .min(c.y + c.height)
+            .ceil()
+            .clamp(0.0, state.height as f32) as usize;
+        if hi > 0 {
+            extra_bands.push((0, hi));
+        }
+    }
+    let (top, bottom) = band_rows(band);
+    let mut all_bands: Vec<(usize, usize)> = Vec::new();
+    let mut per_band_nodes: Vec<Vec<Node<'_>>> = Vec::new();
+    if !extra_bands.is_empty() {
+        if top < bottom {
+            extra_bands.push((top, bottom));
+        }
+        merge_bands(&mut extra_bands);
+        all_bands = extra_bands;
+        let total_rows: usize = all_bands.iter().map(|&(a, b)| b - a).sum();
+        if total_rows > (state.height as usize) * 3 / 4 {
+            return Err("damage covers most of the frame");
+        }
+        per_band_nodes.resize_with(all_bands.len(), Vec::new);
+        let min_top = all_bands.first().map_or(0, |&(a, _)| a) as f32;
+        let max_bottom = all_bands.last().map_or(0, |&(_, b)| b) as f32;
+        for &node in nodes {
+            let (idx, rect, _, style) = node;
+            let mut visual = rect;
+            let mut clip = LayoutRect {
+                x: 0.0,
+                y: 0.0,
+                width: state.width as f32,
+                height: state.height as f32,
+            };
+            if let Some(Some((sx, sy, clip_rect))) = scroll_info.get(idx).copied() {
+                visual.x -= sx;
+                visual.y -= sy;
+                clip = clip_rect;
+            }
+            let pad = padding(style);
+            let mut ey0 = visual.y - pad;
+            let mut ey1 = visual.y + visual.height + pad;
+            for (piece, _) in artifact.text_fragments_of(idx) {
+                ey0 = ey0.min(visual.y + (piece.y - rect.y) - pad);
+                ey1 = ey1.max(visual.y + (piece.y - rect.y) + piece.height + pad);
+            }
+            let ny0 = ey0.max(clip.y);
+            let ny1 = ey1.min(clip.y + clip.height);
+            if !(ny0 < ny1 && ny1 > min_top && ny0 < max_bottom) {
+                continue;
+            }
+            for (bi, &(a, b)) in all_bands.iter().enumerate() {
+                if ny0 < b as f32 && ny1 > a as f32 {
+                    per_band_nodes[bi].push(node);
+                }
+            }
+        }
+    } else if top < bottom {
+        all_bands.push((top, bottom));
     }
     if delta != 0.0 {
         let Some(scroller) = artifact.nodes.get(state.scroller) else {
@@ -523,7 +848,7 @@ fn try_render(
         }
         SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
-            if top < bottom
+            if !all_bands.is_empty()
                 && !scratch
                     .as_ref()
                     .is_some_and(|p| p.width() == state.width && p.height() == state.height)
@@ -533,15 +858,37 @@ fn try_render(
                         .ok_or("scratch allocation")?,
                 );
             }
-            crate::render_cpu::render_stream_damage(
-                pixmap,
-                scratch.as_mut(),
-                &selected,
-                layout::layout_font(),
-                scroll_info,
-                (top, bottom),
-                (delta != 0.0).then_some((c, delta)),
-            );
+            if fallback_reuse {
+                let mut band_slices: Vec<((usize, usize), &[Node<'_>])> =
+                    Vec::with_capacity(all_bands.len());
+                if per_band_nodes.is_empty() {
+                    if let Some(&rows) = all_bands.first() {
+                        band_slices.push((rows, &selected));
+                    }
+                } else {
+                    for (&rows, bnodes) in all_bands.iter().zip(per_band_nodes.iter()) {
+                        band_slices.push((rows, bnodes.as_slice()));
+                    }
+                }
+                crate::render_cpu::render_stream_damage_bands(
+                    pixmap,
+                    scratch.as_mut(),
+                    &band_slices,
+                    layout::layout_font(),
+                    scroll_info,
+                    (delta != 0.0).then_some((c, delta)),
+                );
+            } else {
+                crate::render_cpu::render_stream_damage(
+                    pixmap,
+                    scratch.as_mut(),
+                    &selected,
+                    layout::layout_font(),
+                    scroll_info,
+                    (top, bottom),
+                    (delta != 0.0).then_some((c, delta)),
+                );
+            }
             Ok::<(), &'static str>(())
         })?;
         LAST_FRAME_CHECKSUM.with(|cell| cell.set(frame_byte_checksum(pixmap.data())));
@@ -571,9 +918,10 @@ pub(super) fn render(
     } else {
         None
     };
-    let verify = mode() == 2;
+    let fallback = fallback_mode();
+    let verify = mode() == 2 || fallback == 2;
     if let (Some(previous), Some(state)) = (previous, state) {
-        match try_render(
+        let mut attempt = try_render(
             previous,
             state,
             nodes,
@@ -581,7 +929,12 @@ pub(super) fn render(
             artifact,
             layout_results,
             changes,
-        ) {
+            fallback != 0,
+        );
+        if fallback != 0 && changes.is_none() && matches!(attempt, Err("no change journal")) {
+            attempt = unchanged_frame(previous, state, artifact).map(|()| (0, 0));
+        }
+        match attempt {
             Ok((top, bottom)) => {
                 #[cfg(test)]
                 REUSE_STATS.with(|stats| {
@@ -655,6 +1008,7 @@ mod tests {
     impl Drop for OverrideReset {
         fn drop(&mut self) {
             MODE_OVERRIDE.with(|value| value.set(None));
+            FALLBACK_OVERRIDE.with(|value| value.set(None));
             crate::incremental_layout::force_paint_splice(None);
             crate::paint_artifact::ARTIFACT_SPLICE_OVERRIDE.with(|value| value.set(None));
             crate::paint_artifact::PAINT_TOUCHED_OVERRIDE.with(|value| value.set(None));
@@ -933,5 +1287,226 @@ mod tests {
             ],
             true,
         );
+    }
+
+    /// Render `edits` with retained reuse on and the fallback path forced to
+    /// `fallback`, returning frames, hits and verify mismatches.
+    fn fallback_sequence(
+        fallback: u8,
+        setup: fn() -> u32,
+        edits: &[Edit],
+    ) -> (Vec<Vec<u8>>, u64, u64) {
+        MODE_OVERRIDE.with(|value| value.set(Some(1)));
+        FALLBACK_OVERRIDE.with(|value| value.set(Some(fallback)));
+        let scroller = setup();
+        let mut frames = vec![frame()];
+        REUSE_STATS.with(|stats| stats.set((0, 0)));
+        for edit in edits {
+            match *edit {
+                Edit::AppendText(k) => {
+                    let children = crate::dom::children(scroller);
+                    let last = *children.last().expect("row");
+                    let text = crate::dom::children(last)[0];
+                    let old = crate::dom::get_text_content(text).unwrap_or_default();
+                    crate::dom::set_text_content(text, &format!("{old} token{k}"));
+                }
+                Edit::Append(n) => {
+                    for k in 0..n {
+                        crate::dom::append_child(
+                            scroller,
+                            row(&format!("appended {k}"), "#ffe0e0"),
+                        );
+                    }
+                }
+                Edit::ScrollBottom => {
+                    crate::dom::set_scroll_offset(scroller, None, Some(100000.0));
+                }
+                Edit::Scroll(y) => {
+                    crate::dom::set_scroll_offset(scroller, None, Some(y));
+                }
+                Edit::Restyle => {
+                    let children = crate::dom::children(scroller);
+                    crate::dom::set_style_property(children[2], "background", "#224466");
+                }
+                Edit::Resize => {}
+                Edit::RemoveLast => {
+                    let children = crate::dom::children(scroller);
+                    if let Some(&last) = children.last() {
+                        crate::dom::remove_child(scroller, last);
+                    }
+                }
+            }
+            frames.push(frame());
+        }
+        let (hits, mism) = reuse_stats();
+        (frames, hits, mism)
+    }
+
+    fn fallback_compare(name: &str, setup: fn() -> u32, edits: &[Edit]) -> (u64, u64) {
+        let _reset = OverrideReset;
+        let (off, _, _) = fallback_sequence(0, setup, edits);
+        let (on, hits, _) = fallback_sequence(1, setup, edits);
+        let (verify, _, mism) = fallback_sequence(2, setup, edits);
+        for (i, ((a, b), c)) in off.iter().zip(&on).zip(&verify).enumerate() {
+            assert!(a == b, "{name}: frame {i} differs with fallback reuse on");
+            assert!(a == c, "{name}: frame {i} differs in fallback verify mode");
+        }
+        assert_eq!(mism, 0, "{name}: fallback verify mismatches");
+        (hits, mism)
+    }
+
+    fn build_plain() -> u32 {
+        build(false, false)
+    }
+
+    /// Transparent scroller over a gradient painted by the body.
+    fn build_gradient_behind() -> u32 {
+        let scroller = build(false, false);
+        crate::dom::set_style_property(scroller, "background", "transparent");
+        crate::dom::set_style_property(
+            crate::dom::body_id(),
+            "background",
+            "linear-gradient(#ff0000, #0000ff)",
+        );
+        scroller
+    }
+
+    /// Opaque overlay fixed over the scrolled content.
+    fn build_overlay() -> u32 {
+        let scroller = build(false, false);
+        let overlay = crate::dom::create_element("div");
+        crate::dom::set_style_property(overlay, "position", "absolute");
+        crate::dom::set_style_property(overlay, "left", "20px");
+        crate::dom::set_style_property(overlay, "top", "30px");
+        crate::dom::set_style_property(overlay, "width", "40px");
+        crate::dom::set_style_property(overlay, "height", "24px");
+        crate::dom::set_style_property(overlay, "background", "#00aa00");
+        crate::dom::append_child(scroller, overlay);
+        scroller
+    }
+
+    #[test]
+    fn fallback_background_image_detects_layers_and_gradients() {
+        let mut style = Style::default();
+        assert!(!has_background_image(&style));
+        *style.background_image_mut() = Some("none".into());
+        assert!(!has_background_image(&style));
+        *style.background_image_mut() = Some("none, none".into());
+        assert!(!has_background_image(&style));
+        *style.background_image_mut() = Some("NONE".into());
+        assert!(!has_background_image(&style));
+        *style.background_image_mut() = Some("linear-gradient(red, blue)".into());
+        assert!(has_background_image(&style));
+        *style.background_image_mut() = Some("none, url(a.png)".into());
+        assert!(has_background_image(&style));
+        *style.background_image_mut() = Some("url(a,b.png)".into());
+        assert!(has_background_image(&style));
+    }
+
+    #[test]
+    fn fallback_gradient_behind_scroller_matches_full_raster() {
+        fallback_compare(
+            "gradient-behind",
+            build_gradient_behind,
+            &[
+                Edit::Scroll(20.0),
+                Edit::Scroll(44.0),
+                Edit::Append(1),
+                Edit::ScrollBottom,
+                Edit::Scroll(10.0),
+            ],
+        );
+    }
+
+    #[test]
+    fn fallback_container_style_change_matches_full_raster() {
+        fallback_compare(
+            "container-restyle",
+            build_plain,
+            &[
+                Edit::Append(1),
+                Edit::Restyle,
+                Edit::AppendText(1),
+                Edit::Scroll(30.0),
+                Edit::Restyle,
+            ],
+        );
+    }
+
+    #[test]
+    fn fallback_overlay_during_scroll_matches_full_raster() {
+        fallback_compare(
+            "overlay",
+            build_overlay,
+            &[
+                Edit::Scroll(20.0),
+                Edit::Scroll(37.0),
+                Edit::Append(1),
+                Edit::Scroll(12.0),
+                Edit::Scroll(60.0),
+            ],
+        );
+    }
+
+    #[test]
+    fn fallback_scroll_change_matches_full_raster() {
+        fallback_compare(
+            "scroll-change",
+            build_plain,
+            &[
+                Edit::Scroll(15.0),
+                Edit::Scroll(15.0),
+                Edit::Scroll(31.0),
+                Edit::Scroll(0.0),
+                Edit::ScrollBottom,
+                Edit::Scroll(7.0),
+            ],
+        );
+    }
+
+    #[test]
+    fn fallback_top_edge_glyph_scroll_matches_full_raster() {
+        let (hits, _) = fallback_compare(
+            "top-edge",
+            build_plain,
+            &[
+                Edit::Scroll(3.0),
+                Edit::Scroll(9.0),
+                Edit::Scroll(17.0),
+                Edit::Scroll(26.0),
+                Edit::Scroll(41.0),
+            ],
+        );
+        let _ = hits;
+    }
+
+    #[test]
+    fn merge_bands_and_box_padding_boundaries() {
+        let mut bands = vec![(100, 120), (0, 8), (121, 140), (145, 160), (50, 50)];
+        merge_bands(&mut bands);
+        assert_eq!(bands, vec![(0, 8), (100, 140), (145, 160)]);
+
+        let plain_style = Style::default();
+        assert_eq!(box_padding(&plain_style), 2.0);
+        let mut bordered = Style::default();
+        bordered.set_border_top_width(Some(3.0));
+        bordered.set_border_bottom_width(Some(5.0));
+        assert_eq!(box_padding(&bordered), 7.0);
+    }
+
+    #[test]
+    fn fallback_multiband_overlay_and_top_edge_matches_full_raster() {
+        let (hits, _) = fallback_compare(
+            "multiband-overlay-top-edge",
+            build_overlay,
+            &[
+                Edit::Scroll(7.0),
+                Edit::Scroll(27.0),
+                Edit::Append(1),
+                Edit::Scroll(51.0),
+                Edit::AppendText(1),
+            ],
+        );
+        let _ = hits;
     }
 }

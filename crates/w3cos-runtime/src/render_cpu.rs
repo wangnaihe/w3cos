@@ -70,7 +70,10 @@ mod rect_fast {
                 }
             }
             if cov == 255 && s[3] == 255 {
-                p[..4].copy_from_slice(&[s[0] as u8, s[1] as u8, s[2] as u8, 255]);
+                p[0] = s[0] as u8;
+                p[1] = s[1] as u8;
+                p[2] = s[2] as u8;
+                p[3] = 255;
                 return;
             }
             if cov != 255 {
@@ -84,7 +87,10 @@ mod rect_fast {
             }
         } else if opaque {
             if cov == 255 {
-                p[..4].copy_from_slice(&[s[0] as u8, s[1] as u8, s[2] as u8, 255]);
+                p[0] = s[0] as u8;
+                p[1] = s[1] as u8;
+                p[2] = s[2] as u8;
+                p[3] = 255;
                 return;
             }
             // Opaque source without a clip is blended as Source: lerp.
@@ -150,8 +156,19 @@ mod rect_fast {
                 }
             }
             Some(mask_row) => {
-                for (p, &mv) in px.as_chunks_mut::<4>().0.iter_mut().zip(&mask_row[xa..xb]) {
-                    blend_px(p, Some(mv), cov, src, opaque);
+                if opaque && cov == 255 {
+                    let c = [src[0] as u8, src[1] as u8, src[2] as u8, 255];
+                    for (p, &mv) in px.as_chunks_mut::<4>().0.iter_mut().zip(&mask_row[xa..xb]) {
+                        if mv == 255 {
+                            *p = c;
+                        } else if mv != 0 {
+                            blend_px(p, Some(mv), cov, src, opaque);
+                        }
+                    }
+                } else {
+                    for (p, &mv) in px.as_chunks_mut::<4>().0.iter_mut().zip(&mask_row[xa..xb]) {
+                        blend_px(p, Some(mv), cov, src, opaque);
+                    }
                 }
             }
         }
@@ -673,6 +690,62 @@ pub(crate) fn render_stream_damage(
         );
     }
     pixmap.data_mut()[range.clone()].copy_from_slice(&scratch.data()[range]);
+}
+
+/// Shift one scroll container and repaint one or more disjoint row bands,
+/// sharing a single ClipMaskCache and painting only each band's nodes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_stream_damage_bands(
+    pixmap: &mut Pixmap,
+    scratch: Option<&mut Pixmap>,
+    bands: &[(
+        (usize, usize),
+        &[(usize, LayoutRect, &ComponentKind, &Style)],
+    )],
+    font: &fontdue::Font,
+    scroll_info: &[Option<(f32, f32, LayoutRect)>],
+    scroll: Option<(LayoutRect, f32)>,
+) {
+    if let Some((rect, delta)) = scroll {
+        let _ = shift_scroll_raster(pixmap, rect, delta);
+    }
+    let Some(scratch) = scratch else {
+        return;
+    };
+    let stride = pixmap.width() as usize * 4;
+    // page_bg is opaque rgb(11, 18, 32).
+    let bg = [11u8, 18, 32, 255];
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            STREAM_DAMAGE_ROWS.with(|rows| rows.set(None));
+        }
+    }
+    let _reset = Reset;
+    let mut clips = ClipMaskCache::default();
+    for &((top, bottom), nodes) in bands {
+        if top >= bottom {
+            continue;
+        }
+        let range = top * stride..bottom * stride;
+        for px in scratch.data_mut()[range.clone()].as_chunks_mut::<4>().0 {
+            *px = bg;
+        }
+        STREAM_DAMAGE_ROWS.with(|r| r.set(Some((top as i32, bottom as i32))));
+        paint_nodes(
+            scratch,
+            nodes,
+            font,
+            scroll_info,
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &mut clips,
+        );
+        pixmap.data_mut()[range.clone()].copy_from_slice(&scratch.data()[range]);
+    }
 }
 
 /// Chromium-style scroll damage: move the retained raster and repaint only the

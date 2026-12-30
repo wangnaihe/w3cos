@@ -1385,7 +1385,7 @@ fn refill_layout_cache_from_paint(viewport_w: f32, viewport_h: f32) -> bool {
             return None;
         }
         Some((
-            cache.component.clone(),
+            (*cache.component).clone(),
             cache.results.clone(),
             cache.node_ids.clone(),
         ))
@@ -4299,7 +4299,11 @@ impl ShiftLists {
 }
 
 struct PaintCache {
-    component: Component,
+    /// The flat form of `component` the last paint splice (or initial build) made
+    /// (`W3COS_PAINT_FLAT_KEEP`). Declared before `component` so it drops first.
+    /// Its references point into the heap-allocated `Box<Component>`.
+    kept_flat: Option<Vec<crate::layout::FlatNodeInfo<'static>>>,
+    component: Box<Component>,
     engine: LayoutEngine,
     structure: u64,
     cascade: u64,
@@ -4321,11 +4325,6 @@ struct PaintCache {
     /// Preorder subtree sizes of `component`, kept across paint splices
     /// (`splice::paint_splice_incremental`); `None` until known.
     subtree_sizes: Option<Vec<u32>>,
-    /// The flat form of `component` the last paint splice made
-    /// (`W3COS_PAINT_FLAT_KEEP`). Its references point into `component`;
-    /// only the next paint splice reads it, through
-    /// [`crate::layout::pre_flatten_patched`] and its change set.
-    kept_flat: Option<Vec<crate::layout::FlatNodeInfo<'static>>>,
     /// Whether `results.text_fragments` is known sorted by box index
     /// (`W3COS_SPLICE_TEXTS_BSEARCH`); `None` until first checked during a
     /// paint splice replay (zero cost on caches that never replay).
@@ -4691,7 +4690,12 @@ pub fn with_paint_layout_flat<R>(
         }
         PAINT_STALE_AFTER_FLUSH.with(|flag| flag.set(false));
         let use_layout = use_layout.take().expect("paint layout user");
-        use_layout(&cache.component, &cache.results, None)
+        let kept = (crate::paint_artifact::fallback_reuse_mode() != 0
+            && shared_paint_flat_mode() != 0
+            && paint_flat_keep_mode() != 0)
+            .then(|| cache.kept_flat.as_deref())
+            .flatten();
+        use_layout(&cache.component, &cache.results, kept)
     })
 }
 
@@ -5098,13 +5102,29 @@ fn try_adopt_layout_cache(
         let Some(results) = cache.paint_results.as_ref() else {
             return false;
         };
-        let component = (*cache.component).clone();
+        let component = Box::new((*cache.component).clone());
         let flat = pre_flatten(&component);
         let node_ids = flat.iter().map(flat_host_id).collect::<Vec<_>>();
+        let fb = crate::paint_artifact::fallback_reuse_mode() != 0;
+        if fb && crate::layout::paint_scroll_plan_mode() != 0 {
+            crate::layout::mark_scroll_plan_for_paint(paint_layout_generation(), flat.len());
+        }
+        let kept_flat = (fb && paint_flat_keep_mode() != 0).then(|| {
+            // SAFETY: `component` is heap-allocated inside `Box<Component>` and
+            // moved into `PaintCache` without changing its address; `kept_flat`
+            // is taken/cleared before any non-splice mutation of `component`.
+            unsafe {
+                std::mem::transmute::<
+                    Vec<crate::layout::FlatNodeInfo<'_>>,
+                    Vec<crate::layout::FlatNodeInfo<'static>>,
+                >(flat)
+            }
+        });
         let mut engine = LayoutEngine::new();
         engine.set_skip_projections(cache.skip_projections);
         engine.set_measure_text(true);
         *slot = Some(PaintCache {
+            kept_flat,
             component,
             engine,
             structure,
@@ -5117,7 +5137,6 @@ fn try_adopt_layout_cache(
             shift_lists: None,
             journal: None,
             subtree_sizes: None,
-            kept_flat: None,
             texts_sorted: None,
         });
         if let Some(cache) = slot.as_ref() {
@@ -5203,7 +5222,7 @@ fn rebuild_paint_cache(
     viewport_w: f32,
     viewport_h: f32,
 ) -> anyhow::Result<()> {
-    let mut component = crate::dom::to_component_tree();
+    let mut component = Box::new(crate::dom::to_component_tree());
     let mut flat = pre_flatten(&component);
     let mut engine = LayoutEngine::new();
     // Floats, tables, and inline-block need the post-Taffy projections. A
@@ -5213,7 +5232,7 @@ fn rebuild_paint_cache(
     engine.set_measure_text(true);
     let mut results = engine.compute(&component, &flat, viewport_w, viewport_h)?;
     if virtual_words_fell_back(&engine, &flat) {
-        component = crate::dom::to_component_tree();
+        component = Box::new(crate::dom::to_component_tree());
         flat = pre_flatten(&component);
         engine = LayoutEngine::new();
         engine.set_skip_projections(can_skip_projections(&component));
@@ -5234,7 +5253,7 @@ fn rebuild_paint_cache(
         // Column count is a layout-time fact. Rebuild the adjunct
         // ::scroll-marker-group with the right number of markers and
         // lay the tree out once more (CSS Overflow 5 / Blink).
-        component = crate::dom::to_component_tree();
+        component = Box::new(crate::dom::to_component_tree());
         flat = pre_flatten(&component);
         engine = LayoutEngine::new();
         engine.set_skip_projections(can_skip_projections(&component));
@@ -5244,8 +5263,26 @@ fn rebuild_paint_cache(
     let node_ids = flat.iter().map(flat_host_id).collect::<Vec<_>>();
     write_rects(&flat, &results.layout_cache, &results.text_fragments);
     let subtree_sizes = splice::paint_splice_incremental().then(|| flat_subtree_sizes(&flat));
-    drop(flat);
+    let fb = crate::paint_artifact::fallback_reuse_mode() != 0;
+    if fb && crate::layout::paint_scroll_plan_mode() != 0 {
+        crate::layout::mark_scroll_plan_for_paint(paint_layout_generation(), flat.len());
+    }
+    let kept_flat = if fb && paint_flat_keep_mode() != 0 {
+        // SAFETY: `component` is heap-allocated inside `Box<Component>` and
+        // moved into `PaintCache` without changing its address; `kept_flat`
+        // is taken/cleared before any non-splice mutation of `component`.
+        Some(unsafe {
+            std::mem::transmute::<
+                Vec<crate::layout::FlatNodeInfo<'_>>,
+                Vec<crate::layout::FlatNodeInfo<'static>>,
+            >(flat)
+        })
+    } else {
+        drop(flat);
+        None
+    };
     *slot = Some(PaintCache {
+        kept_flat,
         component,
         engine,
         structure,
@@ -5258,7 +5295,6 @@ fn rebuild_paint_cache(
         shift_lists: None,
         journal: None,
         subtree_sizes,
-        kept_flat: None,
         texts_sorted: None,
     });
     if let Some(cache) = slot.as_ref() {
@@ -5325,6 +5361,7 @@ fn sync_paint_cache(
         // Restyled in place without a relayout or a publish.
         settle_paint_client_rects_with(cache);
     }
+    cache.kept_flat = None;
     for (id, style) in &styles {
         if !assign_layout_style(&mut cache.component, *id, style) {
             return false;
@@ -5447,6 +5484,7 @@ fn try_shift_absolute_insets(
     }
     // The shift edits the tree and results, then publishes.
     settle_paint_client_rects_with(cache);
+    cache.kept_flat = None;
     for (id, style, index, _, _) in &plan {
         if !assign_insets(&mut cache.component, *id, style.top(), style.left()) {
             return Some(false);

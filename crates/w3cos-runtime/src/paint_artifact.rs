@@ -1848,20 +1848,47 @@ impl AppendMemo {
     ) -> Self {
         let mode = paint_split_owner_reuse_mode();
         let len = nodes.len();
-        let Some(touched) = touched.filter(|touched| {
+        let exact = touched.filter(|touched| {
             mode != 0
                 && touched.len == len
                 && previous.split_owner.len() == len
                 && touched.segments.iter().all(|&(_, offset)| offset == 0)
-        }) else {
+        });
+        let mut split_owner = if let Some(touched) = exact {
+            let mut split_owner = previous.split_owner.clone();
+            for &(start, end) in &touched.changed {
+                for index in start as usize..(end as usize).min(len) {
+                    split_owner[index] = split_positioned_inline_owner(&nodes[index]).is_some();
+                }
+            }
+            split_owner
+        } else if fallback_reuse_mode() != 0
+            && mode != 0
+            && let Some(touched) = touched.filter(|touched| touched.len == len)
+        {
+            let min_shifted = touched
+                .segments
+                .iter()
+                .find(|&&(_, offset)| offset != 0)
+                .map_or(len, |&(from, _)| from as usize);
+            let prefix = min_shifted.min(previous.split_owner.len()).min(len);
+            if prefix == 0 {
+                return Self::new_in(nodes, recycled);
+            }
+            let mut split_owner = Vec::with_capacity(len);
+            split_owner.extend_from_slice(&previous.split_owner[..prefix]);
+            for &(start, end) in &touched.changed {
+                for index in start as usize..(end as usize).min(prefix) {
+                    split_owner[index] = split_positioned_inline_owner(&nodes[index]).is_some();
+                }
+            }
+            for node in &nodes[prefix..] {
+                split_owner.push(split_positioned_inline_owner(node).is_some());
+            }
+            split_owner
+        } else {
             return Self::new_in(nodes, recycled);
         };
-        let mut split_owner = previous.split_owner.clone();
-        for &(start, end) in &touched.changed {
-            for index in start as usize..(end as usize).min(len) {
-                split_owner[index] = split_positioned_inline_owner(&nodes[index]).is_some();
-            }
-        }
         split_owner_reuse_count(0);
         if mode == 2 {
             w3cos_dom::verify_hit!(
@@ -5366,11 +5393,19 @@ impl PaintArtifact {
                 let aligned = collected == nodes.len() && taken.len() == nodes.len();
                 // Recycled nodes sit at last-but-one build's indices: only
                 // without inserted or removed boxes.
+                let relaxed_clean = fallback_reuse_mode() != 0;
                 let clean = |index: usize| {
                     aligned
-                        && plan
-                            .as_ref()
-                            .is_some_and(|plan| plan.moved_from.is_none() && plan.clean[index])
+                        && plan.as_ref().is_some_and(|plan| {
+                            plan.clean[index]
+                                && match plan.moved_from.as_deref() {
+                                    None => true,
+                                    Some(map) if relaxed_clean => {
+                                        map.get(index).copied() == Some(index as u32)
+                                    }
+                                    Some(_) => false,
+                                }
+                        })
                 };
                 for (index, was_moved) in taken.iter().enumerate() {
                     if *was_moved && !clean(index) && index < nodes.len() {
@@ -6268,7 +6303,8 @@ impl PaintArtifact {
         cull_spans: &mut Vec<CullSpan>,
         pending: &mut Option<PendingAppend>,
     ) -> usize {
-        let end = self.aligned_run_end(start, previous, record, same);
+        let same_cull_y = previous.cull_scroller_y == self.cull_scroller_y;
+        let end = self.aligned_run_end(start, previous, record, same, same_cull_y);
         if end == start {
             return start;
         }
@@ -6334,8 +6370,12 @@ impl PaintArtifact {
         previous: &PaintArtifact,
         record: &AppendRecord,
         same: &[bool],
+        same_cull_y: bool,
     ) -> usize {
-        let len = self.nodes.len();
+        let len = self.nodes.len().min(previous.nodes.len());
+        if start >= len {
+            return start;
+        }
         let mark = self.mark();
         let old = record.marks[start];
         if (
@@ -6360,6 +6400,22 @@ impl PaintArtifact {
         let mut end = start;
         // Boxes in neither touched range kept their rects and inputs: jump
         // over such a gap at once when its outside parents are the same.
+        let relaxed_gaps = !self.touched_gaps
+            && fallback_reuse_mode() != 0
+            && self.touched.is_some()
+            && !self.column_fragments.iter().any(|c| !c.is_empty())
+            && !previous.column_fragments.iter().any(|c| !c.is_empty());
+        let unshifted_end = if relaxed_gaps {
+            self.touched.as_ref().map_or(0, |touched| {
+                touched
+                    .segments
+                    .iter()
+                    .find(|&&(_, offset)| offset != 0)
+                    .map_or(len, |&(from, _)| (from as usize).min(len))
+            })
+        } else {
+            0
+        };
         while end < len {
             if self.touched_gaps
                 && let Some(touched) = self.touched.as_ref()
@@ -6377,6 +6433,35 @@ impl PaintArtifact {
                     eprintln!("[paint-touched-verify] mismatch: gap {end}..{gap} differs");
                     PAINT_TOUCHED_MISMATCHES.with(|count| count.set(count.get() + 1));
                 }
+            } else if relaxed_gaps
+                && end < unshifted_end
+                && let Some(touched) = self.touched.as_ref()
+            {
+                let limit = unshifted_end;
+                let gap =
+                    crate::incremental_layout::ranges_gap_end(&touched.changed, end, limit).min(
+                        crate::incremental_layout::ranges_gap_end(&touched.moved, end, limit),
+                    );
+                if gap > end + 1 && self.gap_parents_same(start, end, same) {
+                    let verify = paint_touched_mode() == 2;
+                    if !verify || self.gap_matches(start, end, gap, previous, same) {
+                        if same_cull_y {
+                            end = gap;
+                            continue;
+                        }
+                        let mut i = end;
+                        while i < gap && self.overflow_cull_unchanged(i, previous) {
+                            i += 1;
+                        }
+                        end = i;
+                        if end < gap {
+                            break;
+                        }
+                        continue;
+                    }
+                    eprintln!("[paint-touched-verify] mismatch: relaxed gap {end}..{gap} differs");
+                    PAINT_TOUCHED_MISMATCHES.with(|count| count.set(count.get() + 1));
+                }
             }
             let parent_same = self.nodes[end]
                 .parent
@@ -6386,6 +6471,7 @@ impl PaintArtifact {
                 || !self.column_fragments.get(end).is_none_or(Vec::is_empty)
                 || !previous.column_fragments.get(end).is_none_or(Vec::is_empty)
                 || !self.inputs_match(end, previous)
+                || (!same_cull_y && !self.overflow_cull_unchanged(end, previous))
             {
                 break;
             }
@@ -6435,15 +6521,17 @@ impl PaintArtifact {
         } else {
             record.marks.get(kept).copied().unwrap_or(stop)
         };
-        // Last frame's culled spans in the run hold again: same indices,
-        // same output (and so no item, no property node).
-        let old_spans = &record.cull_spans;
-        let mut at = old_spans.partition_point(|span| (span.start as usize) < start);
-        while let Some(span) = old_spans.get(at)
-            && span.end as usize <= end
-        {
-            cull_spans.push(*span);
-            at += 1;
+        // Last frame's culled spans in the run hold again when scroller cull
+        // offsets match: same indices, same output (no item, no property node).
+        if previous.cull_scroller_y == self.cull_scroller_y {
+            let old_spans = &record.cull_spans;
+            let mut at = old_spans.partition_point(|span| (span.start as usize) < start);
+            while let Some(span) = old_spans.get(at)
+                && span.end as usize <= end
+            {
+                cull_spans.push(*span);
+                at += 1;
+            }
         }
         let range = |a: u32, b: u32| a as usize..b as usize;
         self.properties.transforms.extend_from_slice(
@@ -6751,7 +6839,12 @@ impl PaintArtifact {
         let Some((top, bottom)) = self.cull_band else {
             return start;
         };
-        let len = self.nodes.len();
+        let len = self.nodes.len().min(previous.nodes.len());
+        if start >= len {
+            return start;
+        }
+        let exact_base = previous.nodes.len() == self.nodes.len()
+            && previous.cull_scroller_y == self.cull_scroller_y;
         let mark = self.mark();
         let old = record.marks[start];
         if (mark.transforms, mark.clips, mark.effects, mark.scrolls)
@@ -6778,14 +6871,14 @@ impl PaintArtifact {
         let gaps = paint_cull_run_gaps_mode();
         // The fast check needs the layout's changed ranges (an untouched box
         // kept its inputs) and last frame's spans.
-        let changed = (gaps != 0 && paint_touched_mode() == 1)
+        let changed = (exact_base && gaps != 0 && paint_touched_mode() == 1)
             .then(|| self.touched.as_ref().map(|touched| &touched.changed))
             .flatten();
         let spans = &record.cull_spans;
         let (mut span_end, mut gap_end) = (start, start);
         let mut fast_count = 0u64;
         let subtrees = paint_cull_subtrees_mode();
-        let whole = (subtrees != 0 && paint_touched_mode() == 1 && self.touched_gaps)
+        let whole = (exact_base && subtrees != 0 && paint_touched_mode() == 1 && self.touched_gaps)
             .then(|| self.touched.as_ref().map(|touched| &touched.changed))
             .flatten();
         let spans_before = cull_spans.len();
@@ -7045,13 +7138,17 @@ impl PaintArtifact {
         let len = self.nodes.len();
         let mut old = RECYCLED_ARTIFACT.with(|slot| slot.borrow_mut().take())?;
         let record = std::sync::Arc::try_unwrap(old.append_record.take()?).ok()?;
-        let chained = base.is_some_and(|(_, last)| {
+        let relaxed = fallback_reuse_mode() != 0;
+        let chained = base.is_some_and(|(prev, last)| {
             old.serial != 0
                 && last.base == old.serial
-                && old.node_properties.len() == len
-                && old.paint_order.spans.len() == len
-                && record.marks.len() == len
-                && record.memo.fixed_owner.len() == len
+                && (relaxed
+                    || (prev.nodes.len() == len
+                        && prev.cull_scroller_y == self.cull_scroller_y
+                        && old.node_properties.len() == len
+                        && old.paint_order.spans.len() == len
+                        && record.marks.len() == len
+                        && record.memo.fixed_owner.len() == len))
         });
         old.node_properties.resize(len, PaintProperties::default());
         old.self_clip.resize(len, 0);
@@ -7181,16 +7278,33 @@ impl PaintArtifact {
     #[inline(always)]
     fn append_all_reusing_with(&mut self, previous: Option<&PaintArtifact>, inplace: bool) {
         let len = self.nodes.len();
+        let relaxed = fallback_reuse_mode() != 0;
         let base = previous.and_then(|previous| {
             let record = previous.append_record.as_deref()?;
-            (previous.nodes.len() == len
-                && record.marks.len() == len
+            let same_len = previous.nodes.len() == len && record.marks.len() == len;
+            let same_cull_y = previous.cull_scroller_y == self.cull_scroller_y;
+            let len_ok = same_len
+                || (relaxed
+                    && record.marks.len() == previous.nodes.len()
+                    && !self.column_fragments.iter().any(|c| !c.is_empty())
+                    && !previous.column_fragments.iter().any(|c| !c.is_empty()));
+            let cull_y_ok = same_cull_y || (relaxed && paint_cull_rect_mode() != 2);
+            let cols_ok =
+                !same_len || previous.column_fragments.len() == self.column_fragments.len();
+            (len_ok
+                && cull_y_ok
                 && previous.cull_band == self.cull_band
-                && previous.cull_scroller_y == self.cull_scroller_y
                 && previous.body_index == self.body_index
-                && previous.column_fragments.len() == self.column_fragments.len())
-            .then_some((previous, record))
+                && cols_ok)
+                .then_some((previous, record))
         });
+        let same_len = base.is_some_and(|(previous, _)| previous.nodes.len() == len);
+        let same_cull_y =
+            base.is_some_and(|(previous, _)| previous.cull_scroller_y == self.cull_scroller_y);
+        let exact_base = same_len && same_cull_y;
+        if !exact_base {
+            self.touched_gaps = false;
+        }
         let verify = base.is_some() && paint_append_reuse_verify();
         // `W3COS_PAINT_ARTIFACT_INPLACE=verify`: the full build's output,
         // memo and marks, to compare a build on recycled storage with.
@@ -7273,7 +7387,7 @@ impl PaintArtifact {
         let mut span_cursor = CullSpanCursor::default();
         // Every copied node keeps last frame's key at its index; an appended
         // one compares its fresh key (see `W3COS_PAINT_CLASS_CARRY`).
-        let mut keys_same = base.is_some() && paint_class_carry_mode() != 0;
+        let mut keys_same = exact_base && paint_class_carry_mode() != 0;
         let mut index = 0;
         while index < len {
             if splice && let Some((previous, record)) = base {
@@ -7338,10 +7452,13 @@ impl PaintArtifact {
             } else {
                 mark.self_scroll = self.append_node_with_scroll(index, &mut memo) as u32;
                 appended += 1;
-                if let Some((previous, record)) = base {
+                if let Some((previous, record)) = base
+                    && index < previous.nodes.len()
+                {
                     keys_same =
                         keys_same && self.paint_order.key(index) == previous.paint_order.key(index);
                     unchanged[index] = self.inputs_match(index, previous)
+                        && (same_cull_y || self.overflow_cull_unchanged(index, previous))
                         && self.output_matches(index, previous, &memo, &record.memo);
                     same[index] = unchanged[index]
                         && self.nodes[index].parent.is_none_or(|parent| same[parent]);
@@ -7523,6 +7640,14 @@ impl PaintArtifact {
         same: &[bool],
         memo: &mut AppendMemo,
     ) -> bool {
+        if index >= previous.nodes.len() {
+            return false;
+        }
+        if previous.cull_scroller_y != self.cull_scroller_y
+            && !self.overflow_cull_unchanged(index, previous)
+        {
+            return false;
+        }
         let old_mark = record.marks[index];
         let next = record.marks.get(index + 1).copied().unwrap_or(AppendMark {
             transforms: previous.properties.transforms.len() as u32,
@@ -8257,6 +8382,37 @@ impl PaintArtifact {
         visual_bottom < -PAINT_CULL_EXPAND || visual_top > height + PAINT_CULL_EXPAND
     }
 
+    #[inline]
+    fn overflow_cull_unchanged(&self, index: usize, previous: &PaintArtifact) -> bool {
+        if self.cull_band.is_none() {
+            return true;
+        }
+        let new_in = self.cull_in_scroller.get(index).copied().unwrap_or(false);
+        let old_in = previous
+            .cull_in_scroller
+            .get(index)
+            .copied()
+            .unwrap_or(false);
+        if new_in != old_in {
+            return false;
+        }
+        if !new_in {
+            return true;
+        }
+        let new_shift = self.cull_shift_y.get(index).copied().unwrap_or(0.0);
+        let old_shift = previous.cull_shift_y.get(index).copied().unwrap_or(0.0);
+        if new_shift == old_shift {
+            return true;
+        }
+        let (Some(rect), Some(old_rect)) =
+            (self.rect_by_index[index], previous.rect_by_index[index])
+        else {
+            return false;
+        };
+        self.overflow_outside_viewport(index, rect)
+            == previous.overflow_outside_viewport(index, old_rect)
+    }
+
     /// A node's paint-order key: a prefix of its paint context owner's key
     /// (owner, length) followed by `tail[..len]`.
     fn hierarchical_paint_order(
@@ -8920,9 +9076,24 @@ pub(crate) fn stable_order_by_class(classes: &[usize]) -> Vec<usize> {
 /// node; a counting sort, since classes are dense ranks.
 pub(crate) fn sort_by_paint_order<T: Copy>(
     artifact: &PaintArtifact,
-    items: Vec<T>,
+    mut items: Vec<T>,
     node_index: impl Fn(&T) -> usize,
 ) -> Vec<T> {
+    if fallback_reuse_mode() != 0 && artifact.paint_classes.get().is_none() {
+        let is_sorted = items.windows(2).all(|pair| {
+            artifact.paint_order.key(node_index(&pair[0]))
+                <= artifact.paint_order.key(node_index(&pair[1]))
+        });
+        if !is_sorted {
+            items.sort_by(|left, right| {
+                artifact
+                    .paint_order
+                    .key(node_index(left))
+                    .cmp(artifact.paint_order.key(node_index(right)))
+            });
+        }
+        return items;
+    }
     let classes = items
         .iter()
         .map(|item| artifact.paint_order_class(node_index(item)))
@@ -9017,6 +9188,30 @@ fn paint_classes_for(paint_order: &PaintOrderKeys) -> Vec<u32> {
         }
         memo.1.clone()
     })
+}
+
+pub(crate) fn fallback_reuse_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = FALLBACK_REUSE_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("W3COS_MD_STREAM_FALLBACK_REUSE")
+            .ok()
+            .as_deref()
+        {
+            Some("1" | "true" | "yes") => 1,
+            Some("verify") => 2,
+            _ => 0,
+        }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FALLBACK_REUSE_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
 }
 
 fn rank_paint_order(paint_order: &PaintOrderKeys) -> Vec<u32> {
@@ -14147,6 +14342,451 @@ mod tests {
 
         assert_eq!(artifact.sticky_owner, vec![None, Some(1), Some(1)]);
         assert_eq!(artifact.z_order, vec![i32::MIN, 3, 3]);
+    }
+
+    #[test]
+    fn fallback_reuse_direct_sort_matches_class_sort_with_z_index_and_ties() {
+        let mut s_neg = Style::default();
+        s_neg.position = Position::Relative;
+        s_neg.set_z_index(-2);
+        let mut s_pos = Style::default();
+        s_pos.position = Position::Relative;
+        s_pos.set_z_index(5);
+        let mut s_mid = Style::default();
+        s_mid.position = Position::Relative;
+        s_mid.set_z_index(1);
+        let rect = |y: f32| LayoutRect {
+            x: 0.0,
+            y,
+            width: 100.0,
+            height: 20.0,
+        };
+        let nodes = vec![
+            PaintNode {
+                kind: ComponentKind::Root,
+                style: Style::default().into(),
+                parent: None,
+                sticky_counter_signal: None,
+                source_run: None,
+            },
+            PaintNode {
+                kind: ComponentKind::Box,
+                style: s_pos.into(),
+                parent: Some(0),
+                sticky_counter_signal: None,
+                source_run: None,
+            },
+            PaintNode {
+                kind: ComponentKind::Box,
+                style: s_neg.into(),
+                parent: Some(0),
+                sticky_counter_signal: None,
+                source_run: None,
+            },
+            PaintNode {
+                kind: ComponentKind::Box,
+                style: Style::default().into(),
+                parent: Some(0),
+                sticky_counter_signal: None,
+                source_run: None,
+            },
+            PaintNode {
+                kind: ComponentKind::Box,
+                style: s_mid.into(),
+                parent: Some(0),
+                sticky_counter_signal: None,
+                source_run: None,
+            },
+        ];
+        let cache: Vec<_> = (0..nodes.len())
+            .map(|i| (rect(i as f32 * 20.0), i))
+            .collect();
+        let artifact = PaintArtifact::build(nodes, &cache, 1);
+        // Include duplicate node indices to verify tie-breaking stability.
+        let items = vec![
+            (1usize, 'a'),
+            (2, 'b'),
+            (3, 'c'),
+            (1, 'd'),
+            (4, 'e'),
+            (0, 'f'),
+        ];
+        FALLBACK_REUSE_OVERRIDE.with(|o| o.set(Some(1)));
+        let direct = sort_by_paint_order(&artifact, items.clone(), |it| it.0);
+        let classes_built_during_direct = artifact.paint_classes.get().is_some();
+        FALLBACK_REUSE_OVERRIDE.with(|o| o.set(Some(0)));
+        let via_classes = sort_by_paint_order(&artifact, items, |it| it.0);
+        FALLBACK_REUSE_OVERRIDE.with(|o| o.set(None));
+        assert!(!classes_built_during_direct);
+        assert_eq!(direct, via_classes);
+    }
+
+    #[test]
+    fn fallback_reuse_reuses_prefix_when_tail_grows_and_matches_fresh() {
+        let mk_node = |parent: Option<usize>, label: &str| PaintNode {
+            kind: if parent.is_none() {
+                ComponentKind::Root
+            } else {
+                ComponentKind::Text {
+                    content: label.into(),
+                }
+            },
+            style: Style::default().into(),
+            parent,
+            sticky_counter_signal: None,
+            source_run: None,
+        };
+        let rect = |i: usize| LayoutRect {
+            x: 0.0,
+            y: i as f32 * 20.0,
+            width: 200.0,
+            height: 20.0,
+        };
+        let mut nodes1 = vec![mk_node(None, "")];
+        for i in 1..30 {
+            nodes1.push(mk_node(Some(0), &format!("item-{i}")));
+        }
+        let cache1: Vec<_> = (0..nodes1.len()).map(|i| (rect(i), i)).collect();
+        let prev =
+            PaintArtifact::build_reusing_with(nodes1.clone(), &cache1, 1, None, None, None, None);
+
+        let mut nodes2 = nodes1;
+        nodes2[29] = PaintNode {
+            kind: ComponentKind::Row,
+            style: Style::default().into(),
+            parent: Some(0),
+            sticky_counter_signal: None,
+            source_run: None,
+        };
+        for j in 0..4 {
+            nodes2.push(mk_node(Some(29), &format!("child-{j}")));
+        }
+        let cache2: Vec<_> = (0..nodes2.len()).map(|i| (rect(i), i)).collect();
+        FALLBACK_REUSE_OVERRIDE.with(|o| o.set(Some(1)));
+        let reused = PaintArtifact::build_reusing_with(
+            nodes2.clone(),
+            &cache2,
+            2,
+            None,
+            None,
+            Some(&prev),
+            None,
+        );
+        FALLBACK_REUSE_OVERRIDE.with(|o| o.set(Some(0)));
+        let fresh = PaintArtifact::build_reusing_with(nodes2, &cache2, 2, None, None, None, None);
+        FALLBACK_REUSE_OVERRIDE.with(|o| o.set(None));
+        assert!(reused.append_output_eq(&fresh));
+    }
+
+    #[test]
+    fn fallback_reuse_reuses_across_overflow_cull_scroller_y_change() {
+        let mut scroller_style = Style::default();
+        scroller_style.set_overflow_y(Some(Overflow::Auto));
+        let mut nodes = vec![
+            PaintNode {
+                kind: ComponentKind::Root,
+                style: Style::default().into(),
+                parent: None,
+                sticky_counter_signal: None,
+                source_run: None,
+            },
+            PaintNode {
+                kind: ComponentKind::Column,
+                style: scroller_style.into(),
+                parent: Some(0),
+                sticky_counter_signal: None,
+                source_run: None,
+            },
+        ];
+        let mut cache = vec![
+            (
+                LayoutRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 800.0,
+                    height: 700.0,
+                },
+                0,
+            ),
+            (
+                LayoutRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 800.0,
+                    height: 700.0,
+                },
+                1,
+            ),
+        ];
+        // Spread 40 children from y=0 to y=19500 (500px apart) so scrolling
+        // shifts boundary items across the cull margin.
+        for i in 0..40usize {
+            nodes.push(PaintNode {
+                kind: ComponentKind::Box,
+                style: Style::default().into(),
+                parent: Some(1),
+                sticky_counter_signal: None,
+                source_run: None,
+            });
+            cache.push((
+                LayoutRect {
+                    x: 0.0,
+                    y: i as f32 * 500.0,
+                    width: 800.0,
+                    height: 400.0,
+                },
+                i + 2,
+            ));
+        }
+        let in_scroller: Vec<bool> = (0..nodes.len()).map(|i| i >= 2).collect();
+        let shift1: Vec<f32> = (0..nodes.len())
+            .map(|i| if i >= 2 { 5000.0 } else { 0.0 })
+            .collect();
+        let shift2: Vec<f32> = (0..nodes.len())
+            .map(|i| if i >= 2 { 5600.0 } else { 0.0 })
+            .collect();
+        PAINT_CULL_BAND.with(|b| b.set(Some((-PAINT_CULL_EXPAND, 700.0 + PAINT_CULL_EXPAND))));
+        set_paint_cull_scroll(shift1, in_scroller.clone(), vec![(1, 5000.0)]);
+        let prev = PaintArtifact::build_reusing_with(
+            nodes.clone(),
+            &cache,
+            1,
+            None,
+            Some((800.0, 700.0)),
+            None,
+            None,
+        );
+        set_paint_cull_scroll(shift2.clone(), in_scroller.clone(), vec![(1, 5600.0)]);
+        FALLBACK_REUSE_OVERRIDE.with(|o| o.set(Some(1)));
+        let reused = PaintArtifact::build_reusing_with(
+            nodes.clone(),
+            &cache,
+            2,
+            None,
+            Some((800.0, 700.0)),
+            Some(&prev),
+            None,
+        );
+        set_paint_cull_scroll(shift2, in_scroller, vec![(1, 5600.0)]);
+        FALLBACK_REUSE_OVERRIDE.with(|o| o.set(Some(0)));
+        let fresh = PaintArtifact::build_reusing_with(
+            nodes,
+            &cache,
+            2,
+            None,
+            Some((800.0, 700.0)),
+            None,
+            None,
+        );
+        FALLBACK_REUSE_OVERRIDE.with(|o| o.set(None));
+        PAINT_CULL_BAND.with(|b| b.set(None));
+        set_paint_cull_scroll(Vec::new(), Vec::new(), Vec::new());
+        assert!(reused.append_output_eq(&fresh));
+    }
+
+    #[test]
+    fn fallback_reuse_chained_recycled_and_relaxed_gaps_across_len_and_cull_change() {
+        let mut scroller_style = Style::default();
+        scroller_style.set_overflow_y(Some(Overflow::Auto));
+        let mk_box = |parent| PaintNode {
+            kind: ComponentKind::Box,
+            style: Style::default().into(),
+            parent: Some(parent),
+            sticky_counter_signal: None,
+            source_run: None,
+        };
+        let mut nodes0 = vec![
+            PaintNode {
+                kind: ComponentKind::Root,
+                style: Style::default().into(),
+                parent: None,
+                sticky_counter_signal: None,
+                source_run: None,
+            },
+            PaintNode {
+                kind: ComponentKind::Column,
+                style: scroller_style.into(),
+                parent: Some(0),
+                sticky_counter_signal: None,
+                source_run: None,
+            },
+        ];
+        let mut cache0 = vec![
+            (
+                LayoutRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 800.0,
+                    height: 700.0,
+                },
+                0,
+            ),
+            (
+                LayoutRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 800.0,
+                    height: 700.0,
+                },
+                1,
+            ),
+        ];
+        for i in 0..40usize {
+            nodes0.push(mk_box(1));
+            cache0.push((
+                LayoutRect {
+                    x: 10.0,
+                    y: (i as f32) * 500.0,
+                    width: 780.0,
+                    height: 40.0,
+                },
+                i + 2,
+            ));
+        }
+        let n0 = nodes0.len();
+        let mut in_scroller0 = vec![false; n0];
+        let mut shift0 = vec![0.0f32; n0];
+        for i in 2..n0 {
+            in_scroller0[i] = true;
+            shift0[i] = 5000.0;
+        }
+        PAINT_CULL_BAND.with(|b| b.set(Some((-700.0, 1400.0))));
+        set_paint_cull_scroll(shift0.clone(), in_scroller0.clone(), vec![(1, 5000.0)]);
+        FALLBACK_REUSE_OVERRIDE.with(|o| o.set(Some(1)));
+        let art0 = PaintArtifact::build_reusing_with(
+            nodes0.clone(),
+            &cache0,
+            1,
+            None,
+            Some((800.0, 700.0)),
+            None,
+            None,
+        );
+        // Frame 1: same length, chained against art0, then recycle art0.
+        set_paint_cull_scroll(shift0.clone(), in_scroller0.clone(), vec![(1, 5000.0)]);
+        let art1 = PaintArtifact::build_reusing_with(
+            nodes0.clone(),
+            &cache0,
+            2,
+            None,
+            Some((800.0, 700.0)),
+            Some(&art0),
+            None,
+        );
+        recycle_artifact(art0);
+        // Frame 2: dirty node inside unshifted prefix (idx 3) + 4 appended tail nodes + scroll +600.
+        let mut nodes2 = nodes0;
+        let mut cache2 = cache0;
+        let mut dirty_style = Style::default();
+        dirty_style.opacity = 0.5;
+        nodes2[3].style = dirty_style.into();
+        for j in 0..4usize {
+            let idx = nodes2.len();
+            nodes2.push(mk_box(1));
+            cache2.push((
+                LayoutRect {
+                    x: 10.0,
+                    y: ((40 + j) as f32) * 500.0,
+                    width: 780.0,
+                    height: 40.0,
+                },
+                idx,
+            ));
+        }
+        let n2 = nodes2.len();
+        let mut in_scroller2 = vec![false; n2];
+        let mut shift2 = vec![0.0f32; n2];
+        for i in 2..n2 {
+            in_scroller2[i] = true;
+            shift2[i] = 5600.0;
+        }
+        set_paint_touched(Some(crate::incremental_layout::PaintChanges {
+            started: true,
+            generation: 3,
+            base_len: n0,
+            len: n2,
+            changed: vec![(3, 4), (n0 as u32, n2 as u32)],
+            moved: Vec::new(),
+            segments: vec![(0, 0)],
+            texts_sorted: true,
+        }));
+        set_paint_cull_scroll(shift2.clone(), in_scroller2.clone(), vec![(1, 5600.0)]);
+        let reused = PaintArtifact::build_reusing_with(
+            nodes2.clone(),
+            &cache2,
+            3,
+            None,
+            Some((800.0, 700.0)),
+            Some(&art1),
+            None,
+        );
+        set_paint_touched(None);
+        set_paint_cull_scroll(shift2, in_scroller2, vec![(1, 5600.0)]);
+        FALLBACK_REUSE_OVERRIDE.with(|o| o.set(Some(0)));
+        let fresh = PaintArtifact::build_reusing_with(
+            nodes2,
+            &cache2,
+            3,
+            None,
+            Some((800.0, 700.0)),
+            None,
+            None,
+        );
+        FALLBACK_REUSE_OVERRIDE.with(|o| o.set(None));
+        PAINT_CULL_BAND.with(|b| b.set(None));
+        set_paint_cull_scroll(Vec::new(), Vec::new(), Vec::new());
+        assert!(reused.append_output_eq(&fresh));
+    }
+
+    #[test]
+    fn fallback_reuse_split_owner_tail_and_prefix_dirty_matches_full() {
+        let plain = |parent| PaintNode {
+            kind: ComponentKind::Box,
+            style: Style::default().into(),
+            parent,
+            sticky_counter_signal: None,
+            source_run: None,
+        };
+        let split_node = |parent| {
+            let mut style = Style::default();
+            let mut props = w3cos_std::style::CustomProperties::default();
+            props.insert(
+                "--w3cos-internal-positioned-inline-owner".to_string(),
+                "1".to_string(),
+            );
+            style.set_custom_properties(Some(props));
+            PaintNode {
+                kind: ComponentKind::Box,
+                style: style.into(),
+                parent,
+                sticky_counter_signal: None,
+                source_run: None,
+            }
+        };
+        let mut nodes1 = vec![plain(None)];
+        for _ in 0..10 {
+            nodes1.push(plain(Some(0)));
+        }
+        let memo1 = AppendMemo::new(&nodes1);
+        let mut nodes2 = nodes1.clone();
+        nodes2[3] = split_node(Some(0));
+        nodes2.push(plain(Some(0)));
+        nodes2.push(split_node(Some(0)));
+        let touched = crate::incremental_layout::PaintChanges {
+            started: true,
+            generation: 2,
+            base_len: nodes1.len(),
+            len: nodes2.len(),
+            changed: vec![(3, 4), (nodes1.len() as u32, nodes2.len() as u32)],
+            moved: Vec::new(),
+            segments: vec![(0, 0)],
+            texts_sorted: true,
+        };
+        FALLBACK_REUSE_OVERRIDE.with(|o| o.set(Some(1)));
+        let reused = AppendMemo::new_reusing(&nodes2, &memo1, Some(&touched), None);
+        FALLBACK_REUSE_OVERRIDE.with(|o| o.set(None));
+        let full = AppendMemo::new(&nodes2);
+        assert_eq!(reused.split_owner, full.split_owner);
     }
 
     /// `paint_order_class` orders and ties exactly as `paint_order_key`.
