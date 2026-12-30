@@ -238,8 +238,12 @@ mod rect_fast {
             }
             let x0 = (sl >> 2).max(0);
             let x1 = ((sr + 3) >> 2).min(w);
-            let y0 = (st >> 2).max(0);
-            let y1 = ((sb + 3) >> 2).min(h);
+            let mut y0 = (st >> 2).max(0);
+            let mut y1 = ((sb + 3) >> 2).min(h);
+            if let Some((band_top, band_bottom)) = super::STREAM_DAMAGE_ROWS.with(|r| r.get()) {
+                y0 = y0.max(band_top);
+                y1 = y1.min(band_bottom);
+            }
             if x1 <= x0 || y1 <= y0 {
                 return true;
             }
@@ -361,8 +365,12 @@ mod rect_fast {
             if a < bcol { (a, bcol) } else { (x0, x0) }
         };
         let single_row = top == ((b - 1) >> 8);
-        let y_start = top.max(0);
-        let y_end = (((b - 1) >> 8) + 1).min(h);
+        let mut y_start = top.max(0);
+        let mut y_end = (((b - 1) >> 8) + 1).min(h);
+        if let Some((band_top, band_bottom)) = super::STREAM_DAMAGE_ROWS.with(|r| r.get()) {
+            y_start = y_start.max(band_top);
+            y_end = y_end.min(band_bottom);
+        }
         for y in y_start..y_end {
             let (row_alpha, middle) = if single_row {
                 ((b - t - 1) as u32, false)
@@ -606,6 +614,65 @@ pub fn render_frame(
         None,
         clip_masks,
     );
+}
+
+thread_local! {
+    /// Rows being repainted by render_stream_damage; None for normal paints.
+    static STREAM_DAMAGE_ROWS: std::cell::Cell<Option<(i32, i32)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Shift one scroll container and repaint a band with the original clip masks.
+/// The band is painted into scratch space so pixels outside it stay untouched.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_stream_damage(
+    pixmap: &mut Pixmap,
+    scratch: Option<&mut Pixmap>,
+    nodes: &[(usize, LayoutRect, &ComponentKind, &Style)],
+    font: &fontdue::Font,
+    scroll_info: &[Option<(f32, f32, LayoutRect)>],
+    rows: (usize, usize),
+    scroll: Option<(LayoutRect, f32)>,
+) {
+    if let Some((rect, delta)) = scroll {
+        let _ = shift_scroll_raster(pixmap, rect, delta);
+    }
+    let (top, bottom) = rows;
+    if top >= bottom {
+        return;
+    }
+    let scratch = scratch.expect("stream damage scratch");
+    let stride = pixmap.width() as usize * 4;
+    let range = top * stride..bottom * stride;
+    // page_bg is opaque rgb(11, 18, 32).
+    let bg = [11u8, 18, 32, 255];
+    for px in scratch.data_mut()[range.clone()].chunks_exact_mut(4) {
+        px.copy_from_slice(&bg);
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            STREAM_DAMAGE_ROWS.with(|rows| rows.set(None));
+        }
+    }
+    {
+        STREAM_DAMAGE_ROWS.with(|r| r.set(Some((top as i32, bottom as i32))));
+        let _reset = Reset;
+        let mut clips = ClipMaskCache::default();
+        paint_nodes(
+            scratch,
+            nodes,
+            font,
+            scroll_info,
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &mut clips,
+        );
+    }
+    pixmap.data_mut()[range.clone()].copy_from_slice(&scratch.data()[range]);
 }
 
 /// Chromium-style scroll damage: move the retained raster and repaint only the

@@ -4683,6 +4683,7 @@ fn global_value_expr(name: &str) -> Option<String> {
         }
         // Property globals: read off the jsdom window singleton.
         "navigator" | "localStorage" | "sessionStorage" | "indexedDB" | "IDBKeyRange" | "performance" | "location" | "history"
+        | "speechSynthesis"
         | "visualViewport" | "customElements" | "caches" | "scheduler" | "cookieStore"
         | "trustedTypes"
         | "screen" | "crypto" | "navigation" | "launchQueue" | "reportError" | "setImmediate"
@@ -4868,7 +4869,10 @@ fn global_value_expr(name: &str) -> Option<String> {
         | "IDBFactory" | "IDBRequest" | "IDBOpenDBRequest" | "IDBDatabase"
         | "IDBTransaction" | "IDBObjectStore" | "IDBIndex" | "IDBCursor"
         | "IDBCursorWithValue" | "IDBVersionChangeEvent"
-        | "SpeechRecognition" | "webkitSpeechRecognition" | "MediaStream"
+        | "SpeechRecognition" | "webkitSpeechRecognition"
+        | "SpeechSynthesis" | "SpeechSynthesisUtterance" | "SpeechSynthesisVoice"
+        | "SpeechSynthesisEvent" | "SpeechSynthesisErrorEvent"
+        | "MediaStream"
         | "MediaStreamTrack" | "MediaDeviceInfo" => {
             format!(
                 "w3cos_core::intrinsics::get_property(&w3cos_runtime::jsdom::window_value(), &w3cos_core::Value::string({name:?}))"

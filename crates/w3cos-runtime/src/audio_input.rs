@@ -690,7 +690,7 @@ fn native_list() -> Vec<MicrophoneInfo> {
         )
     ))]
     {
-        if !cfg!(test) || std::env::var_os("W3COS_AUDIO_DEVICE_TESTS").is_some() {
+        if crate::audio_device::native_audio_io_enabled() {
             return native::list();
         }
     }
@@ -707,6 +707,11 @@ fn native_open(mic: &MicrophoneInfo, prefs: &CapturePrefs) -> Result<OpenedMic, 
         )
     ))]
     {
+        if !crate::audio_device::native_audio_io_enabled() {
+            return Err(MicError::not_found(
+                "native microphone I/O is disabled in tests and CI",
+            ));
+        }
         return native::open(mic, prefs);
     }
     #[cfg(not(all(

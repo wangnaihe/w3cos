@@ -1,32 +1,32 @@
-//! Storage Buckets API compatibility surface.
-//!
-//! Bucket metadata and lifecycle are process-local. Existing CacheStorage and
-//! IndexedDB facades are exposed through each bucket while durable isolation,
-//! quota accounting and OPFS remain explicit host/runtime follow-up work.
+//! Storage Buckets API backed by the desktop storage adapter.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Once;
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 use crate::jsdom::realm_function;
+use crate::storage_buckets::{self, BucketError, Estimate};
 use w3cos_core::Value;
 
-#[derive(Clone, Default)]
-struct BucketState {
-    expires: Option<f64>,
-}
-
 thread_local! {
-    static BUCKETS: RefCell<BTreeMap<String, BucketState>> = const { RefCell::new(BTreeMap::new()) };
     static MANAGER_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
     static BUCKET_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
 }
 
 fn error(name: &str, message: &str) -> Value {
-    w3cos_core::class::construct(
-        &crate::unsupported::dom_exception_class(),
-        vec![Value::string(message), Value::string(name)],
-    )
+    if name == "TypeError" {
+        w3cos_core::error_instance("TypeError", vec![Value::string(message)])
+    } else {
+        w3cos_core::web::dom_exception_instance(message, name)
+    }
+}
+
+fn bucket_error(error: BucketError) -> Value {
+    self::error(error.name(), error.message())
+}
+
+fn reject_bucket(error: BucketError) -> Value {
+    w3cos_core::promise::reject(vec![bucket_error(error)])
 }
 
 fn validate_name(value: Value) -> Result<String, Value> {
@@ -50,14 +50,18 @@ fn validate_name(value: Value) -> Result<String, Value> {
     Ok(name)
 }
 
-fn warn_process_local() {
-    static WARNING: Once = Once::new();
-    WARNING.call_once(|| {
-        eprintln!(
-            "[w3cos] warning: Storage Buckets metadata is process-local; durable bucket \
-             isolation, quota enforcement and OPFS require runtime storage adapters"
-        );
-    });
+fn estimate_record(estimate: Estimate) -> Value {
+    Value::object(HashMap::from([
+        ("usage".into(), Value::Number(estimate.usage as f64)),
+        ("quota".into(), Value::Number(estimate.quota as f64)),
+        (
+            "usageDetails".into(),
+            Value::object(HashMap::from([(
+                "fileSystem".into(),
+                Value::Number(estimate.file_system as f64),
+            )])),
+        ),
+    ]))
 }
 
 fn mirror_prototype(value: &Value, class: &Value, names: &[&str]) {
@@ -65,6 +69,11 @@ fn mirror_prototype(value: &Value, class: &Value, names: &[&str]) {
     for name in names {
         prototype.set_property(name, value.get_property(name));
     }
+}
+
+/// Point bucket storage at `path` instead of `~/.w3cos/storage-buckets`.
+pub fn set_durable_root(path: Option<PathBuf>) {
+    storage_buckets::set_durable_root(path);
 }
 
 pub fn storage_bucket_class() -> Value {
@@ -109,39 +118,40 @@ fn bucket_value(name: String) -> Value {
     value.set_property(
         "__w3cos_getter_expires",
         realm_function(generation, move |_, _| {
-            BUCKETS.with(|buckets| {
-                buckets
-                    .borrow()
-                    .get(&name_for_expires)
-                    .and_then(|state| state.expires)
-                    .map(Value::Number)
-                    .unwrap_or(Value::Null)
-            })
+            storage_buckets::expires(&name_for_expires)
+                .map(Value::Number)
+                .unwrap_or(Value::Null)
         }),
     );
+    let name_for_persisted = name.clone();
     value.set_property(
         "persisted",
-        realm_function(generation, |_, _| {
-            w3cos_core::promise::resolve(vec![Value::Bool(false)])
+        realm_function(generation, move |_, _| {
+            w3cos_core::promise::resolve(vec![Value::Bool(storage_buckets::persisted(
+                &name_for_persisted,
+            ))])
         }),
     );
+    let name_for_persist = name.clone();
     value.set_property(
         "persist",
-        realm_function(generation, |_, _| {
-            warn_process_local();
-            w3cos_core::promise::resolve(vec![Value::Bool(false)])
+        realm_function(generation, move |_, _| {
+            w3cos_core::promise::resolve(vec![Value::Bool(storage_buckets::persist(
+                &name_for_persist,
+            ))])
         }),
     );
+    let name_for_estimate = name.clone();
     value.set_property(
         "estimate",
-        realm_function(generation, |_, _| {
-            w3cos_core::promise::resolve(vec![Value::object(HashMap::from([
-                ("usage".into(), Value::Number(0.0)),
-                ("quota".into(), Value::Number(0.0)),
-            ]))])
+        realm_function(generation, move |_, _| {
+            match storage_buckets::estimate(&name_for_estimate) {
+                Ok(estimate) => w3cos_core::promise::resolve(vec![estimate_record(estimate)]),
+                Err(error) => reject_bucket(error),
+            }
         }),
     );
-    let name_for_set = name;
+    let name_for_set = name.clone();
     value.set_property(
         "setExpires",
         realm_function(generation, move |_, args| {
@@ -156,21 +166,23 @@ fn bucket_value(name: String) -> Value {
                     "StorageBucket.setExpires requires a non-negative finite timestamp",
                 )]);
             }
-            BUCKETS.with(|buckets| {
-                if let Some(state) = buckets.borrow_mut().get_mut(&name_for_set) {
-                    state.expires = Some(expires);
-                }
-            });
-            w3cos_core::promise::resolve(vec![Value::Undefined])
+            match storage_buckets::set_expires(&name_for_set, expires) {
+                Ok(()) => w3cos_core::promise::resolve(vec![Value::Undefined]),
+                Err(error) => reject_bucket(error),
+            }
         }),
     );
+    let name_for_directory = name;
     value.set_property(
         "getDirectory",
-        realm_function(generation, |_, _| {
-            w3cos_core::promise::reject(vec![error(
-                "NotSupportedError",
-                "Bucket-scoped OPFS requires a platform storage adapter",
-            )])
+        realm_function(generation, move |_, _| {
+            match storage_buckets::ensure_opfs(&name_for_directory) {
+                Ok(path) => match crate::file_system_web::directory_handle_at(path) {
+                    Ok(root) => w3cos_core::promise::resolve(vec![root]),
+                    Err(error) => w3cos_core::promise::reject(vec![error]),
+                },
+                Err(error) => reject_bucket(error),
+            }
         }),
     );
     w3cos_core::class::set_prototype_of(&value, &storage_bucket_class().get_property("prototype"));
@@ -225,7 +237,9 @@ pub fn storage_bucket_manager_value() -> Value {
             };
             let options = args.get(1).cloned().unwrap_or(Value::Undefined);
             let expires = options.get_property("expires");
-            if !expires.is_undefined() {
+            let expires = if expires.is_undefined() {
+                None
+            } else {
                 let expires = expires.to_number();
                 if !expires.is_finite() || expires < 0.0 {
                     return w3cos_core::promise::reject(vec![error(
@@ -233,33 +247,25 @@ pub fn storage_bucket_manager_value() -> Value {
                         "StorageBucket.open expires must be a non-negative finite timestamp",
                     )]);
                 }
-                BUCKETS.with(|buckets| {
-                    buckets
-                        .borrow_mut()
-                        .entry(name.clone())
-                        .or_default()
-                        .expires = Some(expires);
-                });
-            } else {
-                BUCKETS.with(|buckets| {
-                    buckets.borrow_mut().entry(name.clone()).or_default();
-                });
+                Some(expires)
+            };
+            if let Err(error) = storage_buckets::open(&name, expires) {
+                return reject_bucket(error);
             }
-            warn_process_local();
+            let persisted = options.get_property("persisted");
+            if persisted.to_bool() {
+                let _ = storage_buckets::persist(&name);
+            }
             w3cos_core::promise::resolve(vec![bucket_value(name)])
         }),
     );
     value.set_property(
         "keys",
-        realm_function(generation, |_, _| {
-            let names = BUCKETS.with(|buckets| {
-                buckets
-                    .borrow()
-                    .keys()
-                    .map(|name| Value::string(name))
-                    .collect::<Vec<_>>()
-            });
-            w3cos_core::promise::resolve(vec![Value::array(names)])
+        realm_function(generation, |_, _| match storage_buckets::keys() {
+            Ok(names) => w3cos_core::promise::resolve(vec![Value::array(
+                names.into_iter().map(|name| Value::string(&name)).collect(),
+            )]),
+            Err(error) => reject_bucket(error),
         }),
     );
     value.set_property(
@@ -269,10 +275,10 @@ pub fn storage_bucket_manager_value() -> Value {
                 Ok(name) => name,
                 Err(reason) => return w3cos_core::promise::reject(vec![reason]),
             };
-            BUCKETS.with(|buckets| {
-                buckets.borrow_mut().remove(&name);
-            });
-            w3cos_core::promise::resolve(vec![Value::Undefined])
+            match storage_buckets::delete(&name) {
+                Ok(()) => w3cos_core::promise::resolve(vec![Value::Undefined]),
+                Err(error) => reject_bucket(error),
+            }
         }),
     );
     w3cos_core::class::set_prototype_of(
@@ -299,11 +305,54 @@ pub fn reset_realm() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::fs;
     use std::rc::Rc;
+
+    fn isolate() -> tempfile::TempDir {
+        reset_realm();
+        storage_buckets::reset();
+        crate::storage_manager::reset();
+        crate::capability_gate::reset();
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        let dir = tempfile::tempdir().unwrap();
+        storage_buckets::set_durable_root(Some(dir.path().to_path_buf()));
+        crate::storage_manager::set_durable_root(Some(dir.path().to_path_buf()));
+        crate::file_system_web::set_opfs_root(Some(dir.path().join("opfs-default")));
+        dir
+    }
+
+    fn await_value(promise: Value) -> Result<Value, String> {
+        let slot = Rc::new(RefCell::new(None));
+        let ok = Rc::clone(&slot);
+        let err = Rc::clone(&slot);
+        promise.call_method(
+            "then",
+            vec![Value::function(move |_, args| {
+                *ok.borrow_mut() = Some(Ok(args.first().cloned().unwrap_or(Value::Undefined)));
+                Value::Undefined
+            })],
+        );
+        promise.call_method(
+            "catch",
+            vec![Value::function(move |_, args| {
+                *err.borrow_mut() = Some(Err(args
+                    .first()
+                    .map(|value| value.get_property("name").to_js_string())
+                    .unwrap_or_default()));
+                Value::Undefined
+            })],
+        );
+        w3cos_core::promise::drain_microtasks();
+        slot.borrow()
+            .clone()
+            .unwrap_or_else(|| Err("unresolved".into()))
+    }
 
     #[test]
     fn bucket_lifecycle_and_metadata_are_promise_compatible() {
-        BUCKETS.with(|buckets| buckets.borrow_mut().clear());
+        let _dir = isolate();
         let manager = storage_bucket_manager_value();
         let log = Rc::new(RefCell::new(Vec::new()));
         let log_for_open = Rc::clone(&log);
@@ -357,10 +406,13 @@ mod tests {
         );
         crate::jsdom::drain_microtasks();
         assert_eq!(*length.borrow(), 0.into());
+        reset_realm();
+        storage_buckets::reset();
     }
 
     #[test]
     fn invalid_bucket_names_reject_type_error() {
+        let _dir = isolate();
         let name = Rc::new(RefCell::new(String::new()));
         let name_for_handler = Rc::clone(&name);
         storage_bucket_manager_value()
@@ -374,29 +426,27 @@ mod tests {
             );
         crate::jsdom::drain_microtasks();
         assert_eq!(&*name.borrow(), "TypeError");
+        reset_realm();
+        storage_buckets::reset();
     }
 
     #[test]
     fn metadata_persists_but_js_entry_points_are_realm_owned() {
-        BUCKETS.with(|buckets| buckets.borrow_mut().clear());
-        reset_realm();
-        crate::dom::reset_document();
-        crate::jsdom::reset_bridge();
+        let dir = isolate();
         let old_manager = storage_bucket_manager_value();
         let old_manager_class = storage_bucket_manager_class();
         let old_bucket_class = storage_bucket_class();
         old_bucket_class
             .get_property("prototype")
             .set_property("oldRealmMarker", Value::Bool(true));
+        storage_buckets::open("persistent-data", None).unwrap();
         let old_bucket = bucket_value("persistent-data".into());
-        BUCKETS.with(|buckets| {
-            buckets
-                .borrow_mut()
-                .insert("persistent-data".into(), BucketState::default());
-        });
 
         crate::dom::reset_document();
         crate::jsdom::reset_bridge();
+        storage_buckets::set_durable_root(Some(dir.path().to_path_buf()));
+        crate::storage_manager::set_durable_root(Some(dir.path().to_path_buf()));
+        crate::file_system_web::set_opfs_root(Some(dir.path().join("opfs-default")));
         let new_manager = storage_bucket_manager_value();
         let new_manager_class = storage_bucket_manager_class();
         let new_bucket_class = storage_bucket_class();
@@ -437,7 +487,213 @@ mod tests {
         );
         crate::jsdom::drain_microtasks();
         assert_eq!(&*names.borrow(), "persistent-data");
-        BUCKETS.with(|buckets| buckets.borrow_mut().clear());
         reset_realm();
+        storage_buckets::reset();
+    }
+
+    #[test]
+    fn estimate_reports_live_quota_and_bucket_opfs_stays_isolated() {
+        let dir = isolate();
+        let manager = storage_bucket_manager_value();
+        let bucket = await_value(manager.call_method("open", vec![Value::string("app-data")]))
+            .expect("open");
+        assert!(w3cos_core::class::instance_of(
+            &bucket,
+            &storage_bucket_class()
+        ));
+
+        let root = await_value(bucket.call_method("getDirectory", vec![])).expect("OPFS");
+        assert_eq!(root.get_property("kind").to_js_string(), "directory");
+        let file = await_value(root.call_method(
+            "getFileHandle",
+            vec![
+                Value::string("kept.txt"),
+                Value::object(HashMap::from([("create".into(), Value::Bool(true))])),
+            ],
+        ))
+        .expect("file");
+        let writable = await_value(file.call_method("createWritable", vec![])).expect("writable");
+        await_value(writable.call_method("write", vec![Value::string("hello")])).expect("write");
+
+        let bucket_file = dir
+            .path()
+            .join("storage-buckets")
+            .join("app-data")
+            .join("opfs")
+            .join("kept.txt");
+        assert_eq!(fs::read_to_string(&bucket_file).unwrap(), "hello");
+        assert!(!dir.path().join("opfs-default").join("kept.txt").exists());
+
+        let other =
+            await_value(manager.call_method("open", vec![Value::string("other")])).expect("other");
+        let other_root =
+            await_value(other.call_method("getDirectory", vec![])).expect("other OPFS");
+        assert!(
+            await_value(other_root.call_method("getFileHandle", vec![Value::string("kept.txt")]))
+                .is_err()
+        );
+
+        let estimate = await_value(bucket.call_method("estimate", vec![])).expect("estimate");
+        let usage = estimate.get_property("usage").to_number();
+        let quota = estimate.get_property("quota").to_number();
+        assert!(
+            quota > 0.0,
+            "quota must be a live host volume size, got {quota}"
+        );
+        assert!(usage >= 5.0);
+        assert!(usage <= quota);
+        assert!(
+            estimate
+                .get_property("usageDetails")
+                .get_property("fileSystem")
+                .to_number()
+                >= 5.0
+        );
+        reset_realm();
+        storage_buckets::reset();
+    }
+
+    #[test]
+    fn persist_requires_an_explicit_grant() {
+        let _dir = isolate();
+        let manager = storage_bucket_manager_value();
+        let bucket = await_value(manager.call_method("open", vec![Value::string("app-data")]))
+            .expect("open");
+        assert_eq!(
+            await_value(bucket.call_method("persist", vec![])).unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            await_value(bucket.call_method("persisted", vec![])).unwrap(),
+            Value::Bool(false)
+        );
+        crate::capability_gate::grant("persistent-storage");
+        assert_eq!(
+            await_value(bucket.call_method("persist", vec![])).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            await_value(bucket.call_method("persisted", vec![])).unwrap(),
+            Value::Bool(true)
+        );
+        reset_realm();
+        storage_buckets::reset();
+        crate::capability_gate::reset();
+    }
+
+    #[test]
+    fn writes_that_exceed_quota_reject_and_do_not_land() {
+        let dir = isolate();
+        let manager = storage_bucket_manager_value();
+        let bucket = await_value(manager.call_method("open", vec![Value::string("app-data")]))
+            .expect("open");
+        storage_buckets::install_quota(Some(4));
+        let root = await_value(bucket.call_method("getDirectory", vec![])).expect("OPFS");
+        let file = await_value(root.call_method(
+            "getFileHandle",
+            vec![
+                Value::string("blob.bin"),
+                Value::object(HashMap::from([("create".into(), Value::Bool(true))])),
+            ],
+        ))
+        .expect("file");
+        let writable = await_value(file.call_method("createWritable", vec![])).expect("writable");
+        assert_eq!(
+            await_value(writable.call_method("write", vec![Value::string("too-big")])),
+            Err("QuotaExceededError".into())
+        );
+        let path = dir
+            .path()
+            .join("storage-buckets")
+            .join("app-data")
+            .join("opfs")
+            .join("blob.bin");
+        let contents = fs::read(&path).unwrap_or_default();
+        assert!(
+            contents.len() <= 4,
+            "over-quota write must not land, got {} bytes",
+            contents.len()
+        );
+        reset_realm();
+        storage_buckets::reset();
+    }
+
+    #[test]
+    fn injected_estimate_is_not_replaced_with_zeros() {
+        let _dir = isolate();
+        let manager = storage_bucket_manager_value();
+        let bucket = await_value(manager.call_method("open", vec![Value::string("app-data")]))
+            .expect("open");
+        storage_buckets::install_estimate(Estimate {
+            usage: 11,
+            quota: 4096,
+            file_system: 11,
+        });
+        let estimate = await_value(bucket.call_method("estimate", vec![])).unwrap();
+        assert_eq!(estimate.get_property("usage").to_number(), 11.0);
+        assert_eq!(estimate.get_property("quota").to_number(), 4096.0);
+        assert_eq!(
+            estimate
+                .get_property("usageDetails")
+                .get_property("fileSystem")
+                .to_number(),
+            11.0
+        );
+        reset_realm();
+        storage_buckets::reset();
+    }
+
+    #[test]
+    fn missing_or_unreadable_storage_rejects_explicitly() {
+        let _dir = isolate();
+        let manager = storage_bucket_manager_value();
+        let bucket = await_value(manager.call_method("open", vec![Value::string("app-data")]))
+            .expect("open");
+        storage_buckets::install_unreadable("storage bucket namespace could not be read");
+        assert_eq!(
+            await_value(bucket.call_method("estimate", vec![])),
+            Err("NotReadableError".into())
+        );
+        storage_buckets::install_unsupported("this platform has no Storage Buckets volume adapter");
+        assert_eq!(
+            await_value(bucket.call_method("estimate", vec![])),
+            Err("NotSupportedError".into())
+        );
+        reset_realm();
+        storage_buckets::reset();
+    }
+
+    #[test]
+    fn manager_entry_points_are_realm_owned() {
+        isolate();
+        let old_manager = storage_bucket_manager_value();
+        let old_class = storage_bucket_manager_class();
+        old_class
+            .get_property("prototype")
+            .set_property("oldRealmMarker", Value::Bool(true));
+
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        let new_manager = storage_bucket_manager_value();
+        let new_class = storage_bucket_manager_class();
+        assert!(!old_class.strict_eq(&new_class));
+        assert!(
+            new_class
+                .get_property("prototype")
+                .get_property("oldRealmMarker")
+                .is_undefined()
+        );
+        for method in ["open", "keys", "delete"] {
+            let args = if method == "open" || method == "delete" {
+                vec![Value::string("app-data")]
+            } else {
+                vec![]
+            };
+            assert!(old_manager.call_method(method, args).is_undefined());
+        }
+        assert!(old_class.call(Value::Undefined, vec![]).is_undefined());
+        assert!(new_manager.call_method("keys", vec![]).is_object());
+        reset_realm();
+        storage_buckets::reset();
     }
 }

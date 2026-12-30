@@ -344,11 +344,14 @@ impl Element {
 
     pub fn class_name(&self, doc: &Document) -> String {
         let node = doc.get_node(self.id);
-        node.class_list
-            .iter()
-            .map(|a| a.as_str())
-            .collect::<Vec<_>>()
-            .join(" ")
+        let mut name = String::new();
+        for (index, class) in node.class_list.iter().enumerate() {
+            if index > 0 {
+                name.push(' ');
+            }
+            name.push_str(class.as_static());
+        }
+        name
     }
 
     pub fn set_class_name(&self, doc: &mut Document, name: &str) {
@@ -393,19 +396,24 @@ impl Element {
             node.clear_attribute_namespace(index);
         }
         let old_classes = std::mem::replace(&mut node.class_list, next);
-        let current_classes = doc.get_node(self.id).class_list.clone();
         // Preserve entries shared by the old and new values. Class-name
         // updates commonly replace one state token while retaining structural
         // tokens, so removing and re-adding every entry needlessly churns the
-        // selector index.
-        for class in old_classes.iter() {
-            if !current_classes.contains(class) {
+        // selector index. Read the live list in place instead of cloning it.
+        for class in &old_classes {
+            if !doc.get_node(self.id).class_list.contains(class) {
                 doc.remove_from_class_index(self.id, class);
             }
         }
-        for class in current_classes.iter() {
-            if !old_classes.contains(class) {
-                doc.add_to_class_index(self.id, class);
+        let current_len = doc.get_node(self.id).class_list.len();
+        for index in 0..current_len {
+            let class = *doc
+                .get_node(self.id)
+                .class_list
+                .get(index)
+                .expect("class list index");
+            if !old_classes.contains(&class) {
+                doc.add_to_class_index(self.id, &class);
             }
         }
         let node = doc.get_node_mut(self.id);
@@ -422,16 +430,23 @@ impl Element {
         // One restyle for the whole assignment, not one per class token.
         if stylesheet::has_rules() {
             if stylesheet::has_relational_selectors() {
-                let changed: Vec<Atom> = old_classes
-                    .iter()
-                    .filter(|class| !current_classes.contains(class))
-                    .chain(
-                        current_classes
-                            .iter()
-                            .filter(|class| !old_classes.contains(class)),
-                    )
-                    .copied()
-                    .collect();
+                let mut changed = Vec::new();
+                for class in &old_classes {
+                    if !doc.get_node(self.id).class_list.contains(class) {
+                        changed.push(*class);
+                    }
+                }
+                let current_len = doc.get_node(self.id).class_list.len();
+                for index in 0..current_len {
+                    let class = *doc
+                        .get_node(self.id)
+                        .class_list
+                        .get(index)
+                        .expect("class list index");
+                    if !old_classes.contains(&class) {
+                        changed.push(class);
+                    }
+                }
                 doc.mark_class_dirty(self.id, &changed);
             } else {
                 doc.mark_selector_dirty(self.id);

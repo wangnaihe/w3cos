@@ -4,14 +4,20 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Once;
 
+use crate::eyedropper_host::ColorPickError;
 use crate::jsdom::realm_function;
 use w3cos_core::Value;
+
+pub use crate::eyedropper_host::{
+    set_eyedropper_aborted, set_eyedropper_color, set_eyedropper_override,
+};
 
 thread_local! {
     static IDLE_DETECTOR_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
     static EYE_DROPPER_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
     static IDLE_PERMISSION: Cell<bool> = const { Cell::new(false) };
     static IDLE_DETECTORS: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+    static EYE_DROPPER_OPEN: Cell<bool> = const { Cell::new(false) };
 }
 
 fn error(name: &str, message: &str) -> Value {
@@ -140,27 +146,7 @@ pub fn eye_dropper_class() -> Value {
             return class;
         }
         let generation = crate::jsdom::realm_generation();
-        let open = realm_function(generation, |_, args| {
-            let signal = args
-                .first()
-                .cloned()
-                .unwrap_or(Value::Undefined)
-                .get_property("signal");
-            if !signal.is_undefined() && signal.get_property("aborted").to_bool() {
-                return w3cos_core::promise::reject(vec![signal.get_property("reason")]);
-            }
-            static WARNING: Once = Once::new();
-            WARNING.call_once(|| {
-                eprintln!(
-                    "[w3cos] warning: EyeDropper.open requires user activation and a host \
-                     screen-color sampler"
-                );
-            });
-            w3cos_core::promise::reject(vec![error(
-                "NotSupportedError",
-                "EyeDropper is unavailable without a host screen-color sampler",
-            )])
-        });
+        let open = realm_function(generation, |_, args| eye_dropper_open(args));
         let open_for_instance = open.clone();
         let class = realm_function(generation, move |this, _| {
             this.set_property("open", open_for_instance.clone());
@@ -177,6 +163,47 @@ pub fn eye_dropper_class() -> Value {
     })
 }
 
+fn eye_dropper_open(args: Vec<Value>) -> Value {
+    let signal = args
+        .first()
+        .cloned()
+        .unwrap_or(Value::Undefined)
+        .get_property("signal");
+    if !signal.is_undefined() && signal.get_property("aborted").to_bool() {
+        return w3cos_core::promise::reject(vec![signal.get_property("reason")]);
+    }
+    if EYE_DROPPER_OPEN.with(Cell::get) {
+        return w3cos_core::promise::reject(vec![error(
+            "InvalidStateError",
+            "EyeDropper.open is already in progress",
+        )]);
+    }
+    EYE_DROPPER_OPEN.with(|open| open.set(true));
+    let result = crate::eyedropper_host::pick_screen_color();
+    EYE_DROPPER_OPEN.with(|open| open.set(false));
+    match result {
+        Ok(hex) => {
+            let selection = Value::object(HashMap::from([("sRGBHex".into(), Value::string(&hex))]));
+            w3cos_core::promise::resolve(vec![selection])
+        }
+        Err(ColorPickError::Aborted) => w3cos_core::promise::reject(vec![error(
+            "AbortError",
+            "the EyeDropper was dismissed; no color was chosen",
+        )]),
+        Err(ColorPickError::Unsupported(message)) => {
+            static WARNING: Once = Once::new();
+            WARNING.call_once(|| {
+                eprintln!(
+                    "[w3cos] warning: EyeDropper.open requires a host screen-color sampler \
+                     ({})",
+                    crate::eyedropper_host::backend_name()
+                );
+            });
+            w3cos_core::promise::reject(vec![error("NotSupportedError", message)])
+        }
+    }
+}
+
 pub fn reset_realm() {
     IDLE_DETECTOR_CLASS.with(|slot| {
         slot.borrow_mut().take();
@@ -185,6 +212,8 @@ pub fn reset_realm() {
         slot.borrow_mut().take();
     });
     IDLE_DETECTORS.with(|detectors| detectors.borrow_mut().clear());
+    EYE_DROPPER_OPEN.with(|open| open.set(false));
+    crate::eyedropper_host::reset();
 }
 
 pub fn set_idle_permission(granted: bool) {
@@ -273,24 +302,78 @@ mod tests {
         reset_realm();
     }
 
+    fn await_open(args: Vec<Value>) -> Result<String, String> {
+        let ok = Rc::new(RefCell::new(None));
+        let err = Rc::new(RefCell::new(None));
+        let ok_for_then = Rc::clone(&ok);
+        let err_for_catch = Rc::clone(&err);
+        let promise =
+            w3cos_core::class::construct(&eye_dropper_class(), vec![]).call_method("open", args);
+        promise.call_method(
+            "then",
+            vec![Value::function(move |_, args| {
+                *ok_for_then.borrow_mut() = args
+                    .first()
+                    .map(|value| value.get_property("sRGBHex").to_js_string());
+                Value::Undefined
+            })],
+        );
+        promise.call_method(
+            "catch",
+            vec![Value::function(move |_, args| {
+                *err_for_catch.borrow_mut() = args.first().map(|value| {
+                    let name = value.get_property("name").to_js_string();
+                    if name.is_empty() || name == "undefined" {
+                        value.to_js_string()
+                    } else {
+                        name
+                    }
+                });
+                Value::Undefined
+            })],
+        );
+        crate::jsdom::drain_microtasks();
+        if let Some(name) = err.borrow().clone() {
+            return Err(name);
+        }
+        ok.borrow().clone().ok_or_else(|| "unresolved".to_string())
+    }
+
     #[test]
     fn eye_dropper_rejects_without_host_sampler() {
         reset_realm();
         crate::dom::reset_document();
         crate::jsdom::reset_bridge();
-        let name = Rc::new(RefCell::new(String::new()));
-        let name_for_handler = Rc::clone(&name);
-        w3cos_core::class::construct(&eye_dropper_class(), vec![])
-            .call_method("open", vec![])
-            .call_method(
-                "catch",
-                vec![Value::function(move |_, args| {
-                    *name_for_handler.borrow_mut() = args[0].get_property("name").to_js_string();
-                    Value::Undefined
-                })],
-            );
-        crate::jsdom::drain_microtasks();
-        assert_eq!(&*name.borrow(), "NotSupportedError");
+        assert_eq!(await_open(vec![]).unwrap_err(), "NotSupportedError");
+        reset_realm();
+    }
+
+    #[test]
+    fn eye_dropper_host_injection_resolves_srgb_hex_and_abort() {
+        reset_realm();
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        set_eyedropper_color(Some("#Cc33AA"));
+        assert_eq!(await_open(vec![]).unwrap(), "#cc33aa");
+        set_eyedropper_aborted(true);
+        assert_eq!(await_open(vec![]).unwrap_err(), "AbortError");
+        set_eyedropper_color(Some("not-a-color"));
+        assert_eq!(await_open(vec![]).unwrap_err(), "NotSupportedError");
+        reset_realm();
+    }
+
+    #[test]
+    fn eye_dropper_pre_aborted_signal_rejects_without_sampling() {
+        reset_realm();
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        set_eyedropper_color(Some("#112233"));
+        let controller =
+            w3cos_core::class::construct(&crate::fetch::abort_controller_class(), vec![]);
+        controller.call_method("abort", vec![]);
+        let signal = controller.get_property("signal");
+        let options = Value::object(HashMap::from([("signal".into(), signal)]));
+        assert_eq!(await_open(vec![options]).unwrap_err(), "AbortError");
         reset_realm();
     }
 

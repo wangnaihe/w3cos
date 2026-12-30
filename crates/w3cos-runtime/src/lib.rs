@@ -1,14 +1,27 @@
-#[cfg(all(target_os = "macos", feature = "web-geolocation"))]
+#[cfg(all(
+    target_os = "macos",
+    any(
+        feature = "web-geolocation",
+        feature = "host-speech-synthesis",
+        feature = "host-web-share",
+        feature = "host-media-session"
+    )
+))]
 extern crate objc2_06 as objc2;
 
 pub mod animations_web;
 #[cfg(not(feature = "dynamic-js"))]
 mod aot_script;
+#[cfg(feature = "web-media-advanced")]
+pub mod audio_decode;
 pub mod audio_device;
+pub mod audio_dsp;
 pub mod audio_input;
+pub mod audio_param;
 pub mod audio_render;
 pub mod audio_web;
 mod background_image;
+pub mod badging_host;
 pub mod badging_web;
 pub mod barcode_detection_web;
 pub mod battery_web;
@@ -37,6 +50,7 @@ pub mod close_watcher_web;
 pub mod compat_web;
 pub mod compositor;
 pub mod cookie_store_web;
+pub(crate) mod cpu_pressure;
 pub mod credentials_web;
 pub mod css_rules_web;
 pub mod css_typed_om_web;
@@ -59,7 +73,9 @@ pub mod edit_context_web;
 pub mod encrypted_media_web;
 pub mod eventsource;
 pub mod experimental_web;
+pub mod eyedropper_host;
 pub mod fetch;
+pub mod file_picker_host;
 pub mod file_system_web;
 pub mod files;
 pub mod filter;
@@ -140,15 +156,18 @@ pub mod media;
 pub mod media_capabilities_web;
 pub mod media_devices_web;
 pub mod media_recording_web;
+pub mod media_session_host;
 pub mod media_session_web;
 pub mod media_source_web;
 mod mem_dump;
 pub mod mem_stats;
 pub mod menu;
+mod midi_adapter;
 pub mod midi_web;
 pub mod multi_window;
 pub mod navigation_web;
 pub mod navigator_web;
+pub(crate) mod network_information;
 pub mod network_information_web;
 mod node_safe_storage;
 mod node_sqlite;
@@ -208,11 +227,14 @@ pub mod shared_abi;
 #[cfg(feature = "skia")]
 mod skia_text_run;
 pub mod speech;
+pub mod speech_synthesis_host;
 pub mod speech_synthesis_web;
 pub mod speech_web;
 pub mod state;
 pub mod storage;
+pub(crate) mod storage_buckets;
 pub mod storage_buckets_web;
+pub(crate) mod storage_manager;
 pub mod storage_manager_web;
 pub mod streams;
 pub mod streams_web;
@@ -243,6 +265,7 @@ pub mod wake_lock_web;
 pub mod web_events;
 pub mod web_nfc;
 pub mod web_share;
+pub mod web_share_host;
 pub mod web_transport_web;
 pub mod webcodecs_web;
 mod webgl_constants_generated;

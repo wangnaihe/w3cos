@@ -3384,7 +3384,8 @@ pub fn install_fast_dom_listener(hook: fn(u32, &str, &[Value]) -> bool) {
     let _ = FAST_DOM_LISTENER.set(hook);
 }
 
-/// Runtime hook for unshadowed `appendChild` / `removeChild` / `matches`.
+/// Runtime hook for unshadowed DOM methods such as `appendChild`,
+/// `insertBefore`, `querySelector`, and `setAttribute`.
 ///
 /// The first registration wins.
 pub fn install_fast_dom_method(hook: fn(&Value, &str, &[Value]) -> Option<Value>) {
@@ -4590,8 +4591,15 @@ fn dom_shape_method_key(key: &str) -> bool {
             | "insertBefore"
             | "removeChild"
             | "replaceChild"
+            | "replaceChildren"
+            | "cloneNode"
             | "matches"
             | "webkitMatchesSelector"
+            | "querySelector"
+            | "querySelectorAll"
+            | "getAttribute"
+            | "setAttribute"
+            | "hasAttribute"
             | "createElement"
             | "createElementNS"
             | "createTextNode"
@@ -5115,6 +5123,7 @@ impl Value {
         if dom_shape_data_key(key) {
             crate::intrinsics::bump_dom_shape();
         }
+        crate::intrinsics::note_watched_prototype_write(self);
         if let Some(o) = self.as_object() {
             // Only canonical array-index keys can be rejected; test the key
             // before the marker lookup.
@@ -5227,6 +5236,7 @@ impl Value {
         if dom_shape_observes_key(key) {
             crate::intrinsics::bump_dom_shape();
         }
+        crate::intrinsics::note_watched_prototype_write(self);
         let deleted = match self {
             _ if self.as_object().is_some() => {
                 self.as_object().expect("object").borrow_mut().delete(key)
@@ -5272,6 +5282,12 @@ fn string_char_code_at_f64(string: &crate::JsString, index: f64) -> f64 {
     let index = index as usize;
     let value = string.as_str();
     let bytes = value.as_bytes();
+    // Valid UTF-8 is ASCII exactly when UTF-16 length equals the byte length.
+    // `utf16_len` caches that scan, so a `charCodeAt` walk is O(1) per index
+    // after the first call instead of re-checking the ASCII prefix each time.
+    if utf16_len(string) == bytes.len() {
+        return bytes.get(index).copied().map(f64::from).unwrap_or(f64::NAN);
+    }
     if index < bytes.len() && index < UTF16_CURSOR_MIN_LEN && bytes[..=index].is_ascii() {
         return f64::from(bytes[index]);
     }
@@ -6607,8 +6623,17 @@ impl Value {
                 | "createTextNode"
                 | "appendChild"
                 | "removeChild"
+                | "insertBefore"
+                | "replaceChild"
+                | "cloneNode"
                 | "matches"
                 | "webkitMatchesSelector"
+                | "querySelector"
+                | "querySelectorAll"
+                | "replaceChildren"
+                | "getAttribute"
+                | "setAttribute"
+                | "hasAttribute"
         ) {
             return self.get_property(key).call_slice(self.clone(), args);
         }
@@ -7671,12 +7696,15 @@ impl Value {
 
     pub fn js_rem(&self, other: &Value) -> Value {
         if let (Some(lhs), Some(rhs)) = (self.as_number(), other.as_number()) {
-            return Value::Number(lhs % rhs);
+            return Value::Number(crate::intrinsics::remainder_number(lhs, rhs));
         }
         if let Some(value) = crate::bigint::rem(self, other) {
             return value;
         }
-        Value::Number(self.to_number() % other.to_number())
+        Value::Number(crate::intrinsics::remainder_number(
+            self.to_number(),
+            other.to_number(),
+        ))
     }
 
     pub fn js_neg(&self) -> Value {

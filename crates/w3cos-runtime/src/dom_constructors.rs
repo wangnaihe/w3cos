@@ -540,16 +540,19 @@ fn build_constructors() -> HashMap<String, Value> {
         "cloneNode",
         Value::function(|receiver, args| crate::jsdom::node_prototype_clone_node(receiver, args)),
     );
+    crate::jsdom::remember_builtin_node_method("cloneNode", node.get_property("cloneNode"));
     let insert_before = Value::function(|receiver, args| {
         crate::jsdom::node_prototype_insert_before(receiver, args)
     });
     insert_before.set_property("length", Value::Number(2.0));
-    node.set_property("insertBefore", insert_before);
+    node.set_property("insertBefore", insert_before.clone());
+    crate::jsdom::remember_builtin_node_method("insertBefore", insert_before);
     let replace_child = Value::function(|receiver, args| {
         crate::jsdom::node_prototype_replace_child(receiver, args)
     });
     replace_child.set_property("length", Value::Number(2.0));
-    node.set_property("replaceChild", replace_child);
+    node.set_property("replaceChild", replace_child.clone());
+    crate::jsdom::remember_builtin_node_method("replaceChild", replace_child);
     let contains =
         Value::function(|receiver, args| crate::jsdom::node_prototype_contains(receiver, args));
     contains.set_property("length", Value::Number(1.0));

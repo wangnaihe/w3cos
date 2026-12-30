@@ -275,6 +275,41 @@ pub(crate) fn string_specializable_params(function: &Function) -> Vec<u32> {
         .collect()
 }
 
+/// Non-string parameters that stay unboxed Numbers in a `__str` entry.
+///
+/// A scanner such as `fold(sum, text)` keeps `text` as a String and `sum` as a
+/// Number. The String entry may assume those numeric companions only when
+/// every store to them is a Number under that mixed assumption.
+pub(crate) fn numeric_companion_params(function: &Function, string_ids: &HashSet<u32>) -> Vec<u32> {
+    if function.is_async
+        || function.is_generator
+        || function.arguments_binding.is_some()
+        || function.rest_parameter.is_some()
+    {
+        return Vec::new();
+    }
+    let candidates = function
+        .parameters
+        .iter()
+        .map(|binding| binding.0)
+        .filter(|id| !string_ids.contains(id))
+        .collect::<HashSet<_>>();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    with_string_params(function, string_ids, || {
+        // aot-port seeds numeric parameters through `analyze_function_seeded`
+        // instead of main's assumed-Number thread local.
+        let numeric = numeric_local_bindings(function, string_ids, &HashMap::new(), &candidates);
+        function
+            .parameters
+            .iter()
+            .map(|binding| binding.0)
+            .filter(|id| candidates.contains(id) && numeric.contains(id))
+            .collect()
+    })
+}
+
 fn is_shared_number(id: u32) -> bool {
     SHARED_NUMBERS.with(|numbers| numbers.borrow().contains(&id))
 }
@@ -559,7 +594,7 @@ thread_local! {
         std::cell::RefCell::new(HashMap::new());
     /// Boxed direct callee binding -> (string-entry name, parameter indexes
     /// the String-parameter entry assumes are primitive strings).
-    static DIRECT_STRING_CALLEES: std::cell::RefCell<HashMap<u32, (String, Vec<usize>)>> =
+    static DIRECT_STRING_CALLEES: std::cell::RefCell<HashMap<u32, (String, Vec<usize>, Vec<usize>)>> =
         std::cell::RefCell::new(HashMap::new());
 }
 
@@ -623,11 +658,13 @@ pub(crate) fn direct_boxed_entry_for(target: &str) -> bool {
 /// Installs String-parameter direct entries for the module being emitted
 /// (binding -> entry name and specialized parameter indexes). Must be called
 /// while the matching install_direct_callees guard is alive.
-pub(crate) fn install_direct_string_callees(strings: HashMap<u32, (String, Vec<usize>)>) {
+pub(crate) fn install_direct_string_callees(
+    strings: HashMap<u32, (String, Vec<usize>, Vec<usize>)>,
+) {
     DIRECT_STRING_CALLEES.with(|installed| *installed.borrow_mut() = strings);
 }
 
-fn direct_string_callee(binding: u32) -> Option<(String, Vec<usize>)> {
+fn direct_string_callee(binding: u32) -> Option<(String, Vec<usize>, Vec<usize>)> {
     DIRECT_STRING_CALLEES.with(|callees| callees.borrow().get(&binding).cloned())
 }
 
@@ -1991,6 +2028,9 @@ fn apply_register_def(
             let both_number = class_of(classes, *lhs) == RegClass::Number
                 && class_of(classes, *rhs) == RegClass::Number;
             let class = match operator {
+                // Keep the result unboxed only when both operands are already
+                // Numbers. BigInt arithmetic and bitwise ops return BigInt, so
+                // an untyped operand must stay boxed.
                 BinaryOperator::Subtract
                 | BinaryOperator::Multiply
                 | BinaryOperator::Divide
@@ -3897,6 +3937,15 @@ fn emit_sync_variant(
                 continue;
             }
         }
+        // Numeric companion parameters of a `__str` entry: the direct call
+        // site proved the argument is a Number, so keep it unboxed.
+        if let Some(slot) = num_binding_slot(plan, binding.0) {
+            typed_parameter_stores.push_str(&format!(
+                "    __w3cos_frame.num_bindings[{slot}] = w3cos_core::aot_slots::arg_number(__args, {index});
+"
+            ));
+            continue;
+        }
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
@@ -4079,7 +4128,12 @@ fn generate_sync_function_with_factories(
             None
         } else {
             let assumed = params.iter().copied().collect::<HashSet<_>>();
-            let string_plan = with_string_params(function, &assumed, || analyze_function(function));
+            let companions = numeric_companion_params(function, &assumed)
+                .into_iter()
+                .collect::<HashSet<_>>();
+            let string_plan = with_string_params(function, &assumed, || {
+                analyze_function_seeded(function, &companions)
+            });
             let string_type = format!("{type_name}Str");
             let variant = emit_sync_variant(
                 function,
@@ -9150,11 +9204,12 @@ fn emit_instruction(
                 DirectCallTarget::Boxed(target) => {
                     let string_entry = direct_callee_binding(function, *callee)
                         .and_then(direct_string_callee)
-                        .filter(|(_, indexes)| {
+                        .filter(|(_, indexes, numbers)| {
                             !indexes.is_empty()
                                 && indexes.iter().all(|index| *index < arguments.len())
+                                && numbers.iter().all(|index| *index < arguments.len())
                         });
-                    if let Some((string_target, indexes)) = string_entry {
+                    if let Some((string_target, indexes, numbers)) = string_entry {
                         // Every specialized index is present (boxed direct
                         // calls pass exactly the declared arity). Use the
                         // String-parameter entry only when each of those
@@ -9162,6 +9217,11 @@ fn emit_instruction(
                         let checks = indexes
                             .iter()
                             .map(|index| format!("__w3cos_sarg_{index}.as_js_string().is_some()"))
+                            .chain(
+                                numbers.iter().map(|index| {
+                                    format!("__w3cos_sarg_{index}.as_number().is_some()")
+                                }),
+                            )
                             .collect::<Vec<_>>()
                             .join(" && ");
                         let binds = arguments
@@ -9608,7 +9668,11 @@ fn emit_binary_operator(
             };
             write_f64(plan, dst, &format!("{left} {op} {right}"))
         }
-        BinaryOperator::Remainder if both => write_f64(plan, dst, &format!("{left} % {right}")),
+        BinaryOperator::Remainder if both => write_f64(
+            plan,
+            dst,
+            &format!("w3cos_core::intrinsics::remainder_number({left}, {right})"),
+        ),
         BinaryOperator::Exponentiate if both => {
             write_f64(plan, dst, &format!("{left}.powf({right})"))
         }

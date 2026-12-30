@@ -114,7 +114,7 @@ These are capabilities the **platform** must implement. They are not VS Code-spe
 | Standard | API | Replaces | Current Status | Priority |
 |----------|-----|----------|----------------|----------|
 | Fetch API | fetch(), Request, Response, Headers | Node.js http/https | Done (fetch + fetch_async; Request/Headers as classes pending) | P0 |
-| File System Access | showOpenFilePicker, FileSystemFileHandle, read/write | Node.js fs | Partial (file/dir handles exist; picker via w3cos.dialog; w3cos.fs path API done) | P0 |
+| File System Access | showOpenFilePicker, FileSystemFileHandle, read/write | Node.js fs | Partial (desktop GUI pickers via `host-file-picker`; OPFS/handles and w3cos.fs path API done; cross-process observation pending) | P0 |
 | Web Workers | new Worker(), postMessage, SharedWorker | Node.js worker_threads | Done (Rust-closure workers + SharedWorker ports) | P1 |
 | WebSocket | new WebSocket(), onmessage, send | Node.js ws / net | Done (tungstenite RFC 6455) | P1 |
 | Storage | localStorage, sessionStorage | Electron Store | Done localStorage (JSON persistence); sessionStorage: None | P1 |

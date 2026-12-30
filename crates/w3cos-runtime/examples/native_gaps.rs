@@ -11,13 +11,27 @@
 //! open), a system-tray adapter (or an honest `NotSupportedError` when the
 //! session has no status watcher), display capture, Web Serial (permission
 //! or adapter rejection, then `NotFoundError` for a filter that matches
-//! nothing), a TCP echo, a WebNN add, and Gamepad enumeration through the
+//! nothing), Web MIDI (`midi` grant then truthful empty or real port maps),
+//! desktop `speechSynthesis` (or empty voices / `synthesis-unavailable`),
+//! EyeDropper host injection (native pointer grab is skipped so this demo
+//! never waits for a click),
+//! Badging host injection (native dock/taskbar updates are skipped so this
+//! demo never requires a desktop session),
+//! Media Session host injection (native media-center publication is skipped
+//! so this demo never requires a desktop session),
+//! Web Share (`NotAllowedError` without activation; host injection; never a
+//! fabricated success),
+//! Compute Pressure live CPU telemetry (or the host-injection path when
+//! this platform has no `/proc` / host_statistics / GetSystemTimes source),
+//! Network Information live connection type (or the static snapshot when
+//! this platform has no `/sys/class/net` / getifaddrs / GetIfEntry source),
+//! a TCP echo, a WebNN add, and Gamepad enumeration through the
 //! desktop adapter (or the host snapshot path).
 //! Rasterizes with the CPU renderer.
 //!
 //! ```sh
 //! DISPLAY=:1 cargo +stable run -p w3cos-runtime --example native_gaps \
-//!   --no-default-features --features cpu-render,web-sensors,web-serial,web-geolocation,web-bluetooth,web-gamepad,web-media-advanced,web-device-access
+//!   --no-default-features --features cpu-render,web-sensors,web-serial,web-midi,web-geolocation,web-bluetooth,web-gamepad,web-media-advanced,web-device-access,host-speech-synthesis,host-web-share,host-media-session
 //! ```
 //!
 //! The HID and USB probes do not grant `hid` or `usb`, so `requestDevice`
@@ -71,6 +85,251 @@ fn await_value(promise: Value) -> Result<Value, String> {
         return Err(error);
     }
     ok.borrow().clone().ok_or_else(|| "unresolved".into())
+}
+
+fn web_share_probe() -> (String, bool) {
+    w3cos_runtime::web_share::reset();
+    let share = w3cos_runtime::web_share::share_value();
+    let payload = Value::object(HashMap::from([
+        ("title".into(), Value::string("W3COS")),
+        ("text".into(), Value::string("probe")),
+        ("url".into(), Value::string("https://example.test/share")),
+    ]));
+    let without = await_value(share.call(Value::Undefined, vec![payload.clone()]));
+    let without_text = match &without {
+        Ok(_) => "unexpected success".to_string(),
+        Err(err) => err.clone(),
+    };
+    w3cos_runtime::web_share_host::install_completed();
+    let _guard = w3cos_runtime::user_activation_web::begin_transient_activation();
+    let with_host = await_value(share.call(Value::Undefined, vec![payload]));
+    drop(_guard);
+    w3cos_runtime::web_share::reset();
+    w3cos_runtime::user_activation_web::reset();
+    let backend = w3cos_runtime::web_share_host::backend_name();
+    let with_text = match &with_host {
+        Ok(_) => "ok".to_string(),
+        Err(err) => err.clone(),
+    };
+    (
+        format!("{backend} {without_text}/{with_text}"),
+        without_text == "NotAllowedError" && with_text == "ok",
+    )
+}
+
+fn speech_synthesis_probe() -> (String, bool) {
+    let synthesis = w3cos_runtime::speech_synthesis_web::speech_synthesis_value();
+    let voices = synthesis.call_method("getVoices", vec![]);
+    let count = voices.get_property("length").to_u32();
+    let backend = w3cos_runtime::speech_synthesis_host::backend_name();
+    if count == 0 {
+        let utterance = w3cos_core::class::construct(
+            &w3cos_runtime::speech_synthesis_web::speech_synthesis_utterance_class(),
+            vec![Value::string("probe")],
+        );
+        let error = Rc::new(RefCell::new(String::new()));
+        let error_for_listener = Rc::clone(&error);
+        utterance.set_property(
+            "onerror",
+            Value::function(move |_, args| {
+                *error_for_listener.borrow_mut() = args
+                    .first()
+                    .map(|event| event.get_property("error").to_js_string())
+                    .unwrap_or_default();
+                Value::Undefined
+            }),
+        );
+        synthesis.call_method("speak", vec![utterance]);
+        jsdom::drain_microtasks();
+        let code = error.borrow().clone();
+        return (
+            format!("{backend} voices 0 {code}"),
+            code == "synthesis-unavailable",
+        );
+    }
+    (
+        format!(
+            "{backend} voices {count} {}",
+            voices.get_property("0").get_property("name").to_js_string()
+        ),
+        true,
+    )
+}
+
+fn badging_probe() -> (String, bool) {
+    w3cos_runtime::badging_host::reset();
+    w3cos_runtime::badging_web::reset_state();
+    w3cos_runtime::badging_host::install_applied();
+    let set_ok = await_value(
+        w3cos_runtime::badging_web::set_app_badge_value()
+            .call(Value::Undefined, vec![Value::Number(6.0)]),
+    )
+    .is_ok();
+    let current = w3cos_runtime::badging_web::current_badge();
+    let clear_ok = await_value(
+        w3cos_runtime::badging_web::clear_app_badge_value().call(Value::Undefined, vec![]),
+    )
+    .is_ok();
+    w3cos_runtime::badging_host::install_unavailable("host badge was not applied");
+    let denied = await_value(
+        w3cos_runtime::badging_web::set_app_badge_value()
+            .call(Value::Undefined, vec![Value::Number(1.0)]),
+    );
+    w3cos_runtime::badging_host::reset();
+    w3cos_runtime::badging_web::reset_state();
+    let backend = w3cos_runtime::badging_host::backend_name();
+    let denied_name = denied.as_ref().err().cloned();
+    let ok = set_ok
+        && clear_ok
+        && current == Some(w3cos_runtime::badging_web::Badge::Number(6))
+        && denied_name.as_deref() == Some("NotSupportedError");
+    (
+        format!(
+            "{backend} {} / {}",
+            if set_ok && clear_ok {
+                "applied"
+            } else {
+                "failed"
+            },
+            denied_name.unwrap_or_else(|| "no-reject".into())
+        ),
+        ok,
+    )
+}
+
+fn media_session_probe() -> (String, bool) {
+    w3cos_runtime::media_session_web::reset();
+    w3cos_runtime::media_session_host::install_applied();
+    let metadata = w3cos_core::class::construct(
+        &w3cos_runtime::media_session_web::media_metadata_class(),
+        vec![Value::object(HashMap::from([
+            ("title".into(), Value::string("Aligned")),
+            ("artist".into(), Value::string("W3COS")),
+        ]))],
+    );
+    let session = w3cos_runtime::media_session_web::media_session_value();
+    session.set_property("metadata", metadata);
+    session.set_property("playbackState", Value::string("playing"));
+    let published = w3cos_runtime::media_session_host::recorded()
+        .last()
+        .is_some_and(|snapshot| {
+            snapshot.title == "Aligned" && snapshot.playback_state == "playing"
+        });
+    w3cos_runtime::media_session_host::install_unavailable("host media center was not published");
+    session.set_property("playbackState", Value::string("paused"));
+    let unpublished = w3cos_runtime::media_session_host::recorded()
+        .last()
+        .is_some_and(|snapshot| snapshot.playback_state == "playing");
+    w3cos_runtime::media_session_web::reset();
+    let backend = w3cos_runtime::media_session_host::backend_name();
+    (
+        format!(
+            "{backend} {}",
+            if published && unpublished {
+                "applied"
+            } else {
+                "failed"
+            }
+        ),
+        published && unpublished,
+    )
+}
+
+fn eyedropper_probe() -> (String, bool) {
+    w3cos_runtime::user_mediated_web::reset_realm();
+    w3cos_runtime::eyedropper_host::set_eyedropper_color(Some("#Cc33AA"));
+    let dropper = w3cos_core::class::construct(
+        &w3cos_runtime::user_mediated_web::eye_dropper_class(),
+        vec![],
+    );
+    let picked = await_value(dropper.call_method("open", vec![]));
+    w3cos_runtime::eyedropper_host::set_eyedropper_aborted(true);
+    let cancelled = await_value(dropper.call_method("open", vec![]));
+    w3cos_runtime::eyedropper_host::reset();
+    w3cos_runtime::user_mediated_web::reset_realm();
+    let backend = w3cos_runtime::eyedropper_host::backend_name();
+    let picked_hex = picked
+        .as_ref()
+        .ok()
+        .map(|value| value.get_property("sRGBHex").to_js_string());
+    let cancel_name = cancelled.as_ref().err().cloned();
+    let ok =
+        picked_hex.as_deref() == Some("#cc33aa") && cancel_name.as_deref() == Some("AbortError");
+    (
+        format!(
+            "{backend} {} / {}",
+            picked_hex.unwrap_or_else(|| picked.err().unwrap_or_else(|| "unresolved".into())),
+            cancel_name.unwrap_or_else(|| "no-abort".into())
+        ),
+        ok,
+    )
+}
+
+fn network_information_probe() -> (String, bool) {
+    w3cos_runtime::network_information_web::reset_realm();
+    let connection = w3cos_runtime::network_information_web::network_information_value();
+    for _ in 0..20 {
+        jsdom::drain_microtasks();
+        let kind = connection.get_property("type").to_js_string();
+        if kind != "unknown" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let backend = w3cos_runtime::network_information_web::platform_backend_name();
+    let kind = connection.get_property("type").to_js_string();
+    let downlink_max = connection.get_property("downlinkMax").to_number();
+    w3cos_runtime::network_information_web::reset_realm();
+    let valid = matches!(
+        kind.as_str(),
+        "bluetooth" | "cellular" | "ethernet" | "none" | "wifi" | "wimax" | "other" | "unknown"
+    );
+    let max = if downlink_max.is_infinite() {
+        "inf".to_string()
+    } else {
+        downlink_max.to_string()
+    };
+    (format!("{backend} {kind} max {max}"), valid)
+}
+
+fn pressure_probe() -> (String, bool) {
+    let states = Rc::new(RefCell::new(Vec::new()));
+    let states_for_callback = Rc::clone(&states);
+    let observer = w3cos_core::class::construct(
+        &w3cos_runtime::pressure_web::pressure_observer_class(),
+        vec![
+            Value::function(move |_, args| {
+                let record = args[0].get_property("0");
+                states_for_callback
+                    .borrow_mut()
+                    .push(record.get_property("state").to_js_string());
+                Value::Undefined
+            }),
+            Value::object(HashMap::from([(
+                "sampleInterval".into(),
+                Value::Number(1_000.0),
+            )])),
+        ],
+    );
+    let _ = await_value(observer.call_method("observe", vec![Value::string("cpu")]));
+    for _ in 0..20 {
+        jsdom::drain_microtasks();
+        if !states.borrow().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    observer.call_method("disconnect", vec![]);
+    w3cos_runtime::pressure_web::reset_realm();
+    let backend = w3cos_runtime::pressure_web::platform_backend_name();
+    match states.borrow().first() {
+        Some(state) if matches!(state.as_str(), "nominal" | "fair" | "serious" | "critical") => {
+            (format!("{backend} {state}"), true)
+        }
+        Some(state) => (format!("{backend} {state}"), false),
+        None if backend == "unavailable" => ("unavailable".into(), true),
+        None => (format!("{backend} no sample"), true),
+    }
 }
 
 fn gamepad_probe() -> (String, bool) {
@@ -464,6 +723,9 @@ fn main() {
     let serial_before = await_value(
         w3cos_runtime::device_access_web::serial_value().call_method("requestPort", vec![]),
     );
+    let midi_before = await_value(
+        w3cos_runtime::midi_web::request_midi_access_value().call(Value::Undefined, vec![]),
+    );
 
     let denied = await_value(namespace.get_property("process").call_method(
         "exec",
@@ -484,6 +746,7 @@ fn main() {
         "webnn",
         "w3cos-keyring",
         "serial",
+        "midi",
     ] {
         capability_gate::grant(name);
     }
@@ -558,6 +821,9 @@ fn main() {
             )]))],
         ),
     );
+    let midi_after = await_value(
+        w3cos_runtime::midi_web::request_midi_access_value().call(Value::Undefined, vec![]),
+    );
     let capture = await_value(
         namespace
             .get_property("agent")
@@ -567,6 +833,10 @@ fn main() {
     let webnn = webnn_add();
     let hid = device_probe("hid");
     let usb = device_probe("usb");
+    let pressure = pressure_probe();
+    let netinfo = network_information_probe();
+    let eyedropper = eyedropper_probe();
+    let badging = badging_probe();
 
     dom::set_style_property(dom::body_id(), "margin", "0");
     dom::set_style_property(dom::body_id(), "background", "#101418");
@@ -621,6 +891,8 @@ fn main() {
         Err(err) => err != "NotAllowedError",
     };
     row("battery", &battery_text, battery_ok);
+    row("cpu pressure", &pressure.0, pressure.1);
+    row("netinfo", &netinfo.0, netinfo.1);
     let shortcut_text = format!("hits {}", hits.borrow());
     row("shortcut", &shortcut_text, *hits.borrow() == 1);
     let tray_text = match &tray {
@@ -671,6 +943,29 @@ fn main() {
             "NotAllowedError" | "NotFoundError"
         ) && serial_after_text == "NotFoundError",
     );
+    let midi_before_text = match &midi_before {
+        Ok(_) => "unexpected success".to_string(),
+        Err(err) => err.clone(),
+    };
+    let midi_after_text = match &midi_after {
+        Ok(access) => format!(
+            "in {} out {}",
+            access
+                .get_property("inputs")
+                .get_property("size")
+                .to_number(),
+            access
+                .get_property("outputs")
+                .get_property("size")
+                .to_number()
+        ),
+        Err(err) => err.clone(),
+    };
+    row(
+        "midi",
+        &format!("{midi_before_text} / {midi_after_text}"),
+        midi_before_text == "NotAllowedError" && midi_after.is_ok(),
+    );
     row(
         "tcp echo",
         &tcp.clone().unwrap_or_else(|err| err),
@@ -683,6 +978,14 @@ fn main() {
     );
     let (gamepad_text, gamepad_ok) = gamepad_probe();
     row("gamepad", &gamepad_text, gamepad_ok);
+    let (tts_text, tts_ok) = speech_synthesis_probe();
+    row("speechSynthesis", &tts_text, tts_ok);
+    row("EyeDropper", &eyedropper.0, eyedropper.1);
+    row("Badging", &badging.0, badging.1);
+    let (share_text, share_ok) = web_share_probe();
+    row("webShare", &share_text, share_ok);
+    let (media_session_text, media_session_ok) = media_session_probe();
+    row("mediaSession", &media_session_text, media_session_ok);
     row("hid", &hid.0, hid.1);
     row("usb", &usb.0, usb.1);
     let (sensor_text, sensor_ok) = sensor_probe();
@@ -694,7 +997,7 @@ fn main() {
     let (camera_text, camera_ok) = camera_probe();
     row("camera", &camera_text, camera_ok);
 
-    let frame = render_document_rgba_cpu(960, 1260).expect("cpu frame");
+    let frame = render_document_rgba_cpu(960, 1380).expect("cpu frame");
     let path = std::path::PathBuf::from("/opt/cursor/artifacts/native-gaps.png");
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
