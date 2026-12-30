@@ -63,6 +63,42 @@ fn video_controls_paint_state_tracks_boolean_attribute_without_inheriting() {
 }
 
 #[test]
+fn video_with_a_render_source_lowers_as_an_image_and_is_not_no_source() {
+    const MARKER: &str = "--w3cos-internal-video-controls";
+    fn image_src(tree: &w3cos_std::Component, id: u64) -> Option<&str> {
+        if matches!(tree.on_click, w3cos_std::EventAction::NativeHost { id: host, .. } if host == id)
+        {
+            return match &tree.kind {
+                ComponentKind::Image { src } => Some(src.as_str()),
+                _ => None,
+            };
+        }
+        tree.children.iter().find_map(|child| image_src(child, id))
+    }
+    fn controls(tree: &w3cos_std::Component, id: u64) -> Option<&str> {
+        if matches!(tree.on_click, w3cos_std::EventAction::NativeHost { id: host, .. } if host == id)
+        {
+            return tree.style.custom_properties().as_ref()?.get(MARKER);
+        }
+        tree.children.iter().find_map(|child| controls(child, id))
+    }
+    let mut document = Document::new();
+    let video = document.create_element("video");
+    video.set_attribute(&mut document, "controls", "");
+    document.body().append_child(&mut document, video);
+    document.set_image_render_source(video.id, Some("w3cos-camera-preview:1"));
+    let tree = document.to_component_tree();
+    assert_eq!(
+        image_src(&tree, video.id.as_u32() as u64),
+        Some("w3cos-camera-preview:1")
+    );
+    assert_eq!(
+        controls(&tree, video.id.as_u32() as u64),
+        Some("source-pending")
+    );
+}
+
+#[test]
 fn html_control_auto_appearance_yields_to_author_decoration() {
     for (tag, part) in [("input", "textfield"), ("button", "button")] {
         for (property, value, expected) in [

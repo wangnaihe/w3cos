@@ -11243,6 +11243,42 @@ fn element_computed_get(node: u32, key: &str) -> Value {
         "getVideoPlaybackQuality" if dom::tag_name(node) == "video" => {
             func(|_, _| crate::text_tracks_web::playback_quality_value())
         }
+        "srcObject" if matches!(dom::tag_name(node).as_str(), "audio" | "video") => {
+            get_expando(node, "srcObject").unwrap_or(Value::Null)
+        }
+        "videoWidth" if dom::tag_name(node) == "video" => Value::Number(f64::from(
+            crate::media_devices_web::element_video_size(node).0,
+        )),
+        "videoHeight" if dom::tag_name(node) == "video" => Value::Number(f64::from(
+            crate::media_devices_web::element_video_size(node).1,
+        )),
+        "readyState" if matches!(dom::tag_name(node).as_str(), "audio" | "video") => {
+            if crate::media_devices_web::element_has_live_preview(node) {
+                let (width, height) = crate::media_devices_web::element_video_size(node);
+                if width > 0 && height > 0 {
+                    Value::Number(4.0)
+                } else {
+                    Value::Number(1.0)
+                }
+            } else {
+                get_expando(node, "readyState").unwrap_or(Value::Number(0.0))
+            }
+        }
+        "paused" if matches!(dom::tag_name(node).as_str(), "audio" | "video") => {
+            get_expando(node, "paused").unwrap_or_else(|| {
+                Value::Bool(!crate::media_devices_web::element_has_live_preview(node))
+            })
+        }
+        "play" if matches!(dom::tag_name(node).as_str(), "audio" | "video") => func(move |_, _| {
+            if crate::media_devices_web::element_has_live_preview(node) {
+                set_expando(node, "paused", Value::Bool(false));
+                return w3cos_core::promise::resolve(vec![Value::Undefined]);
+            }
+            w3cos_core::promise::reject(vec![w3cos_core::web::dom_exception_instance(
+                "HTMLMediaElement.play() requires a live camera MediaStream srcObject",
+                "NotSupportedError",
+            )])
+        }),
         "attachInternals" if dom::node_type(node) == 1 => func(move |_, _| {
             if !dom::tag_name(node).contains('-') {
                 w3cos_core::throw_value(w3cos_core::web::dom_exception_instance(
@@ -13284,6 +13320,20 @@ fn element_computed_set(node: u32, key: &str, value: Value) -> bool {
                     ctx.borrow_mut().resize(w, h);
                 }
             });
+        }
+        "srcObject" if matches!(dom::tag_name(node).as_str(), "audio" | "video") => {
+            if let Err(error) = crate::media_devices_web::attach_element_stream(node, &value) {
+                w3cos_core::throw_value(error);
+            }
+            set_expando(
+                node,
+                "srcObject",
+                if value.is_null() || value.is_undefined() {
+                    Value::Null
+                } else {
+                    value
+                },
+            );
         }
         // Everything else becomes a JS expando (stored bridge-side; the proxy
         // target handed to the set trap is only a snapshot, so we cannot
@@ -23888,6 +23938,8 @@ pub fn drain_microtasks() -> usize {
         ran += crate::gamepad_web::poll();
         ran += crate::serial_web::poll_serial_io();
         ran += crate::midi_web::poll_midi();
+        ran += crate::media_devices_web::poll_media_devices();
+        ran += crate::media_recording_web::poll_recorders();
         ran += crate::device_access_web::poll_device_events();
         ran += crate::sensors_web::poll_platform_samples();
         ran += crate::pressure_web::poll_platform_samples();
