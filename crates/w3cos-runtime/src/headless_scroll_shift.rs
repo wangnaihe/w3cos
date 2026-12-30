@@ -86,8 +86,175 @@ pub(super) fn next_artifact_id() -> u64 {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static CHECKSUM_MODE_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+/// `W3COS_SCROLL_REGION_CHECKSUM=0|1|verify` (default `1`).
+pub(super) fn checksum_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(m) = CHECKSUM_MODE_OVERRIDE.with(Cell::get) {
+        return m;
+    }
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("W3COS_SCROLL_REGION_CHECKSUM")
+            .ok()
+            .as_deref()
+        {
+            Some("0" | "false") => 0,
+            Some("verify") => 2,
+            _ => 1,
+        }
+    })
+}
+
+/// Weighted byte sum over `rgba[start..end]` using absolute byte-index weights
+/// `(i % 251) + 1`, matching `frame_byte_checksum`.
+fn weighted_byte_sum(rgba: &[u8], start: usize, end: usize) -> u64 {
+    let mut sum = 0u64;
+    let mut index = start;
+    while index < end {
+        let factor0 = (index % 251) + 1;
+        let run = (252 - factor0).min(end - index);
+        let slice = &rgba[index..index + run];
+        let mut factor = factor0 as u64;
+        let mut offset = 0usize;
+        while offset + 4 <= slice.len() {
+            let factor1 = factor + 1;
+            let factor2 = factor + 2;
+            let factor3 = factor + 3;
+            sum = sum
+                .wrapping_add(u64::from(slice[offset]).wrapping_mul(factor))
+                .wrapping_add(u64::from(slice[offset + 1]).wrapping_mul(factor1))
+                .wrapping_add(u64::from(slice[offset + 2]).wrapping_mul(factor2))
+                .wrapping_add(u64::from(slice[offset + 3]).wrapping_mul(factor3));
+            factor += 4;
+            offset += 4;
+        }
+        while offset < slice.len() {
+            sum = sum.wrapping_add(u64::from(slice[offset]).wrapping_mul(factor));
+            factor += 1;
+            offset += 1;
+        }
+        index += run;
+    }
+    sum
+}
+
+struct ScrollRegionChecksumCache {
+    width: usize,
+    height: usize,
+    b0: usize,
+    b1: usize,
+    mid_sums: Vec<u64>,
+    total: u64,
+}
+
+impl ScrollRegionChecksumCache {
+    fn build(rgba: &[u8], width: usize, height: usize, x0: usize, x1: usize) -> Self {
+        let row_bytes = width * 4;
+        let b0 = x0 * 4;
+        let b1 = x1 * 4;
+        let mut total = rgba.len() as u64;
+        let mut mid_sums = vec![0u64; height];
+        for (y, mid_slot) in mid_sums.iter_mut().enumerate() {
+            let row_start = y * row_bytes;
+            let left = weighted_byte_sum(rgba, row_start, row_start + b0);
+            let mid = weighted_byte_sum(rgba, row_start + b0, row_start + b1);
+            let right = weighted_byte_sum(rgba, row_start + b1, row_start + row_bytes);
+            *mid_slot = mid;
+            total = total
+                .wrapping_add(left)
+                .wrapping_add(mid)
+                .wrapping_add(right);
+        }
+        Self {
+            width,
+            height,
+            b0,
+            b1,
+            mid_sums,
+            total,
+        }
+    }
+
+    fn update_region(&mut self, rgba: &[u8], y0: usize, y1: usize) -> u64 {
+        let row_bytes = self.width * 4;
+        let b0 = self.b0;
+        let b1 = self.b1;
+        for y in y0..y1 {
+            let row_start = y * row_bytes;
+            let new_mid = weighted_byte_sum(rgba, row_start + b0, row_start + b1);
+            let old_mid = self.mid_sums[y];
+            self.total = self.total.wrapping_sub(old_mid).wrapping_add(new_mid);
+            self.mid_sums[y] = new_mid;
+        }
+        self.total
+    }
+}
+
+thread_local! {
+    static REGION_CHECKSUM: RefCell<Option<ScrollRegionChecksumCache>> = const { RefCell::new(None) };
+    static CHECKSUM_VERIFY_STATS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+pub(super) fn clear_checksum_cache() {
+    REGION_CHECKSUM.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn compute_scroll_region_checksum(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    region: (usize, usize, usize, usize),
+) -> u64 {
+    let ck_mode = checksum_mode();
+    if ck_mode == 0 {
+        clear_checksum_cache();
+        return frame_byte_checksum(rgba);
+    }
+    let (x0, y0, x1, y1) = region;
+    let b0 = x0 * 4;
+    let b1 = x1 * 4;
+    let cached = REGION_CHECKSUM.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.as_mut() {
+            Some(cache)
+                if cache.width == width
+                    && cache.height == height
+                    && cache.b0 == b0
+                    && cache.b1 == b1 =>
+            {
+                cache.update_region(rgba, y0, y1)
+            }
+            _ => {
+                let cache = ScrollRegionChecksumCache::build(rgba, width, height, x0, x1);
+                let total = cache.total;
+                *slot = Some(cache);
+                total
+            }
+        }
+    });
+    if ck_mode == 2 {
+        let full = frame_byte_checksum(rgba);
+        let mismatch = u64::from(cached != full);
+        CHECKSUM_VERIFY_STATS.with(|s| {
+            let (checked, mismatches) = s.get();
+            s.set((checked + 1, mismatches + mismatch));
+        });
+        eprintln!(
+            "[scroll-region-checksum-verify] region=({x0},{y0},{x1},{y1}) mismatch={mismatch}"
+        );
+        return full;
+    }
+    cached
+}
+
 pub(super) fn clear() {
     SNAPSHOT.with(|slot| *slot.borrow_mut() = None);
+    clear_checksum_cache();
 }
 
 pub(super) fn record_snapshot(
@@ -98,6 +265,7 @@ pub(super) fn record_snapshot(
     viewport_scroll: (f32, f32),
     scroller_offsets: Vec<(usize, f32, f32)>,
 ) {
+    clear_checksum_cache();
     SNAPSHOT.with(|slot| {
         *slot.borrow_mut() = Some(ScrollShiftSnapshot {
             width,
@@ -467,7 +635,7 @@ pub(super) fn try_render(
         })
     });
 
-    let Some(_region) = shifted_region else {
+    let Some(region) = shifted_region else {
         SHIFT_STATS.with(|s| {
             let (hits, fallbacks) = s.get();
             s.set((hits, fallbacks + 1));
@@ -505,6 +673,7 @@ pub(super) fn try_render(
                 "[headless-scroll-shift-verify] delta_y={delta_y} clip=({},{},{},{}) differing_pixels={differing_pixels}",
                 clip_rect.x, clip_rect.y, clip_rect.width, clip_rect.height
             );
+            clear_checksum_cache();
             LAST_FRAME_CHECKSUM.with(|cell| cell.set(frame_byte_checksum(full)));
             LAST_FRAME_CHECKSUM_FRESH.with(|cell| cell.set(true));
         });
@@ -512,7 +681,13 @@ pub(super) fn try_render(
         CPU_PIXMAP.with(|slot| {
             let slot = slot.borrow();
             let pixmap = slot.as_ref().expect("cpu pixmap");
-            LAST_FRAME_CHECKSUM.with(|cell| cell.set(frame_byte_checksum(pixmap.data())));
+            let checksum = compute_scroll_region_checksum(
+                pixmap.data(),
+                width as usize,
+                height as usize,
+                region,
+            );
+            LAST_FRAME_CHECKSUM.with(|cell| cell.set(checksum));
             LAST_FRAME_CHECKSUM_FRESH.with(|cell| cell.set(true));
         });
     }
@@ -894,5 +1069,54 @@ mod tests {
         // Non-integer delta rejected by is_integer_px.
         assert!(!is_integer_px(12.5));
         assert!(is_integer_px(120.0));
+    }
+
+    #[test]
+    fn region_checksum_matches_full_frame_checksum_across_updates() {
+        let width = 1024usize;
+        let height = 768usize;
+        let mut rgba = vec![0u8; width * height * 4];
+        for (i, b) in rgba.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31) ^ (i >> 5)) & 0xff) as u8;
+        }
+        let region = (0usize, 0usize, 420usize, 360usize);
+        let mut cache = ScrollRegionChecksumCache::build(&rgba, width, height, region.0, region.2);
+        assert_eq!(cache.total, frame_byte_checksum(&rgba));
+
+        for step in 1u8..=5 {
+            for y in region.1..region.3 {
+                let row_start = y * width * 4;
+                for x in region.0..region.2 {
+                    let off = row_start + x * 4;
+                    rgba[off] = rgba[off].wrapping_add(step.wrapping_mul(7));
+                    rgba[off + 1] = rgba[off + 1].wrapping_add(step.wrapping_mul(13));
+                    rgba[off + 2] = rgba[off + 2].wrapping_add(step.wrapping_mul(19));
+                    rgba[off + 3] = 255;
+                }
+            }
+            let inc = cache.update_region(&rgba, region.1, region.3);
+            let full = frame_byte_checksum(&rgba);
+            assert_eq!(
+                inc, full,
+                "step {step} incremental checksum must equal full checksum"
+            );
+        }
+
+        let region2 = (64usize, 40usize, 300usize, 220usize);
+        let mut cache2 =
+            ScrollRegionChecksumCache::build(&rgba, width, height, region2.0, region2.2);
+        assert_eq!(cache2.total, frame_byte_checksum(&rgba));
+        for y in region2.1..region2.3 {
+            let row_start = y * width * 4;
+            for x in region2.0..region2.2 {
+                let off = row_start + x * 4;
+                rgba[off] ^= 0x5a;
+                rgba[off + 2] ^= 0xa5;
+            }
+        }
+        assert_eq!(
+            cache2.update_region(&rgba, region2.1, region2.3),
+            frame_byte_checksum(&rgba)
+        );
     }
 }

@@ -3427,6 +3427,7 @@ fn cpu_pixmap_bytes(
         let pixmap = slot.as_mut().expect("cpu pixmap");
         // Any full CPU raster (including retained scroll reuse) replaces the
         // pixels described by the streaming snapshot.
+        headless_scroll_shift::clear_checksum_cache();
         if headless_stream::mode() != 0 {
             headless_stream::clear();
         }
