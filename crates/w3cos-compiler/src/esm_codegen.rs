@@ -3818,6 +3818,7 @@ mod tests {
         assert!(!manifest.contains("host-media-session"));
         assert!(!manifest.contains("host-tray"));
         assert!(!manifest.contains("host-keyring"));
+        assert!(!manifest.contains("webnn-extended"));
     }
 
     #[test]
