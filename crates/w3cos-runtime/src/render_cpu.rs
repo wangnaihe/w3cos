@@ -228,7 +228,11 @@ mod rect_fast {
         let src = source_color(color);
         let opaque = color.a == 255;
         let stride = pixmap.width() as usize;
-        let mask_data = clip_mask.map(|m| m.data());
+        let mask_data = if super::DAMAGE_CLIP_BOUNDS.with(|r| r.get()).is_some() {
+            None
+        } else {
+            clip_mask.map(|m| m.data())
+        };
         let data = pixmap.data_mut();
 
         if use_path {
@@ -236,13 +240,19 @@ mod rect_fast {
             if sr <= sl || sb <= st {
                 return true;
             }
-            let x0 = (sl >> 2).max(0);
-            let x1 = ((sr + 3) >> 2).min(w);
+            let mut x0 = (sl >> 2).max(0);
+            let mut x1 = ((sr + 3) >> 2).min(w);
             let mut y0 = (st >> 2).max(0);
             let mut y1 = ((sb + 3) >> 2).min(h);
             if let Some((band_top, band_bottom)) = super::STREAM_DAMAGE_ROWS.with(|r| r.get()) {
                 y0 = y0.max(band_top);
                 y1 = y1.min(band_bottom);
+            }
+            if let Some((dx0, dy0, dx1, dy1)) = super::DAMAGE_CLIP_BOUNDS.with(|r| r.get()) {
+                x0 = x0.max(dx0);
+                x1 = x1.min(dx1);
+                y0 = y0.max(dy0);
+                y1 = y1.min(dy1);
             }
             if x1 <= x0 || y1 <= y0 {
                 return true;
@@ -322,13 +332,17 @@ mod rect_fast {
         let one_col = (l >> 8) == ((r - 1) >> 8);
         let xl = l >> 8;
         let xr = r >> 8;
-        let x0 = xl.max(0);
-        let x1 = (if one_col {
+        let mut x0 = xl.max(0);
+        let mut x1 = (if one_col {
             xl + 1
         } else {
             xr + i32::from(r & 0xFF != 0)
         })
         .min(w);
+        if let Some((dx0, _, dx1, _)) = super::DAMAGE_CLIP_BOUNDS.with(|r| r.get()) {
+            x0 = x0.max(dx0);
+            x1 = x1.min(dx1);
+        }
         if x1 <= x0 {
             return true;
         }
@@ -370,6 +384,10 @@ mod rect_fast {
         if let Some((band_top, band_bottom)) = super::STREAM_DAMAGE_ROWS.with(|r| r.get()) {
             y_start = y_start.max(band_top);
             y_end = y_end.min(band_bottom);
+        }
+        if let Some((_, dy0, _, dy1)) = super::DAMAGE_CLIP_BOUNDS.with(|r| r.get()) {
+            y_start = y_start.max(dy0);
+            y_end = y_end.min(dy1);
         }
         for y in y_start..y_end {
             let (row_alpha, middle) = if single_row {
@@ -620,6 +638,9 @@ thread_local! {
     /// Rows being repainted by render_stream_damage; None for normal paints.
     static STREAM_DAMAGE_ROWS: std::cell::Cell<Option<(i32, i32)>> =
         const { std::cell::Cell::new(None) };
+    /// Pixel bounds (x0, y0, x1, y1) being repainted by render_headless_scroll_shift.
+    static DAMAGE_CLIP_BOUNDS: std::cell::Cell<Option<(i32, i32, i32, i32)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Shift one scroll container and repaint a band with the original clip masks.
@@ -673,6 +694,67 @@ pub(crate) fn render_stream_damage(
         );
     }
     pixmap.data_mut()[range.clone()].copy_from_slice(&scratch.data()[range]);
+}
+
+/// Shift pixels inside clip_rect by delta_y and repaint only the newly
+/// exposed strip (including page_bg and any ancestors behind the scroller),
+/// leaving pixels outside clip_rect untouched.
+/// Returns the integer pixel bounds (x0, y0, x1, y1) of the modified scroller
+/// region, or None if the shift could not be performed.
+pub(crate) fn render_headless_scroll_shift(
+    pixmap: &mut Pixmap,
+    nodes: &[(usize, LayoutRect, &ComponentKind, &Style)],
+    font: &fontdue::Font,
+    scroll_info: &[Option<(f32, f32, LayoutRect)>],
+    clip_rect: LayoutRect,
+    delta_y: f32,
+    clip_masks: &mut ClipMaskCache,
+) -> Option<(usize, usize, usize, usize)> {
+    let strip = exposed_scroll_strip(clip_rect, delta_y)?;
+    let width = pixmap.width() as i32;
+    let height = pixmap.height() as i32;
+    let x0 = (clip_rect.x.floor() as i32).clamp(0, width) as usize;
+    let x1 = ((clip_rect.x + clip_rect.width).ceil() as i32).clamp(0, width) as usize;
+    let y0 = (clip_rect.y.floor() as i32).clamp(0, height) as usize;
+    let y1 = ((clip_rect.y + clip_rect.height).ceil() as i32).clamp(0, height) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    shift_scroll_raster(pixmap, clip_rect, delta_y)?;
+    let sx0 = (strip.x.floor() as i32).clamp(0, width) as usize;
+    let sx1 = ((strip.x + strip.width).ceil() as i32).clamp(0, width) as usize;
+    let sy0 = (strip.y.floor() as i32).clamp(0, height) as usize;
+    let sy1 = ((strip.y + strip.height).ceil() as i32).clamp(0, height) as usize;
+    let stride = pixmap.width() as usize * 4;
+    let bg = [11u8, 18, 32, 255];
+    let data = pixmap.data_mut();
+    for y in sy0..sy1 {
+        let row = &mut data[y * stride + sx0 * 4..y * stride + sx1 * 4];
+        for px in row.chunks_exact_mut(4) {
+            px.copy_from_slice(&bg);
+        }
+    }
+    struct ResetDamageBounds;
+    impl Drop for ResetDamageBounds {
+        fn drop(&mut self) {
+            DAMAGE_CLIP_BOUNDS.with(|b| b.set(None));
+        }
+    }
+    DAMAGE_CLIP_BOUNDS.with(|b| b.set(Some((sx0 as i32, sy0 as i32, sx1 as i32, sy1 as i32))));
+    let _reset = ResetDamageBounds;
+    paint_nodes(
+        pixmap,
+        nodes,
+        font,
+        scroll_info,
+        &HashMap::new(),
+        None,
+        None,
+        None,
+        Some(strip),
+        clip_masks,
+    );
+    Some((x0, y0, x1, y1))
 }
 
 /// Chromium-style scroll damage: move the retained raster and repaint only the
@@ -1026,7 +1108,7 @@ fn scroll_raster_copy_safe(style: &Style) -> bool {
         && (style.transform().scale_y - 1.0).abs() <= 0.001
 }
 
-fn exposed_scroll_strip(rect: LayoutRect, delta_y: f32) -> Option<LayoutRect> {
+pub(crate) fn exposed_scroll_strip(rect: LayoutRect, delta_y: f32) -> Option<LayoutRect> {
     let dy = delta_y.round();
     if dy == 0.0 || dy.abs() >= rect.height.floor() {
         return None;
@@ -1124,7 +1206,7 @@ fn union_rect(a: LayoutRect, b: LayoutRect) -> LayoutRect {
     }
 }
 
-fn rects_intersect(a: LayoutRect, b: LayoutRect) -> bool {
+pub(crate) fn rects_intersect(a: LayoutRect, b: LayoutRect) -> bool {
     intersect_rect(a, b).is_some()
 }
 
@@ -1138,12 +1220,12 @@ fn expand_rect(rect: LayoutRect, amount: f32) -> LayoutRect {
 }
 
 /// Transform, filter, and backdrop blur can paint outside the border box.
-fn paint_escapes_clip(style: &Style) -> bool {
+pub(crate) fn paint_escapes_clip(style: &Style) -> bool {
     !style.transform().is_identity() || style.filter().is_some() || style.backdrop_blur().is_some()
 }
 
 /// Bounds that can change pixels, including shadows and overflowing text.
-fn paint_influence_bounds(rect: LayoutRect, style: &Style) -> LayoutRect {
+pub(crate) fn paint_influence_bounds(rect: LayoutRect, style: &Style) -> LayoutRect {
     let mut bounds = chrome_bounds(rect, style);
     let mut pad = style.outline_width().max(0.0);
     for shadow in style.text_shadows() {
@@ -1224,7 +1306,10 @@ fn paint_nodes(
             continue;
         }
         let effective_clip = match (clip, damage_rect) {
-            (Some(clip), Some(damage)) => intersect_rect(clip, damage),
+            (Some(clip), Some(damage)) => match intersect_rect(clip, damage) {
+                Some(rect) => Some(rect),
+                None => continue,
+            },
             (Some(clip), None) => Some(clip),
             (None, Some(damage)) => Some(damage),
             (None, None) => None,

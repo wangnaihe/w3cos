@@ -8,6 +8,9 @@ use crate::layout::{self, LayoutRect};
 use crate::paint_artifact::{PaintArtifact, PaintNode};
 
 #[cfg(feature = "cpu-render")]
+#[path = "headless_scroll_shift.rs"]
+mod headless_scroll_shift;
+#[cfg(feature = "cpu-render")]
 #[path = "headless_stream.rs"]
 mod headless_stream;
 #[cfg(feature = "skia")]
@@ -80,6 +83,8 @@ struct RetainedPaint {
     /// Cached Blink-style scroll-container membership for clean-layout reuse
     /// frames: (flat index, host id, extent). Avoids `pre_flatten` on scroll.
     scroller_hosts: Vec<(usize, u32, layout::ScrollExtent)>,
+    #[cfg(feature = "cpu-render")]
+    scroll_shift_artifact_id: u64,
 }
 
 /// The damage of `diff` against the retained artifact, measured in
@@ -1691,6 +1696,8 @@ pub(crate) fn invalidate_retained_frame() {
     RETAINED_PAINT.with(|slot| *slot.borrow_mut() = None);
     clear_offscreen_skip_state();
     crate::paint_artifact::clear_recycled_artifact();
+    #[cfg(feature = "cpu-render")]
+    headless_scroll_shift::clear();
     #[cfg(feature = "skia")]
     HEADLESS_SKIA_CURRENT.with(|current| current.set(false));
 }
@@ -2426,15 +2433,40 @@ fn finish_headless_frame(
     #[cfg(not(feature = "cpu-render"))]
     let rgba = rasterize_prepared_frame(width, height, &nodes, &scroll_info, &artifact, force_cpu)?;
     let rect_independent = component_rect_independent(root);
+    let layout_generation = crate::incremental_layout::paint_layout_generation();
+    let scroller_hosts = headless_scroller_hosts(flat, layout_results);
+    #[cfg(feature = "cpu-render")]
+    let scroll_shift_artifact_id = headless_scroll_shift::next_artifact_id();
+    #[cfg(feature = "cpu-render")]
+    if force_cpu || cfg!(not(feature = "skia")) {
+        let scroller_offsets = scroller_hosts
+            .iter()
+            .map(|(index, node, extent)| {
+                let (x, y) = crate::dom::get_scroll_offset(*node);
+                let (cx, cy) = clamp_scroll_offset_ng(x, y, extent);
+                (*index, cx, cy)
+            })
+            .collect::<Vec<_>>();
+        headless_scroll_shift::record_snapshot(
+            width,
+            height,
+            structure,
+            scroll_shift_artifact_id,
+            artifact.viewport_scroll,
+            scroller_offsets,
+        );
+    }
     let replaced = RETAINED_PAINT.with(|slot| {
         slot.borrow_mut().replace(RetainedPaint {
             structure,
             rect_independent,
             artifact,
-            layout_generation: crate::incremental_layout::paint_layout_generation(),
+            layout_generation,
             quiet_diff: None,
             quiet_exit: None,
-            scroller_hosts: headless_scroller_hosts(flat, layout_results),
+            scroller_hosts,
+            #[cfg(feature = "cpu-render")]
+            scroll_shift_artifact_id,
         })
     });
     if let Some(replaced) = replaced {
@@ -2622,6 +2654,7 @@ fn reuse_retained_paint(
         // A kept artifact culled for another scroll position may lack boxes
         // the viewport now shows. CPU raster paints from nodes and live
         // offsets, so Blink's CullRect can move without rebuilding 75k nodes.
+        let mut cull_refreshed = false;
         if !band_covers || !overflow_covers {
             if headless_cull_shift_can_reuse(force_cpu) {
                 crate::window::refresh_retained_cull_state(
@@ -2631,6 +2664,7 @@ fn reuse_retained_paint(
                     scroll.1,
                     height as f32,
                 );
+                cull_refreshed = true;
             } else {
                 return Ok(None);
             }
@@ -2708,8 +2742,18 @@ fn reuse_retained_paint(
             && scroll_same
             && !force_cpu
             && quiet_frame_invalidation(&retained.artifact, &mut retained.quiet_diff, quiet_mode);
-        #[cfg(not(feature = "skia"))]
+        #[cfg(not(feature = "cpu-render"))]
+        let _ = cull_refreshed;
+        #[cfg(not(any(feature = "skia", feature = "cpu-render")))]
         let _ = scroll_same;
+        #[cfg(feature = "cpu-render")]
+        let scroll_shift_ctx = headless_scroll_shift::ScrollShiftContext {
+            structure,
+            artifact_id: retained.scroll_shift_artifact_id,
+            viewport_scroll: retained.artifact.viewport_scroll,
+            scroll_only: reuse == crate::incremental_layout::PaintReuse::Scroll && scroll_same,
+            cull_refreshed,
+        };
         let frame = paint_retained_artifact(
             width,
             height,
@@ -2717,6 +2761,8 @@ fn reuse_retained_paint(
             retained.scroller_hosts.as_slice(),
             layout_results,
             &retained.artifact,
+            #[cfg(feature = "cpu-render")]
+            Some(&scroll_shift_ctx),
         )?;
         // A sync that did not run must not carry the hint to a later frame.
         #[cfg(feature = "skia")]
@@ -3233,6 +3279,9 @@ fn paint_retained_artifact(
     scroller_hosts: &[(usize, u32, layout::ScrollExtent)],
     layout_results: &layout::LayoutResults,
     artifact: &PaintArtifact,
+    #[cfg(feature = "cpu-render")] scroll_shift_ctx: Option<
+        &headless_scroll_shift::ScrollShiftContext,
+    >,
 ) -> Result<HeadlessFrame> {
     let skip_culled = culled_paint_nodes(&artifact);
     let nodes = artifact
@@ -3276,12 +3325,17 @@ fn paint_retained_artifact(
     if skip_culled.is_some() && skip_culled_paint_nodes_mode() == 2 {
         verify_skip_culled_paint_nodes(artifact, &nodes);
     }
-    let scroll_offsets = scroller_hosts
+    let scroller_offset_list = scroller_hosts
         .iter()
         .map(|(index, node, extent)| {
             let (x, y) = crate::dom::get_scroll_offset(*node);
-            (*index, clamp_scroll_offset_ng(x, y, extent))
+            let (cx, cy) = clamp_scroll_offset_ng(x, y, extent);
+            (*index, cx, cy)
         })
+        .collect::<Vec<_>>();
+    let scroll_offsets = scroller_offset_list
+        .iter()
+        .map(|&(index, cx, cy)| (index, (cx, cy)))
         .collect::<HashMap<_, _>>();
     let scroll_info = crate::window::build_headless_scroll_info_with_prepaint(
         &layout_results.scroll_ancestor,
@@ -3294,7 +3348,40 @@ fn paint_retained_artifact(
         width as f32,
         height as f32,
     );
+    #[cfg(feature = "cpu-render")]
+    if (force_cpu || cfg!(not(feature = "skia")))
+        && let Some(ctx) = scroll_shift_ctx
+        && let Some(rgba) = headless_scroll_shift::try_render(
+            width,
+            height,
+            ctx,
+            &nodes,
+            &scroll_info,
+            &scroller_offset_list,
+            layout_results,
+            artifact,
+        )?
+    {
+        return Ok(HeadlessFrame {
+            width,
+            height,
+            rgba,
+        });
+    }
     let rgba = rasterize_prepared_frame(width, height, &nodes, &scroll_info, artifact, force_cpu)?;
+    #[cfg(feature = "cpu-render")]
+    if (force_cpu || cfg!(not(feature = "skia")))
+        && let Some(ctx) = scroll_shift_ctx
+    {
+        headless_scroll_shift::record_snapshot(
+            width,
+            height,
+            ctx.structure,
+            ctx.artifact_id,
+            ctx.viewport_scroll,
+            scroller_offset_list,
+        );
+    }
     Ok(HeadlessFrame {
         width,
         height,
@@ -3378,8 +3465,11 @@ fn rasterize_prepared_frame(
 ) -> Result<Vec<u8>> {
     // Only a Skia raster replaces the pixels the streaming snapshot describes.
     #[cfg(all(feature = "cpu-render", feature = "skia"))]
-    if !force_cpu && headless_stream::mode() != 0 {
-        headless_stream::clear();
+    if !force_cpu {
+        headless_scroll_shift::clear();
+        if headless_stream::mode() != 0 {
+            headless_stream::clear();
+        }
     }
     if force_cpu {
         #[cfg(feature = "skia")]
