@@ -9201,9 +9201,9 @@ pub(crate) fn fallback_reuse_mode() -> u8 {
             .ok()
             .as_deref()
         {
-            Some("1" | "true" | "yes") => 1,
+            Some("0" | "false" | "no") => 0,
             Some("verify") => 2,
-            _ => 0,
+            _ => 1,
         }
     })
 }
