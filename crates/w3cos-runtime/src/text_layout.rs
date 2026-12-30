@@ -1127,6 +1127,157 @@ fn wrap_greedy_with_line_width_estimated(
     lines
 }
 
+fn sum_char_widths(text: &str, char_width: &mut impl FnMut(char) -> f32) -> f32 {
+    text.chars().map(char_width).sum()
+}
+
+/// CSS greedy wrap whose line width is the sum of per-character advances.
+///
+/// [`wrap_greedy_with_line_width_estimated`] remeasures the whole candidate
+/// line on every character, which is quadratic in the paragraph length.
+/// Summed advances are additive, so the same overflow test can keep a
+/// running width and only remeasure a remainder after a soft break.
+fn wrap_greedy_css_with_char_width(
+    text: &str,
+    max_defer_lines: usize,
+    preserve_spaces: bool,
+    mode: crate::line_break::BreakMode,
+    mut line_width: impl FnMut(usize) -> f32,
+    mut char_width: impl FnMut(char) -> f32,
+) -> Vec<String> {
+    if !text.is_empty()
+        && !text
+            .chars()
+            .any(|ch| matches!(ch, '\n' | FORCED_LINE_BREAK))
+    {
+        let available_width = line_width(0).max(1.0);
+        let fitting_roundoff = available_width * f32::EPSILON * 4.0;
+        let limit = available_width + fitting_roundoff;
+        if sum_char_widths(text, &mut char_width) <= limit {
+            return vec![text.to_string()];
+        }
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_start = 0usize;
+    let mut current_w = 0.0f32;
+    let mut current_chars = 0usize;
+    let mut opportunities: Option<Vec<usize>> = None;
+    let flush = |lines: &mut Vec<String>, current: &mut String| {
+        if !current.is_empty() {
+            lines.push(std::mem::take(current));
+        }
+    };
+
+    for (position, ch) in text.char_indices() {
+        if matches!(ch, ' ' | '\n' | FORCED_LINE_BREAK) {
+            defer_unbreakable_word_to_available_band(
+                &mut lines,
+                &current,
+                max_defer_lines,
+                &mut line_width,
+                &mut |run| sum_char_widths(run, &mut char_width),
+            );
+        }
+        if matches!(ch, '\n' | FORCED_LINE_BREAK) {
+            lines.push(std::mem::take(&mut current));
+            current_start = position + ch.len_utf8();
+            current_w = 0.0;
+            current_chars = 0;
+            continue;
+        }
+
+        current.push(ch);
+        current_w += char_width(ch);
+        current_chars += 1;
+        let available_width = line_width(lines.len()).max(1.0);
+        let fitting_roundoff = available_width.max(1.0) * f32::EPSILON * 4.0;
+        if current_chars > 1 && current_w > available_width + fitting_roundoff {
+            if mode.hang_last_punctuation
+                && position + ch.len_utf8() == text.len()
+                && crate::line_break::is_hangable_last(ch)
+            {
+                continue;
+            }
+            if ch == ' ' && mode.break_space == crate::line_break::BreakSpace::AfterSpaceRun {
+                if preserve_spaces {
+                    continue;
+                }
+                current.pop();
+                while current.ends_with(' ') {
+                    current.pop();
+                }
+                flush(&mut lines, &mut current);
+                current_start = position + 1;
+                current_w = 0.0;
+                current_chars = 0;
+                continue;
+            }
+            let opportunities = opportunities
+                .get_or_insert_with(|| crate::line_break::break_opportunities(text, mode));
+            let latest = |boundaries: &[usize]| {
+                let k = boundaries.partition_point(|&o| o <= position);
+                (k > 0 && boundaries[k - 1] > current_start).then(|| boundaries[k - 1])
+            };
+            let split = latest(opportunities)
+                .or_else(|| {
+                    (mode.kind == crate::line_break::LineBreakType::KeepAll)
+                        .then(|| {
+                            let normal = crate::line_break::BreakMode {
+                                kind: crate::line_break::LineBreakType::Normal,
+                                ..mode
+                            };
+                            latest(&crate::line_break::break_opportunities(text, normal))
+                        })
+                        .flatten()
+                })
+                .or_else(|| {
+                    mode.break_anywhere_if_overflow
+                        .then(|| latest(&crate::line_break::grapheme_boundaries(text)))
+                        .flatten()
+                });
+            if let Some(split) = split {
+                let at = split - current_start;
+                let rest = &current[at..];
+                let trimmed = if mode.break_space == crate::line_break::BreakSpace::AfterSpaceRun {
+                    rest.trim_start_matches(' ')
+                } else {
+                    rest
+                };
+                let skipped = rest.len() - trimmed.len();
+                let remainder = trimmed.to_string();
+                current.truncate(at);
+                if !preserve_spaces {
+                    while current.ends_with(' ') {
+                        current.pop();
+                    }
+                }
+                flush(&mut lines, &mut current);
+                current = remainder;
+                current_start = split + skipped;
+                current_w = sum_char_widths(&current, &mut char_width);
+                current_chars = current.chars().count();
+            }
+        }
+    }
+    defer_unbreakable_word_to_available_band(
+        &mut lines,
+        &current,
+        max_defer_lines,
+        &mut line_width,
+        &mut |run| sum_char_widths(run, &mut char_width),
+    );
+    if !current.is_empty() || text.ends_with('\n') {
+        lines.push(current);
+    }
+
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    merge_orphan_punctuation_lines(&mut lines);
+    lines
+}
+
 pub(crate) fn is_cjk_line_break_character(character: char) -> bool {
     matches!(
         character,
@@ -2025,16 +2176,31 @@ fn css_break_wrap_enabled() -> bool {
 /// CSS wrapping from per-character advances. Soft breaks follow the run's
 /// `BreakMode`, so Latin words stay intact under `white-space: normal`
 /// unless `overflow-wrap` / `word-break` / `line-break` allow another cut.
-fn wrap_text_with_summed_char_width(
+pub(crate) fn wrap_text_with_summed_char_width(
     text: &str,
     max_width: f32,
     white_space: WhiteSpace,
     mode: crate::line_break::BreakMode,
-    mut char_width: impl FnMut(char) -> f32,
+    char_width: impl FnMut(char) -> f32,
 ) -> Vec<String> {
-    wrap_text_with_run_width_in(text, max_width, white_space, mode, |run| {
-        run.chars().map(&mut char_width).sum()
-    })
+    let text = prepare_text_for_white_space(text, white_space);
+    if white_space == WhiteSpace::NoWrap {
+        return text.split(FORCED_LINE_BREAK).map(str::to_string).collect();
+    }
+    if white_space == WhiteSpace::Pre {
+        return text
+            .split(['\n', FORCED_LINE_BREAK])
+            .map(str::to_string)
+            .collect();
+    }
+    wrap_greedy_css_with_char_width(
+        &text,
+        1,
+        white_space == WhiteSpace::PreWrap,
+        mode,
+        |_| max_width,
+        char_width,
+    )
 }
 
 fn wrap_text_with_summed_char_width_and_first_line(
@@ -2043,15 +2209,29 @@ fn wrap_text_with_summed_char_width_and_first_line(
     first_line_width: f32,
     white_space: WhiteSpace,
     mode: crate::line_break::BreakMode,
-    mut char_width: impl FnMut(char) -> f32,
+    char_width: impl FnMut(char) -> f32,
 ) -> Vec<String> {
-    wrap_text_with_run_width_and_first_line_in(
-        text,
-        max_width,
-        first_line_width,
-        white_space,
+    let text = prepare_text_for_white_space(text, white_space);
+    if matches!(white_space, WhiteSpace::NoWrap | WhiteSpace::Pre) {
+        return text
+            .split(['\n', FORCED_LINE_BREAK])
+            .map(str::to_string)
+            .collect();
+    }
+    let first_line_width = first_line_width.max(1.0);
+    wrap_greedy_css_with_char_width(
+        &text,
+        1,
+        white_space == WhiteSpace::PreWrap,
         mode,
-        |run| run.chars().map(&mut char_width).sum(),
+        |index| {
+            if index == 0 {
+                first_line_width
+            } else {
+                max_width
+            }
+        },
+        char_width,
     )
 }
 
@@ -3271,6 +3451,66 @@ mod tests {
                 .any(|line| line.ends_with("lin") || line.starts_with("es ")),
             "character wrap should still split words: {historical:?}"
         );
+    }
+
+    #[test]
+    fn summed_css_wrap_matches_remeasured_run_width() {
+        // Incremental summed advances must keep the same CSS breaks as the
+        // previous path that remeasured the candidate line on every character.
+        let samples = [
+            "Streaming reply. appended text can wrap across lines",
+            "XXXXXX XXXXXX",
+            "a left-hand side",
+            "one two three four five six seven eight",
+            "  leading and trailing  ",
+            "keep\nforced breaks here",
+        ];
+        let modes = [
+            crate::line_break::BreakMode::default(),
+            crate::line_break::BreakMode {
+                kind: crate::line_break::LineBreakType::BreakAll,
+                ..crate::line_break::BreakMode::default()
+            },
+        ];
+        for text in samples {
+            for white_space in [WhiteSpace::Normal, WhiteSpace::PreWrap, WhiteSpace::PreLine] {
+                for mode in modes {
+                    for width in [8.0, 14.0, 40.0, 72.0, 704.0] {
+                        let measure = |run: &str| run.chars().count() as f32;
+                        let expected =
+                            wrap_text_with_run_width_in(text, width, white_space, mode, measure);
+                        let actual = wrap_text_with_summed_char_width(
+                            text,
+                            width,
+                            white_space,
+                            mode,
+                            |_| 1.0,
+                        );
+                        assert_eq!(
+                            actual, expected,
+                            "text={text:?} width={width} white_space={white_space:?} mode={mode:?}"
+                        );
+                        let expected_first = wrap_text_with_run_width_and_first_line_in(
+                            text,
+                            width,
+                            (width * 0.5).max(1.0),
+                            white_space,
+                            mode,
+                            measure,
+                        );
+                        let actual_first = wrap_text_with_summed_char_width_and_first_line(
+                            text,
+                            width,
+                            (width * 0.5).max(1.0),
+                            white_space,
+                            mode,
+                            |_| 1.0,
+                        );
+                        assert_eq!(actual_first, expected_first);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
