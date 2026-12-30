@@ -380,10 +380,21 @@ we.end(); we.write("late");
 streamPromises.pipeline(Readable.from(["p", "q"]), new Writable({ objectMode: true, write(c, e, cb) { cb(); } }))
   .then(() => out("promises.pipeline ok"));
 
-setTimeout(() => {
+// A fixed delay can expire before the chained timer callbacks when the host
+// is under load. Wait for the writable stream to finish, with a bounded
+// fallback so a missing completion still fails the output comparison.
+let reportAttempts = 0;
+function report() {
+  const wrote = log.some((line) => line.indexOf("w finished ") === 0);
+  if ((!wrote || log.length < 14) && reportAttempts < 100) {
+    reportAttempts++;
+    setTimeout(report, 50);
+    return;
+  }
   out("done", typeof require("stream").Stream, require("stream") === require("stream").Stream);
   for (const line of log.sort()) console.log(line);
-}, 50);
+}
+setTimeout(report, 50);
 "##;
 
 /// `node main.cjs` (v20.19.2).

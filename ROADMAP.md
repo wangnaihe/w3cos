@@ -175,6 +175,12 @@ suite is red.
   live single-display metrics and a warning-backed `getScreenDetails()` facade.
 - [x] Add Compute Pressure observation with standard records, queued callback
   delivery and a host CPU-pressure injection boundary.
+- [x] Sample desktop CPU pressure for `PressureObserver` from Linux
+  `/proc/stat` and `/proc/pressure/cpu` (PSI) when present, macOS
+  `host_statistics(HOST_CPU_LOAD_INFO)`, and Windows `GetSystemTimes`.
+  Map readings to `nominal` / `fair` / `serious` / `critical`. Missing
+  sources keep the host-injection path and warning. Unit tests stay on
+  host injection unless `W3COS_PRESSURE_DEVICE_TESTS=1`.
 - [x] Expose the URL Fragment Text Directives identity and stable document
   entry point, with unsupported parsing/scroll/highlight behavior warned.
 - [x] Complete the Navigation event destination surface with the standard
@@ -287,8 +293,9 @@ suite is red.
   state, node connection/disconnection, source lifecycle/events, analyser and
   frequency-response output, AudioContext clock/state, media-node facades,
   AudioWorklet ports and deterministic OfflineAudioContext silent rendering.
-  Real-time output, compressed decoding, sink selection and worklet processor
-  execution remain explicit warning-backed native-adapter boundaries.
+  Real-time output, compressed decoding and sink selection are implemented;
+  worklet processor execution remains an explicit warning-backed native-adapter
+  boundary.
 - [x] Render connected Web Audio graphs: oscillator (built-in and
   `PeriodicWave`), buffer-source (rate, detune, offset, duration, loop),
   constant-source, gain, stereo-panner and `MediaStreamAudioSourceNode`
@@ -296,11 +303,24 @@ suite is red.
   shared by `OfflineAudioContext.startRendering()` and real-time
   `AudioContext` output on the default device through cpal (macOS, Windows,
   Linux desktop).
-- [ ] Render AudioParam automation timelines and AudioParam inputs, and the
-  remaining processing nodes (biquad/IIR, delay, convolver, compressor,
-  wave shaper, panner, analyser data, channel splitter/merger).
-- [ ] Add Android (AAudio) and iOS (AVAudioEngine) output adapters, output
-  device selection (`setSinkId`) and `decodeAudioData`.
+- [x] Render AudioParam automation timelines (`setValueAtTime`, linear and
+  exponential ramps, `setTargetAtTime`, `setValueCurveAtTime`,
+  `cancelScheduledValues`, `cancelAndHoldAtTime`) against the audio clock,
+  mix AudioParam inputs with the intrinsic value, and process biquad/IIR,
+  delay (including one-quantum feedback cycles), convolver, compressor,
+  wave shaper, analyser time/frequency data, and channel splitter/merger.
+  `PannerNode`, script processor, media-element source and media-stream
+  destination still render silence. AudioWorklet processor execution still
+  rejects.
+- [ ] Render `PannerNode` (3D) and remaining media-element / media-stream
+  destination / script-processor nodes.
+- [x] `BaseAudioContext.decodeAudioData` decodes WAV/PCM, MP3, OGG/Vorbis and
+  FLAC through `symphonia` into a real `AudioBuffer` (Promise plus optional
+  legacy callbacks). Corrupt or unsupported bytes reject `EncodingError`.
+- [x] `AudioContext.setSinkId` / `sinkId` / `sinkchange` and
+  `AudioContextOptions.sinkId` select a cpal output device or `{ type: "none" }`
+  silent output. Unknown ids reject `NotFoundError`.
+- [ ] Add Android (AAudio) and iOS (AVAudioEngine) output adapters.
 - [x] Implement `ImageDecoder`, `ImageTrack` and `ImageTrackList` over the
   existing native image codecs, including MIME capability queries, static
   PNG/JPEG-family decode, GIF/WebP/APNG frame extraction, repetition/frame
@@ -495,10 +515,14 @@ precede ecosystem breadth or migration tooling.
   inert HTML sinks accept the branded values; CSP policy-name directives and
   executable script sinks remain pending with a warning.
 - [x] Expose the Web Share API (`navigator.canShare()` / `share()`) with
-  browser-compatible payload, URL and File validation. Until a user-activation
-  and native share-sheet adapter exists, valid shares warn and reject with
-  `NotAllowedError`; invalid payloads reject with `TypeError` rather than
-  reporting false success.
+  browser-compatible payload, URL and File validation. `share()` requires
+  transient user activation (`NotAllowedError` without it). Desktop
+  `host-web-share` presents a real OS share UI (Linux XDG Desktop Portal
+  OpenURI chooser, macOS `NSSharingServicePicker`, Windows
+  `DataTransferManager`) and resolves only after the user completes the
+  share; cancel is `AbortError`. A missing adapter, display, or share
+  target is `NotSupportedError`. Invalid payloads reject `TypeError`.
+  Host injection keeps tests and headless CI off the real sheet.
 - [x] Expose the Screen Wake Lock API (`navigator.wakeLock`,
   `WakeLock`, `WakeLockSentinel`) with Promise-based screen requests,
   standards-shaped EventTarget sentinels, and idempotent release events.
@@ -508,6 +532,11 @@ precede ecosystem breadth or migration tooling.
   `clearAppBadge()`) with Promise lifecycle, compatible flag/numeric state,
   and input validation. Calls warn that displaying the state on the host
   application icon still requires a platform adapter.
+- [x] Apply desktop Badging to the host application icon through
+  `host-badging` (Linux Unity `LauncherEntry`, macOS `NSDockTile`, Windows
+  `ITaskbarList3` overlay). A missing adapter keeps the warning and
+  process-local state. A failed host apply is `NotSupportedError` and does
+  not report success. Host injection remains for tests.
 - [x] Expose the Permissions API (`navigator.permissions.query()` and
   `PermissionStatus`) with conservative host-aware snapshots, Promise
   rejection for unknown permission names, and EventTarget-compatible status
@@ -520,6 +549,13 @@ precede ecosystem breadth or migration tooling.
   aliases and `NetworkInformation`) as an EventTarget-compatible static
   snapshot. Live connection type, quality sampling and change delivery remain
   pending on a host adapter and emit a warning.
+- [x] Sample desktop Network Information from Linux `/sys/class/net` and the
+  default route, macOS `getifaddrs` / routing `sysctl`, and Windows
+  `GetBestInterface` / `GetIfEntry`. Report live `type` and `downlinkMax`
+  when the platform exposes them; do not invent `downlink`, `rtt`, or
+  `effectiveType`. Missing sources keep the static snapshot and warning.
+  Unit tests stay on host injection unless
+  `W3COS_NETWORK_INFORMATION_DEVICE_TESTS=1`.
 - [x] Expose the Storage Manager API (`navigator.storage`, `StorageManager`)
   with Promise-shaped estimates and persistence checks. Until a platform
   quota/persistence/OPFS adapter exists, estimates return explicit zero values,
@@ -539,6 +575,13 @@ precede ecosystem breadth or migration tooling.
   action registration/removal and a host action-dispatch entry point.
   Publishing to platform media centers and receiving media-key actions require
   an adapter and emit a warning.
+- [x] Publish desktop Media Session metadata and playback state through
+  `host-media-session` (Linux MPRIS, macOS `MPNowPlayingInfoCenter` /
+  `MPRemoteCommandCenter`, Windows `SystemMediaTransportControls`) and
+  deliver host media keys to page action handlers. A missing adapter keeps
+  the warning and in-page state. A missing session bus or media center
+  fails explicitly and never fabricates a successful publication. Host
+  injection remains for tests.
 - [x] Expose Battery Status (`navigator.getBattery()`, `BatteryManager`) with a
   Promise singleton, dynamic telemetry getters, EventTarget change lifecycle,
   and a host update entry point. The default full/charging snapshot warns until
@@ -552,9 +595,15 @@ precede ecosystem breadth or migration tooling.
 - [x] Expose Web MIDI (`navigator.requestMIDIAccess`, `MIDIAccess`, port/map
   identities and MIDI events) with Promise access, live host-injectable input
   and output maps, connection/message dispatch, port open/close lifecycle and
-  validated output recording. Physical discovery, system-exclusive permission
-  and hardware I/O remain platform-adapter work and emit compatibility
-  warnings.
+  validated output recording.
+- [x] Wire desktop Web MIDI hardware I/O through `midir` (`web-midi`): Linux
+  ALSA, macOS CoreMIDI and Windows WinMM for physical discovery, reader-thread
+  `midimessage` delivery, `MIDIOutput.send`, port `open`/`close` and polled
+  hot-plug `statechange`. `midi` is required for access; `midi-sysex` is
+  required for `sysex: true` and for `0xF0`..=`0xF7` messages. Denied requests
+  reject `NotAllowedError` / `SecurityError`. Headless hosts and missing
+  devices return empty maps. Host injection remains for tests. Ordinary AOT
+  linkage leaves the feature off. Android, iOS and OHOS keep empty maps.
 - [x] Expose the Encrypted Media Extensions base surface
   (`navigator.requestMediaKeySystemAccess`, media-key identities and
   `MediaKeyMessageEvent`) with request validation and Promise-compatible
@@ -603,7 +652,11 @@ precede ecosystem breadth or migration tooling.
 - [x] Expose `IdleDetector` and `EyeDropper` with Chromium prototype shape,
   threshold/AbortSignal validation, conservative default permission, explicit
   host-unavailable errors and host-injectable idle/screen state. Native idle
-  sampling and screen-color picking emit one-time compatibility warnings.
+  sampling uses `XScreenSaverQueryInfo`. Desktop `EyeDropper.open()` samples a
+  real screen pixel through `host-eyedropper` (Linux X11 grab + `XGetImage`,
+  macOS CoreGraphics, Windows `GetPixel`) and resolves `{ sRGBHex }` as
+  `#rrggbb`. Cancel is `AbortError`; a missing display or adapter is
+  `NotSupportedError`. Host injection remains for tests.
 - [x] Expose Gamepad (`navigator.getGamepads()`, `Gamepad`, `GamepadButton`,
   `GamepadEvent`) with event-loop snapshots from a gilrs side thread on macOS,
   Windows and Linux desktop (`web-gamepad`). Recognized controllers use the
@@ -627,6 +680,13 @@ precede ecosystem breadth or migration tooling.
   sampler thread. Missing hardware is `NotReadableError` or, for window
   events, silence. macOS, Windows, and mobile do not invent samples. Host
   injection still feeds unit tests unless `W3COS_SENSOR_DEVICE_TESTS=1`.
+- [x] Sample desktop Compute Pressure CPU telemetry from Linux `/proc/stat`
+  and PSI (`/proc/pressure/cpu`), macOS `host_statistics`, and Windows
+  `GetSystemTimes`. Missing sources keep host injection and the warning.
+- [x] Sample desktop Network Information from Linux `/sys/class/net` and the
+  default route, macOS `getifaddrs` / routing `sysctl`, and Windows
+  `GetBestInterface` / `GetIfEntry`. Missing sources keep the static
+  snapshot and warning.
 - [x] Expose Media Capabilities (`navigator.mediaCapabilities`,
   `MediaCapabilities`) with validated decode/encode Promise queries backed by
   a host-registerable MIME codec table. Unknown formats report unsupported;
@@ -1340,6 +1400,16 @@ generic JavaScript/Web-platform coverage.
   rejection.
 - [x] Linux desktop motion and ambient-light telemetry through Industrial I/O
   (`web-sensors`). macOS, Windows, and mobile report the sensor as unavailable.
+- [x] Desktop Compute Pressure CPU telemetry (`/proc/stat` and PSI on Linux,
+  `host_statistics` on macOS, `GetSystemTimes` on Windows). Mobile keeps
+  host injection.
+- [x] Desktop Network Information live type and `downlinkMax` (`/sys/class/net`
+  on Linux, `getifaddrs` on macOS, `GetIfEntry` on Windows). Mobile keeps
+  the static snapshot.
+- [x] Desktop Web Share sheet (`navigator.share`): Linux XDG Desktop Portal
+  OpenURI/OpenFile chooser, macOS `NSSharingServicePicker`, Windows
+  `DataTransferManager`. Mobile keeps the truthful `NotSupportedError`
+  path. Host injection remains for tests.
 
 ### Remaining
 

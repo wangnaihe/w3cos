@@ -1,7 +1,9 @@
 //! `w3cos.dialog` — native open / save / message dialogs.
 //!
 //! Powered by the `rfd` crate, which delegates to the platform-native dialog
-//! provider (XDG Portal / GTK on Linux, Cocoa on macOS, Win32 on Windows).
+//! provider (XDG Desktop Portal on Linux, Cocoa on macOS, Win32 on Windows).
+//! Linux uses `ashpd` and does not link GTK. The adapter is the
+//! `host-file-picker` feature.
 //! Every call is forwarded to a dedicated worker thread so it never blocks
 //! the main event loop, and the runtime hands callers a non-blocking
 //! [`DialogReceiver`] that resolves into the user's selection (or `None` if
@@ -136,6 +138,7 @@ where
 
 /// `w3cos.dialog.showOpen({filters})` → returns the chosen path (or `None`).
 #[cfg(all(
+    feature = "host-file-picker",
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     not(target_env = "ohos")
 ))]
@@ -148,6 +151,7 @@ pub fn show_open(options: OpenDialogOptions) -> DialogReceiver<Option<PathBuf>> 
 }
 
 #[cfg(not(all(
+    feature = "host-file-picker",
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     not(target_env = "ohos")
 )))]
@@ -157,6 +161,7 @@ pub fn show_open(_options: OpenDialogOptions) -> DialogReceiver<Option<PathBuf>>
 
 /// `w3cos.dialog.showOpen({multi: true})` → returns 0..N paths.
 #[cfg(all(
+    feature = "host-file-picker",
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     not(target_env = "ohos")
 ))]
@@ -169,6 +174,7 @@ pub fn show_open_multiple(options: OpenDialogOptions) -> DialogReceiver<Vec<Path
 }
 
 #[cfg(not(all(
+    feature = "host-file-picker",
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     not(target_env = "ohos")
 )))]
@@ -178,6 +184,7 @@ pub fn show_open_multiple(_options: OpenDialogOptions) -> DialogReceiver<Vec<Pat
 
 /// `w3cos.dialog.showOpenDirectory()` → returns a directory path.
 #[cfg(all(
+    feature = "host-file-picker",
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     not(target_env = "ohos")
 ))]
@@ -195,6 +202,7 @@ pub fn show_open_directory(options: OpenDialogOptions) -> DialogReceiver<Option<
 }
 
 #[cfg(not(all(
+    feature = "host-file-picker",
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     not(target_env = "ohos")
 )))]
@@ -204,6 +212,7 @@ pub fn show_open_directory(_options: OpenDialogOptions) -> DialogReceiver<Option
 
 /// `w3cos.dialog.showSave({defaultPath, filters})` → user-confirmed save path.
 #[cfg(all(
+    feature = "host-file-picker",
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     not(target_env = "ohos")
 ))]
@@ -228,6 +237,7 @@ pub fn show_save(options: SaveDialogOptions) -> DialogReceiver<Option<PathBuf>> 
 }
 
 #[cfg(not(all(
+    feature = "host-file-picker",
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     not(target_env = "ohos")
 )))]
@@ -237,6 +247,7 @@ pub fn show_save(_options: SaveDialogOptions) -> DialogReceiver<Option<PathBuf>>
 
 /// `w3cos.dialog.showMessage({...})` → which button the user pressed.
 #[cfg(all(
+    feature = "host-file-picker",
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     not(target_env = "ohos")
 ))]
@@ -286,6 +297,7 @@ pub fn show_message(options: MessageDialogOptions) -> DialogReceiver<MessageResu
 }
 
 #[cfg(not(all(
+    feature = "host-file-picker",
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     not(target_env = "ohos")
 )))]
@@ -294,6 +306,7 @@ pub fn show_message(_options: MessageDialogOptions) -> DialogReceiver<MessageRes
 }
 
 #[cfg(all(
+    feature = "host-file-picker",
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
     not(target_env = "ohos")
 ))]

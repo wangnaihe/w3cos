@@ -624,6 +624,7 @@ pub fn define_field(this: &Value, key: &str, value: Value) {
     if dom_node.is_some() || crate::value::dom_shape_observes_key(key) {
         crate::intrinsics::bump_dom_shape();
     }
+    crate::intrinsics::note_watched_prototype_write(this);
     if let Some(object) = this.as_object() {
         object.borrow_mut().set_direct(key, value);
         // Keep the materialized wrapper alive until `pin_dom` upgrades the

@@ -1647,7 +1647,84 @@ fn lookup_dom_prototype(prototype: &Value, key: &str, receiver: &Value) -> Optio
 }
 
 fn inherited_prototype_value(node: u32, key: &str, receiver: &Value) -> Option<Value> {
-    lookup_dom_prototype(&cached_node_prototype(node), key, receiver)
+    inherited_prototype_value_from(&cached_node_prototype(node), key, receiver)
+}
+
+/// Walk `prototype` unless a warmed proof already showed this chain has no
+/// override for `key`. The proof is stored only for a miss, and only while
+/// the realm and shape epoch stay unchanged.
+fn inherited_prototype_value_from(prototype: &Value, key: &str, receiver: &Value) -> Option<Value> {
+    if prototype_lookup_cached_miss(prototype, key) {
+        return None;
+    }
+    let found = lookup_dom_prototype(prototype, key, receiver);
+    if found.is_none() {
+        remember_prototype_miss(prototype, key);
+    }
+    found
+}
+
+fn prototype_lookup_cached_miss(prototype: &Value, key: &str) -> bool {
+    let Some(bits) = prototype.object_identity_bits() else {
+        return false;
+    };
+    let generation = realm_generation();
+    let epoch = w3cos_core::intrinsics::dom_shape_epoch();
+    PROTO_MISS_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        cache.generation == generation
+            && cache.epoch == epoch
+            && cache.keys.get(&bits).is_some_and(|keys| keys.contains(key))
+    })
+}
+
+fn remember_prototype_miss(prototype: &Value, key: &str) {
+    let Some(bits) = prototype.object_identity_bits() else {
+        return;
+    };
+    watch_prototype_chain(prototype);
+    let generation = realm_generation();
+    let epoch = w3cos_core::intrinsics::dom_shape_epoch();
+    PROTO_MISS_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.generation != generation || cache.epoch != epoch {
+            cache.keys.clear();
+            cache.generation = generation;
+            cache.epoch = epoch;
+        }
+        cache.keys.entry(bits).or_default().insert(key.to_string());
+    });
+}
+
+fn watch_prototype_chain(prototype: &Value) {
+    let mut current = prototype.clone();
+    for _ in 0..64 {
+        w3cos_core::intrinsics::watch_dom_prototype(&current);
+        let Some(object) = current.object_ref_raw() else {
+            break;
+        };
+        let next = object.borrow().untrapped_prototype();
+        match next {
+            Some(next) if !next.is_nullish() => current = next,
+            _ => break,
+        }
+    }
+}
+
+type ProtoMissKeys = std::collections::HashSet<String, w3cos_std::fxhash::FxBuildHasher>;
+
+struct ProtoMissCache {
+    generation: u32,
+    epoch: u64,
+    keys: w3cos_std::fxhash::FxHashMap<u64, ProtoMissKeys>,
+}
+
+thread_local! {
+    static PROTO_MISS_CACHE: RefCell<ProtoMissCache> = RefCell::new(ProtoMissCache {
+        generation: 0,
+        epoch: 0,
+        keys: w3cos_std::fxhash::FxHashMap::default(),
+    });
 }
 
 fn cached_node_prototype(node: u32) -> Value {
@@ -1809,23 +1886,53 @@ fn try_fast_dom_method(receiver: &Value, key: &str, args: &[Value]) -> Option<Va
     if matches!(key, "createElement" | "createTextNode") {
         return try_fast_document_create(receiver, key, args);
     }
-    if !matches!(
-        key,
-        "appendChild" | "removeChild" | "matches" | "webkitMatchesSelector"
-    ) {
+    if fast_dom_method_slot(key).is_none() {
         return None;
     }
     let node = node_id_of(receiver)?;
     // Walk the receiver's actual wrapper prototype without invoking getters
     // or Proxy traps. Accessors, proxies, and authored data fall back to
     // ordinary method lookup.
+    if matches!(key, "getAttribute" | "setAttribute" | "hasAttribute")
+        && (dom::node_type(node) != 1 || is_svg_node(node))
+    {
+        return None;
+    }
     if dom_method_shadowed(node, receiver, key) {
         return None;
     }
     Some(match key {
         "appendChild" => append_child_on(node, args),
         "removeChild" => remove_child_on(node, args),
+        "insertBefore" => insert_before_on(node, args),
+        "replaceChild" => replace_child_on(node, args),
+        "cloneNode" => clone_node_on(node, args),
+        "querySelector" => query_selector_on(node, args),
+        "querySelectorAll" => query_selector_all_on(node, args),
+        "replaceChildren" => replace_children_on(node, args),
+        "getAttribute" => html_get_attribute_on(node, args),
+        "setAttribute" => html_set_attribute_on(node, args),
+        "hasAttribute" => html_has_attribute_on(node, args),
         _ => matches_on(node, args),
+    })
+}
+
+fn fast_dom_method_slot(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "appendChild" => "appendChild",
+        "removeChild" => "removeChild",
+        "insertBefore" => "insertBefore",
+        "replaceChild" => "replaceChild",
+        "cloneNode" => "cloneNode",
+        "matches" => "matches",
+        "webkitMatchesSelector" => "webkitMatchesSelector",
+        "querySelector" => "querySelector",
+        "querySelectorAll" => "querySelectorAll",
+        "replaceChildren" => "replaceChildren",
+        "getAttribute" => "getAttribute",
+        "setAttribute" => "setAttribute",
+        "hasAttribute" => "hasAttribute",
+        _ => return None,
     })
 }
 
@@ -1876,11 +1983,8 @@ fn dom_method_shadowed(node: u32, receiver: &Value, key: &str) -> bool {
         cached_node_prototype(node)
     };
 
-    let slot = match key {
-        "appendChild" => "appendChild",
-        "removeChild" => "removeChild",
-        "matches" => "matches",
-        _ => "webkitMatchesSelector",
+    let Some(slot) = fast_dom_method_slot(key) else {
+        return true;
     };
     let generation = realm_generation();
     let epoch = w3cos_core::intrinsics::dom_shape_epoch();
@@ -1935,6 +2039,7 @@ fn prototype_chain_shadows_method(prototype: &Value, key: &str) -> bool {
             }
             if let Some(data) = object.own_data(key)
                 && !data.is_undefined()
+                && !is_builtin_node_method(key, &data)
             {
                 return true;
             }
@@ -2011,25 +2116,226 @@ fn remove_child_on(node: u32, args: &[Value]) -> Value {
     child
 }
 
+fn insert_before_on(node: u32, args: &[Value]) -> Value {
+    if args.len() < 2 {
+        type_error("insertBefore requires 2 arguments");
+    }
+    let new_child = arg(args, 0);
+    let ref_child = arg(args, 1);
+    let inserted_node = node_id_of(&new_child);
+    if inserted_node.is_none() && new_child.get_property("nodeType").to_u32() != 9 {
+        type_error("insertBefore requires a Node as its first argument");
+    }
+    let reference = if ref_child.is_null() || ref_child.is_undefined() {
+        None
+    } else if let Some(reference) = node_id_of(&ref_child) {
+        Some(reference)
+    } else {
+        type_error("insertBefore reference must be a Node, null, or undefined");
+    };
+
+    // DOM pre-insert validates the parent and inclusive-ancestor
+    // relationship before checking whether the reference is a child,
+    // then validates the inserted node's type and document position.
+    if let Some(inserted_node) = inserted_node {
+        ensure_tree_parent_and_ancestry(node, inserted_node);
+    }
+    if let Some(reference) = reference
+        && dom::parent_node(reference) != Some(node)
+    {
+        dom_exception(
+            "The reference node is not a child of this parent",
+            "NotFoundError",
+        );
+    }
+    let Some(nid) = inserted_node else {
+        dom_exception("Documents cannot be inserted", "HierarchyRequestError");
+    };
+    ensure_tree_child_type_and_adopt(node, nid);
+    insert_child_or_fragment(node, nid, reference);
+    new_child
+}
+
+fn replace_child_on(node: u32, args: &[Value]) -> Value {
+    if args.len() < 2 {
+        type_error("replaceChild requires 2 arguments");
+    }
+    let new_child = arg(args, 0);
+    let old_child = arg(args, 1);
+    if !is_dom_node_value(&new_child) || !is_dom_node_value(&old_child) {
+        type_error("replaceChild requires Node arguments");
+    }
+    let inserted_node = node_id_of(&new_child);
+    if let Some(inserted_node) = inserted_node {
+        ensure_tree_parent_and_ancestry(node, inserted_node);
+    } else if matches!(dom::node_type(node), 3 | 4 | 7 | 8 | 10) {
+        dom_exception(
+            "This node type cannot contain children",
+            "HierarchyRequestError",
+        );
+    }
+    let Some(old_node) = node_id_of(&old_child) else {
+        dom_exception("The node is not a child of this parent", "NotFoundError");
+    };
+    if dom::parent_node(old_node) != Some(node) {
+        dom_exception("The node is not a child of this parent", "NotFoundError");
+    }
+    let Some(inserted_node) = inserted_node else {
+        dom_exception("Documents cannot be inserted", "HierarchyRequestError");
+    };
+    ensure_tree_child_type_and_adopt(node, inserted_node);
+    let old_was_connected = dom::is_connected(old_node);
+    let notify_disconnected =
+        old_was_connected && disconnected_lifecycle_may_be_observable(old_node);
+    replace_child_or_fragment(node, inserted_node, old_node);
+    release_element_subtree(old_node);
+    if notify_disconnected {
+        crate::custom_elements_web::disconnected_subtree(&old_child);
+    }
+    if dom::node_type(inserted_node) != 11 && dom::is_connected(inserted_node) {
+        crate::custom_elements_web::connected_subtree(&new_child);
+    }
+    old_child
+}
+
+fn clone_node_on(node: u32, args: &[Value]) -> Value {
+    let deep = arg(args, 0).to_bool();
+    let clone = dom::clone_node(node, deep);
+    copy_cloned_node_identity(node, clone);
+    dom_handle(clone)
+}
+
+fn query_selector_on(node: u32, args: &[Value]) -> Value {
+    let sel = query_selector_argument(args, node);
+    element_or_null(
+        query_selector_all_scoped(Some(node), &sel)
+            .into_iter()
+            .next(),
+    )
+}
+
+fn query_selector_all_on(node: u32, args: &[Value]) -> Value {
+    let sel = query_selector_argument(args, node);
+    node_list(
+        query_selector_all_scoped(Some(node), &sel)
+            .into_iter()
+            .map(dom_handle)
+            .collect(),
+    )
+}
+
+fn replace_children_on(node: u32, args: &[Value]) -> Value {
+    let replacements = args
+        .iter()
+        .map(|argument| {
+            node_id_of(argument).unwrap_or_else(|| dom::create_text_node(&argument.to_js_string()))
+        })
+        .collect::<Vec<_>>();
+    for replacement in &replacements {
+        ensure_tree_insertion(node, *replacement);
+    }
+    for replacement in &replacements {
+        if let Some(previous_parent) = dom::parent_node(*replacement)
+            && previous_parent != node
+        {
+            dom::remove_child(previous_parent, *replacement);
+        }
+    }
+    replace_all_children(node, || {
+        for replacement in &replacements {
+            dom::append_child(node, *replacement);
+            pin_element_subtree(*replacement);
+        }
+    });
+    Value::Undefined
+}
+
+fn html_get_attribute_on(node: u32, args: &[Value]) -> Value {
+    with_value_text(&arg(args, 0), |name| {
+        with_normalized_attribute_name(node, name, |name| {
+            dom::get_attribute(node, name).map_or(Value::Null, Value::from)
+        })
+    })
+}
+
+fn html_set_attribute_on(node: u32, args: &[Value]) -> Value {
+    let requested_name = arg(args, 0).to_js_string();
+    if !valid_attribute_name(&requested_name) {
+        dom_exception("Attribute name is not valid", "InvalidCharacterError");
+    }
+    let name = normalized_attribute_name(node, &requested_name);
+    let value = arg(args, 1).to_js_string();
+    apply_html_attribute(node, &name, &value);
+    #[cfg(feature = "dynamic-js")]
+    if let Some(event_type) = name.strip_prefix("on").filter(|event| !event.is_empty()) {
+        crate::dynamic_script::update_inline_event_handler(node, event_type, &value);
+    }
+    Value::Undefined
+}
+
+fn html_has_attribute_on(node: u32, args: &[Value]) -> Value {
+    let name = normalized_attribute_name(node, &arg(args, 0).to_js_string());
+    Value::Bool(dom::has_attribute(node, &name))
+}
+
+thread_local! {
+    static BUILTIN_NODE_CLONE: RefCell<Option<Value>> = const { RefCell::new(None) };
+    static BUILTIN_NODE_INSERT_BEFORE: RefCell<Option<Value>> = const { RefCell::new(None) };
+    static BUILTIN_NODE_REPLACE_CHILD: RefCell<Option<Value>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn remember_builtin_node_method(key: &str, method: Value) {
+    match key {
+        "cloneNode" => BUILTIN_NODE_CLONE.with(|slot| *slot.borrow_mut() = Some(method)),
+        "insertBefore" => BUILTIN_NODE_INSERT_BEFORE.with(|slot| *slot.borrow_mut() = Some(method)),
+        "replaceChild" => BUILTIN_NODE_REPLACE_CHILD.with(|slot| *slot.borrow_mut() = Some(method)),
+        _ => {}
+    }
+}
+
+fn is_builtin_node_method(key: &str, value: &Value) -> bool {
+    let slot = match key {
+        "cloneNode" => &BUILTIN_NODE_CLONE,
+        "insertBefore" => &BUILTIN_NODE_INSERT_BEFORE,
+        "replaceChild" => &BUILTIN_NODE_REPLACE_CHILD,
+        _ => return false,
+    };
+    slot.with(|builtin| {
+        builtin
+            .borrow()
+            .as_ref()
+            .is_some_and(|builtin| builtin.strict_eq(value))
+    })
+}
+
 fn matches_on(node: u32, args: &[Value]) -> Value {
     if args.is_empty() {
         type_error("matches requires one argument");
     }
-    let sel = arg(args, 0).to_js_string();
+    // Selector conversion stays ahead of the location/hash reads: a throwing
+    // `toString` must not observe those getters.
+    let selector_value = arg(args, 0);
+    with_value_text(&selector_value, |sel| matches_on_selector(node, args, sel))
+}
+
+fn matches_on_selector(node: u32, args: &[Value], sel: &str) -> Value {
     let owner_document = get_expando(node, "ownerDocument").unwrap_or_else(document_value);
-    let hash = owner_document
-        .get_property("location")
-        .get_property("hash")
-        .to_js_string();
+    let hash_value = owner_document.get_property("location").get_property("hash");
+    with_value_text(&hash_value, |hash| {
+        matches_on_selector_hash(node, args, sel, hash)
+    })
+}
+
+fn matches_on_selector_hash(node: u32, args: &[Value], sel: &str, hash: &str) -> Value {
     let target_id = hash.strip_prefix('#').filter(|target| !target.is_empty());
     if sel.contains(":popover-open") || sel.contains(":modal") || sel.contains(":focus") {
-        let parts = selector_chain_parts(&sel);
+        let parts = selector_chain_parts(sel);
         if parts.is_empty() {
             dom_exception("Invalid selector", "SyntaxError");
         }
         return Value::Bool(matches_selector_chain_in_scope(node, &parts, Some(node)));
     }
-    match dom::matches_selector_with_target(node, &sel, target_id) {
+    match dom::matches_selector_with_target(node, sel, target_id) {
         Ok(true) => Value::Bool(true),
         Ok(false) => {
             let relative_match = args
@@ -2037,7 +2343,7 @@ fn matches_on(node: u32, args: &[Value]) -> Value {
                 .and_then(node_id_of)
                 .filter(|scope| dom::node_type(*scope) == 1)
                 .is_some_and(|scope| {
-                    dom::matches_selector_relative_to_scope(node, &sel, scope, target_id)
+                    dom::matches_selector_relative_to_scope(node, sel, scope, target_id)
                         .is_ok_and(|matched| matched)
                 });
             Value::Bool(relative_match)
@@ -5116,6 +5422,54 @@ fn remember_tree_method(node: u32, key: &str, value: &Value) {
     });
 }
 
+thread_local! {
+    static ATTRIBUTE_METHODS: RefCell<(u32, [Option<Value>; 3])> =
+        const { RefCell::new((u32::MAX, [None, None, None])) };
+}
+
+/// One attribute-method function object per realm for every HTML element,
+/// like V8's FunctionTemplate methods on `Element.prototype`: the receiver
+/// carries the node, so `el.setAttribute(...)` no longer allocates a closure
+/// per property get. Only reached after own properties, expandos and the
+/// prototype chain missed, so author overrides still win.
+fn shared_attribute_method(node: u32, key: &str) -> Option<Value> {
+    let slot = match key {
+        "getAttribute" => 0,
+        "setAttribute" => 1,
+        "hasAttribute" => 2,
+        _ => return None,
+    };
+    if dom::node_type(node) != 1 || is_svg_node(node) {
+        return None;
+    }
+    let generation = realm_generation();
+    ATTRIBUTE_METHODS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != generation {
+            *cache = (generation, [None, None, None]);
+        }
+        if let Some(method) = cache.1[slot].clone() {
+            return Some(method);
+        }
+        let name: &'static str = ["getAttribute", "setAttribute", "hasAttribute"][slot];
+        let method = func(move |this, args| {
+            let Some(receiver) = node_id_of(&this) else {
+                type_error("Illegal invocation");
+            };
+            if dom::node_type(receiver) != 1 || is_svg_node(receiver) {
+                return element_computed_get(receiver, name).call(this, args);
+            }
+            match slot {
+                0 => html_get_attribute_on(receiver, &args),
+                1 => html_set_attribute_on(receiver, &args),
+                _ => html_has_attribute_on(receiver, &args),
+            }
+        });
+        cache.1[slot] = Some(method.clone());
+        Some(method)
+    })
+}
+
 fn shared_element_proxy() -> w3cos_core::ProxyHandler {
     thread_local! {
         static PROXY: std::cell::RefCell<Option<w3cos_core::ProxyHandler>> =
@@ -5415,7 +5769,7 @@ fn build_element_proxy() -> w3cos_core::ProxyHandler {
             if let Some(value) = get_expando(node, key) {
                 return value;
             }
-            if let Some(value) = lookup_dom_prototype(&prototype, key, receiver) {
+            if let Some(value) = inherited_prototype_value_from(&prototype, key, receiver) {
                 return value;
             }
             // 3. Computed DOM surface. The prototype miss above is the check
@@ -7277,7 +7631,7 @@ pub(crate) fn document_fragment_get_element_by_id(fragment: Value, args: Vec<Val
 
 pub(crate) fn node_prototype_insert_before(receiver: Value, args: Vec<Value>) -> Value {
     if let Some(node) = node_id_of(&receiver) {
-        return element_computed_get(node, "insertBefore").call(receiver, args);
+        return insert_before_on(node, &args);
     }
     if receiver.get_property("nodeType").to_u32() == 9
         && receiver
@@ -7302,7 +7656,7 @@ pub(crate) fn node_prototype_insert_before(receiver: Value, args: Vec<Value>) ->
 
 pub(crate) fn node_prototype_replace_child(receiver: Value, args: Vec<Value>) -> Value {
     if let Some(node) = node_id_of(&receiver) {
-        return element_computed_get(node, "replaceChild").call(receiver, args);
+        return replace_child_on(node, &args);
     }
     if receiver.get_property("nodeType").to_u32() == 9
         && receiver
@@ -7329,7 +7683,7 @@ pub(crate) fn node_prototype_clone_node(receiver: Value, args: Vec<Value>) -> Va
     let Some(node) = node_id_of(&receiver) else {
         type_error("Node.prototype.cloneNode called on an incompatible receiver");
     };
-    element_computed_get(node, "cloneNode").call(receiver, args)
+    clone_node_on(node, &args)
 }
 
 pub(crate) fn element_prototype_attach_shadow(receiver: Value, args: Vec<Value>) -> Value {
@@ -11729,14 +12083,7 @@ fn element_computed_get(node: u32, key: &str) -> Value {
                     .collect()
             }))
         }),
-        "getAttribute" => func(move |_, args| {
-            let name = arg(&args, 0);
-            with_value_text(&name, |name| {
-                with_normalized_attribute_name(node, name, |name| {
-                    dom::get_attribute(node, name).map_or(Value::Null, Value::from)
-                })
-            })
-        }),
+        "getAttribute" => func(move |_, args| html_get_attribute_on(node, &args)),
         "getAttributeNS" => func(move |_, args| {
             let namespace = normalized_namespace_argument(&arg(&args, 0));
             match dom::get_attribute_ns(node, namespace.as_deref(), &arg(&args, 1).to_js_string()) {
@@ -11788,20 +12135,7 @@ fn element_computed_get(node: u32, key: &str) -> Value {
             cache_attribute_value(node, namespace.as_deref(), &local_name, attribute.clone());
             previous
         }),
-        "setAttribute" => func(move |_, args| {
-            let requested_name = arg(&args, 0).to_js_string();
-            if !valid_attribute_name(&requested_name) {
-                dom_exception("Attribute name is not valid", "InvalidCharacterError");
-            }
-            let name = normalized_attribute_name(node, &requested_name);
-            let value = arg(&args, 1).to_js_string();
-            apply_html_attribute(node, &name, &value);
-            #[cfg(feature = "dynamic-js")]
-            if let Some(event_type) = name.strip_prefix("on").filter(|event| !event.is_empty()) {
-                crate::dynamic_script::update_inline_event_handler(node, event_type, &value);
-            }
-            Value::Undefined
-        }),
+        "setAttribute" => func(move |_, args| html_set_attribute_on(node, &args)),
         "setAttributeNS" => func(move |_, args| {
             let namespace = normalized_namespace_argument(&arg(&args, 0));
             let qualified_name = arg(&args, 1).to_js_string();
@@ -11817,10 +12151,7 @@ fn element_computed_get(node: u32, key: &str) -> Value {
             );
             Value::Undefined
         }),
-        "hasAttribute" => func(move |_, args| {
-            let name = normalized_attribute_name(node, &arg(&args, 0).to_js_string());
-            Value::Bool(dom::has_attribute(node, &name))
-        }),
+        "hasAttribute" => func(move |_, args| html_has_attribute_on(node, &args)),
         "hasAttributes" => func(move |_, _| {
             Value::Bool(dom::with_document(|document| {
                 !document
@@ -11953,45 +12284,7 @@ fn element_computed_get(node: u32, key: &str) -> Value {
         // ── Tree mutation ──
         "appendChild" => func_slice(move |_, args| append_child_on(node, args)),
         "removeChild" => func_slice(move |_, args| remove_child_on(node, args)),
-        "insertBefore" => func(move |_, args| {
-            if args.len() < 2 {
-                type_error("insertBefore requires 2 arguments");
-            }
-            let new_child = arg(&args, 0);
-            let ref_child = arg(&args, 1);
-            let inserted_node = node_id_of(&new_child);
-            if inserted_node.is_none() && new_child.get_property("nodeType").to_u32() != 9 {
-                type_error("insertBefore requires a Node as its first argument");
-            }
-            let reference = if ref_child.is_null() || ref_child.is_undefined() {
-                None
-            } else if let Some(reference) = node_id_of(&ref_child) {
-                Some(reference)
-            } else {
-                type_error("insertBefore reference must be a Node, null, or undefined");
-            };
-
-            // DOM pre-insert validates the parent and inclusive-ancestor
-            // relationship before checking whether the reference is a child,
-            // then validates the inserted node's type and document position.
-            if let Some(inserted_node) = inserted_node {
-                ensure_tree_parent_and_ancestry(node, inserted_node);
-            }
-            if let Some(reference) = reference
-                && dom::parent_node(reference) != Some(node)
-            {
-                dom_exception(
-                    "The reference node is not a child of this parent",
-                    "NotFoundError",
-                );
-            }
-            let Some(nid) = inserted_node else {
-                dom_exception("Documents cannot be inserted", "HierarchyRequestError");
-            };
-            ensure_tree_child_type_and_adopt(node, nid);
-            insert_child_or_fragment(node, nid, reference);
-            new_child
-        }),
+        "insertBefore" => func(move |_, args| insert_before_on(node, &args)),
         "moveBefore" => {
             let method = func(move |_, args| {
                 if args.len() < 2 {
@@ -12091,53 +12384,8 @@ fn element_computed_get(node: u32, key: &str) -> Value {
             method.set_property("length", Value::Number(2.0));
             method
         }
-        "replaceChild" => func(move |_, args| {
-            if args.len() < 2 {
-                type_error("replaceChild requires 2 arguments");
-            }
-            let new_child = arg(&args, 0);
-            let old_child = arg(&args, 1);
-            if !is_dom_node_value(&new_child) || !is_dom_node_value(&old_child) {
-                type_error("replaceChild requires Node arguments");
-            }
-            let inserted_node = node_id_of(&new_child);
-            if let Some(inserted_node) = inserted_node {
-                ensure_tree_parent_and_ancestry(node, inserted_node);
-            } else if matches!(dom::node_type(node), 3 | 4 | 7 | 8 | 10) {
-                dom_exception(
-                    "This node type cannot contain children",
-                    "HierarchyRequestError",
-                );
-            }
-            let Some(old_node) = node_id_of(&old_child) else {
-                dom_exception("The node is not a child of this parent", "NotFoundError");
-            };
-            if dom::parent_node(old_node) != Some(node) {
-                dom_exception("The node is not a child of this parent", "NotFoundError");
-            }
-            let Some(inserted_node) = inserted_node else {
-                dom_exception("Documents cannot be inserted", "HierarchyRequestError");
-            };
-            ensure_tree_child_type_and_adopt(node, inserted_node);
-            let old_was_connected = dom::is_connected(old_node);
-            let notify_disconnected =
-                old_was_connected && disconnected_lifecycle_may_be_observable(old_node);
-            replace_child_or_fragment(node, inserted_node, old_node);
-            release_element_subtree(old_node);
-            if notify_disconnected {
-                crate::custom_elements_web::disconnected_subtree(&old_child);
-            }
-            if dom::node_type(inserted_node) != 11 && dom::is_connected(inserted_node) {
-                crate::custom_elements_web::connected_subtree(&new_child);
-            }
-            old_child
-        }),
-        "cloneNode" => func(move |_, args| {
-            let deep = arg(&args, 0).to_bool();
-            let clone = dom::clone_node(node, deep);
-            copy_cloned_node_identity(node, clone);
-            dom_handle(clone)
-        }),
+        "replaceChild" => func(move |_, args| replace_child_on(node, &args)),
+        "cloneNode" => func(move |_, args| clone_node_on(node, &args)),
         "remove" => func(move |_, _| {
             if let Some(parent) = dom::parent_node(node) {
                 let was_connected = dom::is_connected(node);
@@ -12283,32 +12531,7 @@ fn element_computed_get(node: u32, key: &str) -> Value {
             }
             Value::Undefined
         }),
-        "replaceChildren" => func(move |_, args| {
-            let replacements = args
-                .into_iter()
-                .map(|argument| {
-                    node_id_of(&argument)
-                        .unwrap_or_else(|| dom::create_text_node(&argument.to_js_string()))
-                })
-                .collect::<Vec<_>>();
-            for replacement in &replacements {
-                ensure_tree_insertion(node, *replacement);
-            }
-            for replacement in &replacements {
-                if let Some(previous_parent) = dom::parent_node(*replacement)
-                    && previous_parent != node
-                {
-                    dom::remove_child(previous_parent, *replacement);
-                }
-            }
-            replace_all_children(node, || {
-                for replacement in &replacements {
-                    dom::append_child(node, *replacement);
-                    pin_element_subtree(*replacement);
-                }
-            });
-            Value::Undefined
-        }),
+        "replaceChildren" => func(move |_, args| replace_children_on(node, &args)),
         "insertAdjacentHTML" => func(move |_, args| {
             let position = arg(&args, 0).to_js_string().to_ascii_lowercase();
             let html = arg(&args, 1).to_js_string();
@@ -12382,23 +12605,8 @@ fn element_computed_get(node: u32, key: &str) -> Value {
             }
             Value::Null
         }),
-        "querySelector" => func(move |_, args| {
-            let sel = query_selector_argument(&args, node);
-            element_or_null(
-                query_selector_all_scoped(Some(node), &sel)
-                    .into_iter()
-                    .next(),
-            )
-        }),
-        "querySelectorAll" => func(move |_, args| {
-            let sel = query_selector_argument(&args, node);
-            node_list(
-                query_selector_all_scoped(Some(node), &sel)
-                    .into_iter()
-                    .map(dom_handle)
-                    .collect(),
-            )
-        }),
+        "querySelector" => func(move |_, args| query_selector_on(node, &args)),
+        "querySelectorAll" => func(move |_, args| query_selector_all_on(node, &args)),
         "getElementById" if dom::node_type(node) == 11 => func(move |_, args| {
             let id = arg(&args, 0).to_js_string();
             if id.is_empty() {
@@ -23402,7 +23610,11 @@ fn build_window_value() -> Value {
     insert_window_prop(
         &mut props,
         "showOpenFilePicker",
-        func(|_, _| crate::file_system_web::show_open_file_picker()),
+        func(|_, args| {
+            crate::file_system_web::show_open_file_picker(
+                args.first().cloned().unwrap_or(Value::Undefined),
+            )
+        }),
     );
     insert_window_prop(
         &mut props,
@@ -23416,7 +23628,11 @@ fn build_window_value() -> Value {
     insert_window_prop(
         &mut props,
         "showDirectoryPicker",
-        func(|_, _| crate::file_system_web::show_directory_picker()),
+        func(|_, args| {
+            crate::file_system_web::show_directory_picker(
+                args.first().cloned().unwrap_or(Value::Undefined),
+            )
+        }),
     );
     insert_window_table(
         &mut props,
@@ -24678,11 +24894,15 @@ pub fn drain_microtasks() -> usize {
         ran += crate::eventsource::poll_js_events();
         ran += crate::worker_web::poll_js_events();
         ran += crate::speech_web::poll_js_events();
+        ran += crate::speech_synthesis_web::poll_js_events();
         ran += crate::audio_web::poll_live_outputs();
         ran += crate::gamepad_web::poll();
         ran += crate::serial_web::poll_serial_io();
+        ran += crate::midi_web::poll_midi();
         ran += crate::device_access_web::poll_device_events();
         ran += crate::sensors_web::poll_platform_samples();
+        ran += crate::pressure_web::poll_platform_samples();
+        ran += crate::network_information_web::poll_platform_samples();
         ran += crate::geolocation_web::poll_platform_events();
         ran += crate::bluetooth_web::poll_platform_events();
         ran += deliver_pending_events();
@@ -24768,6 +24988,13 @@ pub fn next_timer_deadline() -> Option<Instant> {
         socket_deadline,
         script_deadline,
         crate::speech::next_deadline(),
+        crate::device_access_web::next_device_deadline(),
+        crate::sensors_web::next_sample_deadline(),
+        crate::pressure_web::next_sample_deadline(),
+        // Network Information monitoring starts with every navigator and is
+        // passive: it must not keep Node workers or standalone programs alive.
+        // The window event loop wakes itself separately to deliver changes.
+        crate::geolocation_web::next_deadline(),
     ]
     .into_iter()
     .flatten()
@@ -24784,6 +25011,16 @@ pub fn reset_bridge() {
     w3cos_core::promise::advance_realm_generation();
     ELEMENT_VALUES.with(|c| c.borrow_mut().clear());
     TREE_METHOD_CACHE.with(|cache| cache.borrow_mut().clear());
+    BUILTIN_NODE_CLONE.with(|slot| slot.borrow_mut().take());
+    BUILTIN_NODE_INSERT_BEFORE.with(|slot| slot.borrow_mut().take());
+    BUILTIN_NODE_REPLACE_CHILD.with(|slot| slot.borrow_mut().take());
+    PROTO_MISS_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.keys.clear();
+        cache.generation = 0;
+        cache.epoch = 0;
+    });
+    w3cos_core::intrinsics::clear_watched_dom_prototypes();
     DISPATCH_METHOD.with(|slot| slot.borrow_mut().take());
     DISPATCH_OVERRIDE.with(|flag| flag.set(false));
     ADD_LISTENER_METHOD.with(|slot| slot.borrow_mut().take());
@@ -24920,7 +25157,6 @@ pub fn reset_bridge() {
     crate::text_tracks_web::reset();
     crate::file_system_web::reset();
     crate::animations_web::reset();
-    #[cfg(feature = "web-media-advanced")]
     crate::audio_web::reset();
     #[cfg(any(test, feature = "web-graphics-advanced"))]
     crate::image_decoder_web::reset();
@@ -24936,6 +25172,8 @@ pub fn reset_bridge() {
     }
     crate::cookie_store_web::reset_document_context();
     crate::trusted_types_web::reset();
+    crate::media_session_host::reset();
+    crate::web_share::reset();
     crate::user_activation_web::reset();
     crate::launch_handler_web::reset_realm();
     crate::navigation_web::reset_realm();
@@ -30210,6 +30448,215 @@ mod tests {
             Value::string("intrinsic-override")
         );
         proto.delete_property("removeChild");
+
+        let inserted = document.call_method("createElement", vec![Value::string("i")]);
+        assert!(
+            div.call_method_slice("insertBefore", &[inserted.clone(), Value::Null])
+                .strict_eq(&inserted)
+        );
+        w3cos_core::class::define_field(
+            &proto,
+            "insertBefore",
+            Value::function(|_, _| Value::string("insert-override")),
+        );
+        assert_eq!(
+            div.call_method_slice(
+                "insertBefore",
+                &[
+                    document.call_method("createElement", vec![Value::string("u")]),
+                    Value::Null
+                ]
+            ),
+            Value::string("insert-override"),
+            "a warmed insertBefore cache must observe define_field overrides"
+        );
+        proto.delete_property("insertBefore");
+        assert!(
+            div.call_method_slice(
+                "insertBefore",
+                &[
+                    document.call_method("createElement", vec![Value::string("s")]),
+                    Value::Null
+                ]
+            )
+            .get_property("nodeType")
+            .to_number()
+                == 1.0
+        );
+
+        div.call_method_slice(
+            "setAttribute",
+            &[Value::string("data-v"), Value::string("1")],
+        );
+        w3cos_core::object_value().call_method(
+            "assign",
+            vec![
+                proto.clone(),
+                Value::object(HashMap::from([(
+                    "setAttribute".into(),
+                    Value::function(|_, _| Value::string("attr-override")),
+                )])),
+            ],
+        );
+        assert_eq!(
+            div.call_method_slice(
+                "setAttribute",
+                &[Value::string("data-v"), Value::string("2")]
+            ),
+            Value::string("attr-override"),
+            "Object.assign onto a warmed prototype must invalidate setAttribute"
+        );
+        proto.delete_property("setAttribute");
+        div.call_method_slice(
+            "setAttribute",
+            &[Value::string("data-v"), Value::string("3")],
+        );
+        assert_eq!(
+            div.call_method_slice("getAttribute", &[Value::string("data-v")])
+                .to_js_string(),
+            "3"
+        );
+    }
+
+    #[test]
+    fn cached_dom_property_lookup_invalidates_prototype_overrides() {
+        setup();
+        let document = document_value();
+        let span = document.call_method("createElement", vec![Value::string("span")]);
+        document
+            .get_property("body")
+            .call_method("appendChild", vec![span.clone()]);
+        span.set_property("className", Value::string("bench active"));
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "bench active"
+        );
+        assert!(
+            span.get_property("parentNode")
+                .strict_eq(&document.get_property("body"))
+        );
+
+        let proto = window_value()
+            .get_property("HTMLSpanElement")
+            .get_property("prototype");
+        proto.set_property(
+            "__w3cos_getter_className",
+            Value::function(|_, _| Value::string("getter-override")),
+        );
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "getter-override",
+            "a prototype getter installed after a warmed miss must win"
+        );
+        proto.delete_property("__w3cos_getter_className");
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "bench active"
+        );
+
+        w3cos_core::object_value().call_method(
+            "assign",
+            vec![
+                proto.clone(),
+                Value::object(HashMap::from([(
+                    "parentNode".into(),
+                    Value::string("assign-parent"),
+                )])),
+            ],
+        );
+        assert_eq!(
+            span.get_property("parentNode").to_js_string(),
+            "assign-parent",
+            "Object.assign onto a warmed prototype must invalidate the property cache"
+        );
+        proto.delete_property("parentNode");
+        assert!(
+            span.get_property("parentNode")
+                .strict_eq(&document.get_property("body"))
+        );
+
+        w3cos_core::intrinsics::copy_data_properties(
+            &proto,
+            &Value::object(HashMap::from([(
+                "className".into(),
+                Value::string("spread-class"),
+            )])),
+        );
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "spread-class",
+            "object spread onto a warmed prototype must invalidate the property cache"
+        );
+        proto.delete_property("className");
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "bench active"
+        );
+
+        w3cos_core::class::define_field(&proto, "className", Value::string("field-class"));
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "field-class",
+            "class::define_field must invalidate the property cache"
+        );
+        proto.delete_property("className");
+
+        w3cos_core::class::define_property(
+            &proto,
+            "className",
+            &Value::object(HashMap::from([(
+                "get".into(),
+                Value::function(|_, _| Value::string("defined-getter")),
+            )])),
+        );
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "defined-getter",
+            "an object-literal accessor installed with defineProperty must win"
+        );
+        proto.delete_property("className");
+        proto.delete_property("__w3cos_getter_className");
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "bench active"
+        );
+
+        let custom = Value::object(HashMap::from([(
+            "className".into(),
+            Value::string("custom-proto"),
+        )]));
+        let _ = span.get_property("constructor");
+        w3cos_core::class::set_prototype_of(&span, &custom);
+        assert_eq!(
+            span.get_property("className").to_js_string(),
+            "custom-proto",
+            "a custom prototype must not reuse the builtin miss cache"
+        );
+
+        let hits = Rc::new(Cell::new(0u32));
+        let observed = Rc::clone(&hits);
+        let handler = ProxyBuilder::new()
+            .get(move |_target, key, _receiver| {
+                if key == "className" {
+                    observed.set(observed.get() + 1);
+                    return Value::string("proxy-class");
+                }
+                Value::Undefined
+            })
+            .build();
+        let proxy = Value::proxied_host_object(&[], handler);
+        let proxied = document.call_method("createElement", vec![Value::string("span")]);
+        let _ = proxied.get_property("constructor");
+        w3cos_core::class::set_prototype_of(&proxied, &proxy);
+        assert_eq!(
+            proxied.get_property("className").to_js_string(),
+            "proxy-class"
+        );
+        assert_eq!(
+            hits.get(),
+            1,
+            "a Proxy prototype must keep running its get trap"
+        );
     }
 
     #[test]
@@ -36778,6 +37225,12 @@ try {
             assert!(window.get_property(name).is_undefined(), "{name}");
         }
         assert!(window.get_property("SpeechRecognition").is_function());
+        assert!(window.get_property("speechSynthesis").is_object());
+        assert!(
+            window
+                .get_property("SpeechSynthesisUtterance")
+                .is_function()
+        );
         let navigator = window.get_property("navigator");
         assert!(navigator.get_property("mediaDevices").is_undefined());
         assert!(navigator.get_property("mediaSession").is_undefined());

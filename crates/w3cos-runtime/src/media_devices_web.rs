@@ -11,9 +11,12 @@
 //! microphones come from [`crate::audio_input`] (cpal on desktop):
 //! `enumerateDevices()` hides labels until the `microphone` capability is
 //! granted, and `getUserMedia({audio})` opens a live input stream whose PCM
-//! feeds `MediaStreamAudioSourceNode`. The facade remains standards-shaped
-//! when no adapter is present by rejecting `getUserMedia` with a named
-//! DOM-style error.
+//! feeds `MediaStreamAudioSourceNode`. When the host has registered no
+//! `audiooutput`, speakers come from [`crate::audio_device`]: labels stay empty
+//! until `speaker-selection` or `microphone` is granted, and
+//! `AudioContext.setSinkId` uses the hashed ids. The facade remains
+//! standards-shaped when no adapter is present by rejecting `getUserMedia`
+//! with a named DOM-style error.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -585,7 +588,7 @@ fn store_capture_frame(id: &str, width: u32, height: u32, png: Vec<u8>) {
 }
 
 /// Opaque, stable `deviceId`/`groupId` derived from a host key.
-fn opaque_id(key: &str) -> String {
+pub(crate) fn opaque_id(key: &str) -> String {
     ring::digest::digest(
         &ring::digest::SHA256,
         format!("w3cos-media:{key}").as_bytes(),
@@ -1010,6 +1013,57 @@ fn install_mic_accessors(track: &Value, audibility: Arc<crate::audio_input::Audi
             Value::Undefined
         }),
     );
+}
+
+/// Whether `setSinkId` may use this `deviceId`.
+pub(crate) fn audio_output_id_is_known(id: &str) -> bool {
+    if id.is_empty() {
+        return true;
+    }
+    let host = DEVICES.with(|devices| {
+        devices
+            .borrow()
+            .iter()
+            .any(|device| device.kind == "audiooutput" && device.device_id == id)
+    });
+    host || crate::audio_device::list_outputs()
+        .iter()
+        .any(|device| opaque_id(&device.device_key) == id)
+}
+
+/// cpal key for a hashed `deviceId`, when the speaker is a real output device.
+pub(crate) fn audio_output_device_key(id: &str) -> Option<String> {
+    crate::audio_device::list_outputs()
+        .into_iter()
+        .find(|device| opaque_id(&device.device_key) == id)
+        .map(|device| device.device_key)
+}
+
+/// Platform speakers, used only when the host registered no `audiooutput`.
+fn platform_speakers() -> Vec<(MediaDevice, crate::audio_device::OutputDevice)> {
+    let host_has_output = DEVICES.with(|devices| {
+        devices
+            .borrow()
+            .iter()
+            .any(|device| device.kind == "audiooutput")
+    });
+    if host_has_output {
+        return Vec::new();
+    }
+    crate::audio_device::list_outputs()
+        .into_iter()
+        .map(|speaker| {
+            (
+                MediaDevice {
+                    device_id: opaque_id(&speaker.device_key),
+                    kind: "audiooutput".into(),
+                    label: speaker.label.clone(),
+                    group_id: opaque_id(&speaker.group_key),
+                },
+                speaker,
+            )
+        })
+        .collect()
 }
 
 /// Platform microphones, used only when the host registered no `audioinput`.
@@ -1769,6 +1823,19 @@ pub fn media_devices_value() -> Value {
                     group_id: String::new(),
                 }));
             }
+            let speakers = platform_speakers();
+            if crate::capability_gate::is_granted("speaker-selection")
+                || crate::capability_gate::is_granted("microphone")
+            {
+                devices.extend(speakers.iter().map(|(device, _)| device_value(device)));
+            } else if !speakers.is_empty() {
+                devices.push(device_value(&MediaDevice {
+                    device_id: String::new(),
+                    kind: "audiooutput".into(),
+                    label: String::new(),
+                    group_id: String::new(),
+                }));
+            }
             w3cos_core::promise::resolve(vec![Value::array(devices)])
         }),
     );
@@ -1859,6 +1926,7 @@ pub fn set_permission_denied(denied: bool) {
 pub fn reset() {
     crate::audio_input::reset_tracks();
     crate::audio_input::reset_overrides();
+    crate::audio_device::reset_overrides();
     crate::camera::reset_tracks();
     crate::camera::reset_overrides();
     DEVICES.with(|devices| devices.borrow_mut().clear());
@@ -2805,6 +2873,44 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(!labels.iter().any(|label| label == "Fixture Microphone"));
+
+        crate::capability_gate::reset();
+        reset();
+    }
+
+    #[test]
+    fn platform_speakers_enumerate_behind_permission() {
+        reset();
+        crate::capability_gate::reset();
+        crate::audio_device::set_output_override(Some(vec![crate::audio_device::OutputDevice {
+            label: "Fixture Speakers".into(),
+            device_key: "media-test:speakers".into(),
+            group_key: "media-test:group".into(),
+            is_default: true,
+        }]));
+        let media = media_devices_value();
+        let (ok, listed) = settle(media.call_method("enumerateDevices", vec![]));
+        assert!(ok);
+        assert_eq!(listed.get_property("length").to_number(), 1.0);
+        let hidden = listed.get_property("0");
+        assert_eq!(hidden.get_property("kind").to_js_string(), "audiooutput");
+        assert_eq!(hidden.get_property("label").to_js_string(), "");
+        assert_eq!(hidden.get_property("deviceId").to_js_string(), "");
+
+        crate::capability_gate::grant("speaker-selection");
+        let (_, listed) = settle(media.call_method("enumerateDevices", vec![]));
+        let device = listed.get_property("0");
+        assert_eq!(
+            device.get_property("label").to_js_string(),
+            "Fixture Speakers"
+        );
+        let device_id = device.get_property("deviceId").to_js_string();
+        assert_eq!(device_id.len(), 64);
+        assert!(audio_output_id_is_known(&device_id));
+        assert_eq!(
+            audio_output_device_key(&device_id).as_deref(),
+            Some("media-test:speakers")
+        );
 
         crate::capability_gate::reset();
         reset();

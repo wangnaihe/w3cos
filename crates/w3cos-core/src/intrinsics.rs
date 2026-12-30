@@ -30,6 +30,28 @@ pub fn divide(lhs: &Value, rhs: &Value) -> Value {
     lhs.js_div(rhs)
 }
 
+/// ECMAScript `%` of two Numbers. Integral operands inside the f64 integer
+/// range use integer remainder and skip `fmod`.
+pub fn remainder_number(lhs: f64, rhs: f64) -> f64 {
+    if lhs.is_finite()
+        && rhs.is_finite()
+        && rhs != 0.0
+        && lhs.fract() == 0.0
+        && rhs.fract() == 0.0
+        && lhs.abs() < 9_007_199_254_740_992.0
+        && rhs.abs() < 9_007_199_254_740_992.0
+    {
+        let rem = ((lhs as i64) % (rhs as i64)) as f64;
+        // Integer remainder yields +0. ECMAScript keeps the dividend sign, so
+        // `-6 % 3` and `-0 % 5` are -0.
+        if rem == 0.0 && lhs.is_sign_negative() {
+            return -0.0;
+        }
+        return rem;
+    }
+    lhs % rhs
+}
+
 pub fn remainder(lhs: &Value, rhs: &Value) -> Value {
     lhs.js_rem(rhs)
 }
@@ -86,6 +108,25 @@ pub fn f64_to_uint32(number: f64) -> u32 {
         return 0;
     }
     number.trunc().rem_euclid(4_294_967_296.0) as u32
+}
+
+/// ECMAScript `ToUint32` of an already-converted Number.
+///
+/// Values in the common `0 .. 2^32` range truncate toward zero with a cast.
+/// Larger and negative inputs still wrap with modulo `2^32`. This avoids
+/// `rem_euclid`/`fmod` on the hot `>>>` path used by scanners and checksums.
+pub fn to_uint32_number(number: f64) -> u32 {
+    if !number.is_finite() || number == 0.0 {
+        return 0;
+    }
+    if (0.0..4_294_967_296.0).contains(&number) {
+        return number as u32;
+    }
+    let truncated = number.trunc();
+    if (0.0..4_294_967_296.0).contains(&truncated) {
+        return truncated as u32;
+    }
+    truncated.rem_euclid(4_294_967_296.0) as u32
 }
 
 /// ECMAScript ToInt32 on an unboxed number (wraps modulo 2^32).
@@ -807,6 +848,12 @@ thread_local! {
     /// Kept separate from DOM fusion/tree mutation so ordinary application
     /// objects with a `matches` property cannot invalidate those hot paths.
     static MATCHES_SHAPE_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    /// Prototype identities whose unshadowed DOM lookups are cached. A write
+    /// to one of these objects must move the shape epoch even when the key is
+    /// not in the fused-create watch list (`parentNode`, `childNodes`, ...).
+    static WATCHED_DOM_PROTOTYPES: std::cell::RefCell<
+        std::collections::HashSet<u64, crate::fxhash::FxBuildHasher>,
+    > = std::cell::RefCell::new(std::collections::HashSet::default());
 }
 
 /// Stamp sampled once per fused create loop. The fast path compares it on
@@ -833,6 +880,35 @@ pub fn bump_matches_shape_for_key(key: &str) {
         "matches" | "__w3cos_getter_matches" | "__w3cos_setter_matches"
     ) {
         bump_matches_shape();
+    }
+}
+
+/// Remember a prototype object that a cached DOM lookup treated as clean.
+pub fn watch_dom_prototype(prototype: &crate::Value) {
+    if let Some(bits) = prototype.object_identity_bits() {
+        WATCHED_DOM_PROTOTYPES.with(|watched| {
+            watched.borrow_mut().insert(bits);
+        });
+    }
+}
+
+/// Drop prototype-identity watches after a realm reset. Cached proofs already
+/// miss because the realm generation changed.
+pub fn clear_watched_dom_prototypes() {
+    WATCHED_DOM_PROTOTYPES.with(|watched| watched.borrow_mut().clear());
+}
+
+/// Bump the shape epoch when `object` is a watched DOM prototype.
+///
+/// Ordinary object writes stay off this path so unrelated field stores do not
+/// disable fused create. Prototype overrides of any key still invalidate.
+pub fn note_watched_prototype_write(object: &crate::Value) {
+    let Some(bits) = object.object_identity_bits() else {
+        return;
+    };
+    let watched = WATCHED_DOM_PROTOTYPES.with(|watched| watched.borrow().contains(&bits));
+    if watched {
+        bump_dom_shape();
     }
 }
 
@@ -1566,6 +1642,20 @@ mod tests {
             Value::Number(2_147_483_647.0)
         );
         assert_eq!(bitwise_not(&Value::Number(0.0)), Value::Number(-1.0));
+        assert_eq!(to_uint32_number(-1.0), 4_294_967_295);
+        assert_eq!(to_uint32_number(4_294_967_296.0), 0);
+        assert_eq!(to_uint32_number(4_294_967_297.9), 1);
+        assert_eq!(remainder_number(10.0, 3.0), 1.0);
+        assert_eq!(remainder_number(-5.0, 3.0), -2.0);
+        assert_eq!(remainder_number(5.0, -3.0), 2.0);
+        assert!(remainder_number(-0.0, 5.0).is_sign_negative());
+        assert!(remainder_number(-6.0, 3.0).is_sign_negative());
+        assert!(!remainder_number(6.0, 3.0).is_sign_negative());
+        assert!(!remainder_number(0.0, -5.0).is_sign_negative());
+        assert_eq!(
+            unsigned_right_shift(&Value::Number(6_600_000_000.0), &Value::Number(0.0)),
+            Value::Number(2_305_032_704.0)
+        );
     }
 
     #[test]

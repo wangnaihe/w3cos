@@ -8,7 +8,7 @@ description = "W3C OS native runtime — layout engine, renderer, window manager
 autobins = false
 
 [features]
-default = ["gpu", "cpu-render", "skia", "web-graphics-advanced", "web-media-advanced", "web-gamepad", "web-device-access", "web-sensors", "web-serial", "web-geolocation", "web-bluetooth", "host-tray", "host-keyring", "image-png", "image-jpeg", "image-webp", "image-gif", "image-bmp", "image-ico"]
+default = ["gpu", "cpu-render", "skia", "web-graphics-advanced", "web-media-advanced", "web-gamepad", "web-device-access", "web-sensors", "web-serial", "web-midi", "web-geolocation", "web-bluetooth", "host-tray", "host-keyring", "host-file-picker", "host-speech-synthesis", "host-eyedropper", "host-badging", "host-web-share", "host-media-session", "webnn-extended", "image-png", "image-jpeg", "image-webp", "image-gif", "image-bmp", "image-ico"]
 gpu = ["dep:vello", "dep:skrifa", "dep:pollster", "dep:bytemuck"]
 cpu-render = ["dep:tiny-skia", "dep:softbuffer"]
 skia = ["dep:skia-safe", "skia-safe/svg", "dep:rustybuzz", "dep:unicode-ccc"]
@@ -16,7 +16,7 @@ web-graphics-advanced = ["dep:naga"]
 # Includes real-time Web Audio output and microphone capture through cpal
 # on desktop targets, plus macOS AVFoundation and Windows Media Foundation
 # cameras through nokhwa. Linux V4L2 capture does not use this feature.
-web-media-advanced = ["dep:cpal", "dep:nokhwa", "dep:nokhwa-bindings-macos"]
+web-media-advanced = ["dep:cpal", "dep:nokhwa", "dep:nokhwa-bindings-macos", "dep:symphonia"]
 # Gamepad discovery and dual-rumble through gilrs on macOS, Windows and Linux
 # desktop. Linux links libudev; CI images install libudev-dev. Android, iOS
 # and OHOS do not enable the adapter.
@@ -24,6 +24,10 @@ web-gamepad = ["dep:gilrs"]
 # Host serial ports for navigator.serial on macOS, Windows, and Linux desktop.
 # The serialport crate leaves libudev off; Linux USB ids come from sysfs.
 web-serial = ["dep:serialport"]
+# Desktop Web MIDI through midir (Linux ALSA, macOS CoreMIDI, Windows WinMM).
+# CI already installs libasound2-dev for cpal. Ordinary AOT linkage leaves this
+# off so midir / ALSA do not enter the size-audit probe.
+web-midi = ["dep:midir"]
 # Desktop WebHID (hidapi hidraw) and WebUSB (nusb). The crates are desktop-only,
 # so Android, iOS, and OHOS keep the truthful rejection path.
 web-device-access = ["dep:hidapi", "dep:nusb"]
@@ -58,6 +62,42 @@ web-bluetooth = ["dep:btleplug", "dep:tokio", "dep:uuid", "dep:futures"]
 # default feature set and the desktop shell turn them back on.
 host-tray = ["dep:tray-icon"]
 host-keyring = ["dep:keyring"]
+# Desktop File System Access pickers (`showOpenFilePicker`,
+# `showSaveFilePicker`, `showDirectoryPicker`) and `w3cos.dialog`. Linux uses
+# XDG Desktop Portal (`rfd` + `ashpd`) and does not link GTK. Ordinary AOT
+# linkage leaves this off. The default feature set and the desktop shell
+# turn it back on.
+host-file-picker = ["dep:rfd"]
+# Desktop `window.speechSynthesis`. Linux talks to Speech Dispatcher over
+# its SSIP unix socket, then `espeak-ng` as a process; neither path links
+# `libspeechd` or `libespeak`. macOS uses AVSpeechSynthesizer (objc2) and
+# Windows uses SAPI. Ordinary AOT linkage leaves this off.
+host-speech-synthesis = ["dep:objc2_06", "dep:windows"]
+# Desktop `EyeDropper.open()`. No extra crates: Linux uses the existing X11
+# FFI, macOS CoreGraphics, Windows GDI. Ordinary AOT linkage leaves this
+# off so generated apps do not grab the pointer unless they opt in.
+host-eyedropper = []
+# Desktop `navigator.setAppBadge` / `clearAppBadge` on the host application
+# icon. No extra crates: Linux Unity LauncherEntry over the existing session
+# bus client, macOS NSDockTile, Windows ITaskbarList3 overlay. Ordinary AOT
+# linkage leaves this off.
+host-badging = []
+# Desktop `navigator.share`. Linux uses the XDG Desktop Portal OpenURI
+# chooser through zbus (no GTK). macOS uses NSSharingServicePicker (objc2
+# + AppKit). Windows uses DataTransferManager. Ordinary AOT linkage leaves
+# this off. The default feature set and the desktop shell turn it back on.
+host-web-share = ["dep:zbus", "dep:objc2_06", "dep:objc2-foundation", "dep:windows"]
+# Desktop `navigator.mediaSession` media-center publication. Linux exports
+# MPRIS on the existing session-bus client (no extra crates). macOS uses
+# MPNowPlayingInfoCenter / MPRemoteCommandCenter (objc2). Windows uses
+# SystemMediaTransportControls. Ordinary AOT linkage leaves this off.
+host-media-session = ["dep:objc2_06", "dep:objc2-foundation", "dep:windows"]
+# CPU `reshape` / `softmax` / `gemm` / `conv2d` on the existing WebNN backend.
+# Ordinary AOT linkage leaves this off. The crate `default` set and
+# `w3cos-shell` turn it on. A `default-features = false` build, including a
+# generated app, enables it with Cargo feature `webnn-extended` or
+# `W3COS_RUNTIME_FEATURES=webnn-extended`. No extra crates.
+webnn-extended = []
 # `image/avif` is an encoder backed by ravif/rav1e; it does not provide AVIF
 # decoding. Keep it outside the ordinary browser/mobile raster closure until an
 # application exposes an actual AVIF encoding surface.
@@ -102,6 +142,10 @@ w3cos-vm = { workspace = true, optional = true }
 url = { workspace = true }
 base64 = { version = "0.22", optional = true }
 ring = "0.17"
+# Compressed decode for `BaseAudioContext.decodeAudioData`. Pure Rust; the
+# default codec set is trimmed to WAV/PCM, MP3, OGG/Vorbis, and FLAC.
+# Ordinary AOT linkage leaves `web-media-advanced` off, so this crate is not linked.
+symphonia = { version = "0.5", optional = true, default-features = false, features = ["wav", "pcm", "mp3", "ogg", "vorbis", "flac"] }
 # Web Crypto algorithms that `ring` does not cover (RSA, P-256/384/521,
 # Ed25519/X25519, AES-CBC/CTR/KW, AES-192, variable-length AES-GCM).
 aes = "0.9"
@@ -215,7 +259,8 @@ glob = { workspace = true }
 tungstenite = { workspace = true }
 # rfd 0.15.4+ enables xdg-portal by default on Linux; that backend's build.rs
 # requires an async runtime feature even when we only call the sync FileDialog API.
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+# Optional so ordinary AOT linkage does not compile ashpd / rfd.
+rfd = { version = "0.15", default-features = false, optional = true, features = ["xdg-portal", "tokio"] }
 # Default `v1` feature: macOS Keychain, Windows Credential Manager, and the
 # Secret Service over D-Bus (the service libsecret talks to) on Linux.
 keyring = { version = "4.2", optional = true }
@@ -230,6 +275,9 @@ futures = { version = "0.3", optional = true, default-features = false, features
 # Web Serial. The serialport crate leaves libudev off; USB
 # vendor and product ids still come from sysfs on Linux.
 serialport = { version = "4.10", default-features = false, optional = true }
+# Web MIDI. Linux talks to the ALSA sequencer (libasound, already a CI
+# dependency for cpal). Jack stays off. macOS is CoreMIDI, Windows is WinMM.
+midir = { version = "0.10", optional = true }
 # Pure Rust USB. No libusb.
 nusb = { version = "0.2.8", optional = true }
 # System tray. `ksni` is the Linux StatusNotifierItem backend (the protocol
@@ -244,7 +292,7 @@ gilrs = { version = "0.11", optional = true }
 # hidraw without libusb: `linux-native-basic-udev` talks to hidraw through
 # sysfs and does not link libudev or libusb.
 [target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
-zbus = { version = "5", optional = true, default-features = false, features = ["blocking-api"] }
+zbus = { version = "5", optional = true, default-features = false, features = ["async-io", "blocking-api"] }
 hidapi = { version = "2.6.7", optional = true, default-features = false, features = ["linux-native-basic-udev"] }
 
 # macOS (Notification Center) and Windows (toasts) keep notify-rust. Linux desktop
@@ -254,7 +302,7 @@ hidapi = { version = "2.6.7", optional = true, default-features = false, feature
 notify-rust = "4"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.61", optional = true, features = ["Devices_Geolocation", "Foundation"] }
+windows = { version = "0.61", optional = true, features = ["ApplicationModel_DataTransfer", "Devices_Geolocation", "Foundation", "Media", "Storage", "Win32_Foundation", "Win32_Media_Speech", "Win32_System_Com", "Win32_System_WinRT", "Win32_UI_WindowsAndMessaging"] }
 nokhwa = { version = "0.10.11", default-features = false, optional = true, features = ["input-msmf", "decoding"] }
 hidapi = { version = "2.6.7", optional = true, default-features = false, features = ["windows-native"] }
 

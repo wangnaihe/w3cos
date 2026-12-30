@@ -3099,7 +3099,7 @@ fn direct_string_callees(
     module: &BundledModule,
     w3ir_module: &w3cos_ir::Module,
     boxed: &HashMap<u32, (String, usize)>,
-) -> HashMap<u32, (String, Vec<usize>)> {
+) -> HashMap<u32, (String, Vec<usize>, Vec<usize>)> {
     let mut callees = HashMap::new();
     for symbol in bundle
         .symbols
@@ -3125,6 +3125,16 @@ fn direct_string_callees(
         if indexes.is_empty() {
             continue;
         }
+        let string_ids = params.iter().copied().collect::<HashSet<_>>();
+        let numeric = crate::w3ir_aot::numeric_companion_params(function, &string_ids)
+            .iter()
+            .filter_map(|id| {
+                function
+                    .parameters
+                    .iter()
+                    .position(|binding| binding.0 == *id)
+            })
+            .collect::<Vec<_>>();
         for (binding, (target, _)) in boxed {
             if target == &format!("{}_boxed_direct", symbol.bundled_name) {
                 callees.insert(
@@ -3132,6 +3142,7 @@ fn direct_string_callees(
                     (
                         format!("{}_str_direct", symbol.bundled_name),
                         indexes.clone(),
+                        numeric.clone(),
                     ),
                 );
             }
@@ -4177,6 +4188,15 @@ mod tests {
         assert!(!manifest.contains("\"skia\""));
         assert!(!manifest.contains("\"gpu\""));
         assert!(!manifest.contains("\"cpu-render\""));
+        assert!(!manifest.contains("host-file-picker"));
+        assert!(!manifest.contains("host-speech-synthesis"));
+        assert!(!manifest.contains("host-eyedropper"));
+        assert!(!manifest.contains("host-badging"));
+        assert!(!manifest.contains("host-web-share"));
+        assert!(!manifest.contains("host-media-session"));
+        assert!(!manifest.contains("host-tray"));
+        assert!(!manifest.contains("host-keyring"));
+        assert!(!manifest.contains("webnn-extended"));
     }
 
     #[test]
@@ -4834,6 +4854,46 @@ export function main() { return run("abc") + scan(1); }
         assert!(
             code.contains("num_bindings"),
             "string scan induction locals should live in num_bindings: {code}"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn string_entry_unboxes_numeric_companion_and_guards_it() {
+        let root = fixture_root("w3cos_esm_codegen_numeric_companion");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let source = r#"
+function fold(sum, text) {
+  for (var i = 0; i < text.length; i++) sum = (sum * 31 + text.charCodeAt(i)) % 1000000007;
+  return sum;
+}
+function callMissing() { return fold(1); }
+function callReady(text) { return fold(7, text); }
+function callBoxed(text) { return fold("x", text); }
+export function main() { return callReady("ab") + callMissing() + callBoxed("ab"); }
+"#;
+        std::fs::write(root.join("src/app.js"), source).unwrap();
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.js"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.js"));
+        let code = try_generate_with_bodies(&bundle).unwrap();
+        assert!(
+            code.contains("m0_fold_str_direct("),
+            "numeric companion scan should use the String-parameter entry: {code}"
+        );
+        assert!(
+            code.contains("__w3cos_sarg_0.as_number().is_some()"),
+            "String entry must fall back unless the numeric companion is a Number: {code}"
+        );
+        assert!(
+            code.contains("__w3cos_sarg_1.as_js_string().is_some()"),
+            "String entry must still prove the string parameter: {code}"
+        );
+        assert!(
+            code.contains("num_bindings"),
+            "numeric companion and scan locals should live in num_bindings: {code}"
         );
         std::fs::remove_dir_all(root).ok();
     }
@@ -7445,6 +7505,175 @@ fn main() {
     }
 
     #[test]
+    fn generated_bundle_runs_file_system_access_pickers() {
+        let root = fixture_root("w3cos_esm_codegen_file_system_access");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/app.ts"),
+            r#"let pickerLog = "";
+export function pickerShape() {
+  return typeof showOpenFilePicker + ":" + typeof showSaveFilePicker + ":" +
+    typeof showDirectoryPicker + ":" + typeof FileSystemFileHandle + ":" +
+    typeof FileSystemDirectoryHandle + ":" +
+    (window.showOpenFilePicker === showOpenFilePicker);
+}
+export function startPickers() {
+  pickerLog = "";
+  showOpenFilePicker({
+    multiple: true,
+    excludeAcceptAllOption: true,
+    types: [{ description: "Text", accept: { "text/plain": [".txt"] } }]
+  }).then((files) => {
+    pickerLog += files.length + ":" + files[0].name + ":" +
+      (files[0] instanceof FileSystemFileHandle);
+    return files[0].getFile();
+  }).then((file) => {
+    pickerLog += ":" + file.text();
+    return showDirectoryPicker({ mode: "readwrite" });
+  }).then((dir) => {
+    pickerLog += ":" + dir.kind + ":" + (dir instanceof FileSystemDirectoryHandle);
+    return dir.getFileHandle("from-js.txt", { create: true });
+  }).then((handle) => handle.createWritable()).then((writable) => {
+    writable.write("js-write");
+    pickerLog += ":wrote";
+    return showSaveFilePicker({ suggestedName: "saved.txt" });
+  }).then((handle) => {
+    pickerLog += ":" + handle.name;
+    return handle.createWritable();
+  }).then((writable) => {
+    writable.write("saved-js");
+    pickerLog += ":saved";
+  });
+  return "started";
+}
+export function getPickerLog() { return pickerLog; }
+let cancelLog = "";
+export function startCancel() {
+  cancelLog = "";
+  showOpenFilePicker().catch((error) => { cancelLog = error.name; });
+  showSaveFilePicker().catch((error) => { cancelLog += ":" + error.name; });
+  showDirectoryPicker().catch((error) => { cancelLog += ":" + error.name; });
+  return "started";
+}
+export function getCancelLog() { return cancelLog; }"#,
+        )
+        .unwrap();
+
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.ts"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.ts"));
+        let code = generate_with_bodies(&bundle);
+        assert!(
+            code.contains("w3cos_runtime::jsdom::window_value()"),
+            "bundle should reference the jsdom bridge: {code}"
+        );
+
+        let crate_dir = root.join("bundle_run");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let core_path = manifest_dir.join("../../crates/w3cos-core");
+        let runtime_path = manifest_dir.join("../../crates/w3cos-runtime");
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            runtime_fixture_manifest(
+                "file_system_access_run",
+                "2021",
+                &core_path,
+                &runtime_path,
+                "",
+            ),
+        )
+        .unwrap();
+        let main_rs = format!(
+            "#![allow(dead_code, unused_imports, unused_variables, unused_mut, non_upper_case_globals, unreachable_code, clippy::all)]\n{code}\n{}",
+            r#"
+fn main() {
+    let _ = run_entry();
+    let r = m0::m0_pickerShape(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "function:function:function:function:function:true",
+        "File System Access picker identities: {r:?}"
+    );
+
+    let root = std::env::temp_dir().join(format!(
+        "w3cos-esm-picker-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("note.txt"), "hello-picker").unwrap();
+    std::fs::write(root.join("skip.bin"), [1, 2, 3]).unwrap();
+    w3cos_runtime::capability_gate::grant("file-system");
+    w3cos_runtime::file_system_web::set_native_directory(Some(root.clone()));
+
+    let r = m0::m0_startPickers(vec![]);
+    assert_eq!(r.to_js_string(), "started");
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getPickerLog(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "1:note.txt:true:hello-picker:directory:true:wrote:saved.txt:saved",
+        "picker options, handles and real path I/O: {r:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("from-js.txt")).unwrap(),
+        "js-write"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("saved.txt")).unwrap(),
+        "saved-js"
+    );
+
+    w3cos_runtime::file_system_web::set_native_directory(None);
+    w3cos_runtime::file_system_web::set_picker_aborted(true);
+    let r = m0::m0_startCancel(vec![]);
+    assert_eq!(r.to_js_string(), "started");
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getCancelLog(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "AbortError:AbortError:AbortError",
+        "picker cancellation: {r:?}"
+    );
+    w3cos_runtime::file_system_web::set_picker_aborted(false);
+    w3cos_runtime::capability_gate::reset();
+    let _ = std::fs::remove_dir_all(&root);
+    println!("W3COS_FILE_SYSTEM_ACCESS_E2E_OK");
+}
+"#
+        );
+        std::fs::write(crate_dir.join("src/main.rs"), main_rs).unwrap();
+
+        let target_dir = manifest_dir.join("../../target");
+        let output = std::process::Command::new("cargo")
+            .arg("run")
+            .arg("--offline")
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .current_dir(&crate_dir)
+            .output()
+            .expect("cargo should be available");
+
+        assert!(
+            output.status.success(),
+            "generated File System Access bundle should build and run.\n--- code ---\n{code}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("W3COS_FILE_SYSTEM_ACCESS_E2E_OK"),
+            "File System Access assertions should pass: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
     fn generated_bundle_runs_jsdom_globals() {
         let root = fixture_root("w3cos_esm_codegen_globals_jsdom");
         std::fs::create_dir_all(root.join("src")).unwrap();
@@ -8024,6 +8253,19 @@ export function webShareShape() {
     navigator.canShare({ url: "javascript:bad()" }) + ":" + webShareLog;
 }
 export function getWebShareLog() { return webShareLog; }
+let webShareHostLog = "";
+export function webShareHostShape() {
+  webShareHostLog = "";
+  navigator.share({
+    title: "W3COS",
+    text: "aligned",
+    url: "https://example.test/share"
+  }).then(() => { webShareHostLog = "ok"; }).catch((error) => {
+    webShareHostLog = error.name;
+  });
+  return webShareHostLog;
+}
+export function getWebShareHostLog() { return webShareHostLog; }
 let wakeLockLog = "";
 export function wakeLockShape() {
   navigator.wakeLock.request("screen").then((sentinel) => {
@@ -8085,21 +8327,41 @@ export function managerIdentityShape() {
     typeof navigator.mediaDevices.setCaptureHandleConfig + ":" + errors.join(",");
 }
 export function getPermissionsLog() { return permissionsLog; }
+let networkInformationChangeLog = "";
 export function networkInformationShape() {
   const connection = navigator.connection;
+  const types = ["bluetooth", "cellular", "ethernet", "none", "wifi", "wimax", "other", "unknown"];
+  const ect = ["slow-2g", "2g", "3g", "4g"];
+  connection.addEventListener("change", () => {
+    networkInformationChangeLog = connection.type + ":" + connection.effectiveType + ":" +
+      connection.downlink + ":" + connection.rtt + ":" + connection.saveData;
+  });
   return typeof NetworkInformation + ":" +
     (connection instanceof NetworkInformation) + ":" +
     (connection === navigator.mozConnection) + ":" +
     (connection === navigator.webkitConnection) + ":" +
-    connection.type + ":" + connection.effectiveType + ":" +
-    connection.downlink + ":" + connection.rtt + ":" +
-    connection.saveData + ":" + typeof connection.addEventListener;
+    types.includes(connection.type) + ":" +
+    ect.includes(connection.effectiveType) + ":" +
+    (typeof connection.downlink === "number") + ":" +
+    (typeof connection.rtt === "number") + ":" +
+    (typeof connection.saveData === "boolean") + ":" +
+    typeof connection.addEventListener;
 }
+export function getNetworkInformationChangeLog() { return networkInformationChangeLog; }
 let storageManagerLog = "";
 export function storageManagerShape() {
   navigator.storage.estimate().then((estimate) => {
-    storageManagerLog = estimate.usage + ":" + estimate.quota + ":" +
-      typeof estimate.usageDetails;
+    storageManagerLog = [
+      typeof estimate.usage,
+      typeof estimate.quota,
+      estimate.quota > 0,
+      estimate.usage >= 0 && estimate.usage <= estimate.quota,
+      typeof estimate.usageDetails,
+      typeof estimate.usageDetails.indexedDB,
+      typeof estimate.usageDetails.fileSystem
+    ].join(":");
+  }, (error) => {
+    storageManagerLog = error.name;
   });
   navigator.storage.persisted().then((value) => {
     storageManagerLog += ":" + value;
@@ -8107,7 +8369,9 @@ export function storageManagerShape() {
   navigator.storage.persist().then((value) => {
     storageManagerLog += ":" + value;
   });
-  navigator.storage.getDirectory().catch((error) => {
+  navigator.storage.getDirectory().then((dir) => {
+    storageManagerLog += ":" + dir.name + ":" + dir.kind;
+  }, (error) => {
     storageManagerLog += ":" + error.name;
   });
   return typeof StorageManager + ":" +
@@ -8347,12 +8611,8 @@ export function navigatorLegacyShape() {
 }
 let midiLog = "";
 export function midiShape() {
-  navigator.requestMIDIAccess().then((access) => {
-    midiLog = (access instanceof MIDIAccess) + ":" +
-      (access.inputs instanceof MIDIInputMap) + ":" +
-      (access.outputs instanceof MIDIOutputMap) + ":" +
-      access.inputs.size + ":" + access.outputs.size + ":" +
-      access.sysexEnabled + ":" + typeof access.addEventListener;
+  navigator.requestMIDIAccess().catch((error) => {
+    midiLog = error.name;
   });
   navigator.requestMIDIAccess({ sysex: true }).catch((error) => {
     midiLog += ":" + error.name;
@@ -8364,6 +8624,54 @@ export function midiShape() {
     typeof navigator.requestMIDIAccess + ":" + midiLog;
 }
 export function getMidiLog() { return midiLog; }
+let midiGrantedLog = "";
+export function midiGrantedShape() {
+  navigator.requestMIDIAccess().then((access) => {
+    midiGrantedLog = (access instanceof MIDIAccess) + ":" +
+      (access.inputs instanceof MIDIInputMap) + ":" +
+      (access.outputs instanceof MIDIOutputMap) + ":" +
+      access.inputs.size + ":" + access.outputs.size + ":" +
+      access.sysexEnabled + ":" + typeof access.addEventListener;
+  });
+  navigator.requestMIDIAccess({ sysex: true }).catch((error) => {
+    midiGrantedLog += ":" + error.name;
+  });
+  return midiGrantedLog;
+}
+export function getMidiGrantedLog() { return midiGrantedLog; }
+let midiSysexLog = "";
+export function midiSysexShape() {
+  navigator.requestMIDIAccess({ sysex: true }).then((access) => {
+    midiSysexLog = access.sysexEnabled + ":" + access.inputs.size;
+  });
+  return midiSysexLog;
+}
+export function getMidiSysexLog() { return midiSysexLog; }
+let midiPortLog = "";
+export function midiPortShape() {
+  navigator.requestMIDIAccess().then((access) => {
+    const input = access.inputs.get("in-1");
+    const output = access.outputs.get("out-1");
+    midiPortLog = (input instanceof MIDIInput) + ":" +
+      (output instanceof MIDIOutput) + ":" +
+      input.state + ":" + output.connection;
+    output.send([0x90, 0x40, 0x40], 1);
+    try {
+      output.send([0xF0, 1, 0xF7]);
+      midiPortLog += ":sent-sysex";
+    } catch (error) {
+      midiPortLog += ":" + error.name;
+    }
+    access.addEventListener("statechange", (event) => {
+      midiPortLog += ":sc:" + event.port.id;
+    });
+    input.addEventListener("midimessage", (event) => {
+      midiPortLog += ":msg:" + event.data[1];
+    });
+  });
+  return midiPortLog;
+}
+export function getMidiPortLog() { return midiPortLog; }
 let encryptedMediaLog = "";
 export function encryptedMediaShape() {
   const message = new MediaKeyMessageEvent("message", {
@@ -8591,6 +8899,16 @@ export function getUserMediatedLog() { return userMediatedLog; }
 export function startIdleDetector() { idleDetector.start(); }
 export function getIdleDetectorSnapshot() {
   return idleDetector.userState + ":" + idleDetector.screenState;
+}
+export function openEyeDropper() {
+  userMediatedLog = "";
+  const eyeDropper = new EyeDropper();
+  eyeDropper.open().then((result) => {
+    userMediatedLog = result.sRGBHex;
+  }).catch((error) => {
+    userMediatedLog = error.name;
+  });
+  return "started";
 }
 export function textEncodingShape() {
   const encoder = new TextEncoder();
@@ -9099,6 +9417,7 @@ export function pressureShape() {
       (record instanceof PressureRecord) + ":" + (sourceObserver === observer);
   });
   observer.observe("cpu").then(() => { pressureLog += "O"; });
+  observer.observe("thermals").catch((error) => { pressureLog += "U" + error.name; });
   return typeof PressureObserver + ":" + typeof PressureRecord + ":" +
     (observer instanceof PressureObserver) + ":" +
     PressureObserver.knownSources[0] + ":" +
@@ -9582,6 +9901,58 @@ export function speechShape() {
     recognition.lang + ":" + recognition.maxAlternatives;
 }
 export function getSpeechLog() { return speechLog; }
+let speechSynthesisLog = "";
+export function speechSynthesisUnavailableShape() {
+  const utterance = new SpeechSynthesisUtterance("hello");
+  utterance.onerror = (event) => {
+    speechSynthesisLog = event.error + ":" +
+      (event instanceof SpeechSynthesisErrorEvent);
+  };
+  utterance.onstart = () => { speechSynthesisLog += ":start"; };
+  utterance.onend = () => { speechSynthesisLog += ":end"; };
+  speechSynthesis.speak(utterance);
+  return typeof SpeechSynthesis + ":" +
+    typeof SpeechSynthesisUtterance + ":" +
+    typeof SpeechSynthesisVoice + ":" +
+    (speechSynthesis instanceof SpeechSynthesis) + ":" +
+    (utterance instanceof SpeechSynthesisUtterance) + ":" +
+    speechSynthesis.getVoices().length + ":" +
+    speechSynthesis.speaking;
+}
+export function speechSynthesisQueueShape() {
+  speechSynthesisLog = "";
+  const voices = speechSynthesis.getVoices();
+  const first = new SpeechSynthesisUtterance("one");
+  const second = new SpeechSynthesisUtterance("two");
+  first.lang = "en-US";
+  first.rate = 1.25;
+  first.pitch = 0.5;
+  first.volume = 0.75;
+  first.voice = voices[0];
+  first.onstart = () => { speechSynthesisLog += "S"; };
+  first.onpause = () => { speechSynthesisLog += "P"; };
+  first.onresume = () => { speechSynthesisLog += "R"; };
+  first.onend = () => { speechSynthesisLog += "E"; };
+  second.onstart = () => { speechSynthesisLog += "s"; };
+  second.onend = () => { speechSynthesisLog += "e"; };
+  speechSynthesis.speak(first);
+  speechSynthesis.speak(second);
+  const pending = speechSynthesis.pending;
+  speechSynthesis.pause();
+  const paused = speechSynthesis.paused;
+  speechSynthesis.resume();
+  return pending + ":" + paused + ":" + voices.length + ":" +
+    voices[0].name + ":" + voices[0].lang + ":" +
+    (voices[0] instanceof SpeechSynthesisVoice);
+}
+export function speechSynthesisCancelShape() {
+  speechSynthesis.speak(new SpeechSynthesisUtterance("keep"));
+  speechSynthesis.speak(new SpeechSynthesisUtterance("drop"));
+  speechSynthesis.cancel();
+  return speechSynthesis.speaking + ":" + speechSynthesis.pending + ":" +
+    speechSynthesis.paused;
+}
+export function getSpeechSynthesisLog() { return speechSynthesisLog; }
 let geoLog = "";
 export function geolocationShape() {
   const geo = navigator.geolocation;
@@ -9639,6 +10010,105 @@ export function mediaDevicesHostShape() {
     supported.width + ":" + supported.echoCancellation + ":" + mediaHostLog;
 }
 export function getMediaHostLog() { return mediaHostLog; }
+let decodeLog = "";
+export function webAudioDecodeShape() {
+  const samples = [16384, -16384, 8192, -8192];
+  const dataSize = samples.length * 2;
+  const bytes = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(bytes);
+  function writeStr(offset, text) {
+    for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+  }
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, 8000, true);
+  view.setUint32(28, 16000, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, dataSize, true);
+  for (let i = 0; i < samples.length; i++) view.setInt16(44 + i * 2, samples[i], true);
+  const ctx = new OfflineAudioContext(1, 4, 8000);
+  let callbackOk = false;
+  ctx.decodeAudioData(bytes, (buffer) => { callbackOk = buffer.numberOfChannels === 1; }).then((buffer) => {
+    const data = buffer.getChannelData(0);
+    decodeLog = buffer.sampleRate + ":" + buffer.length + ":" + buffer.numberOfChannels + ":" +
+      (data[0] > 0.4) + ":" + (data[1] < -0.4) + ":" + callbackOk;
+  });
+  ctx.decodeAudioData(new ArrayBuffer(8)).catch((error) => {
+    decodeLog += ":" + error.name;
+  });
+  return typeof ctx.decodeAudioData + ":" + (ctx instanceof OfflineAudioContext);
+}
+export function getWebAudioDecodeLog() { return decodeLog; }
+let sinkLog = "";
+export function webAudioSinkShape() {
+  const ctx = new AudioContext({ sampleRate: 8000 });
+  let changes = 0;
+  ctx.addEventListener("sinkchange", () => { changes += 1; });
+  ctx.setSinkId({ type: "none" });
+  const info = ctx.sinkId;
+  sinkLog = (info instanceof AudioSinkInfo) + ":" + info.type + ":" + changes;
+  ctx.setSinkId("missing-device").catch((error) => {
+    sinkLog += ":" + error.name;
+  });
+  ctx.setSinkId("");
+  sinkLog += ":" + ((ctx.sinkId + "").length === 0) + ":" + changes;
+  ctx.setSinkId("virtual-speakers");
+  sinkLog += ":" + (ctx.sinkId + "") + ":" + changes;
+  return typeof ctx.setSinkId + ":" + typeof ctx.sinkId;
+}
+export function getWebAudioSinkLog() { return sinkLog; }
+let paramNodesLog = "";
+export function webAudioParamNodesShape() {
+  let errors = "";
+  const probe = new OfflineAudioContext(1, 1, 8);
+  try { probe.createGain().gain.setValueAtTime(NaN, 0); } catch (e) { errors += e.name; }
+  try { probe.createGain().gain.setValueAtTime(1, -1); } catch (e) { errors += ":" + e.name; }
+  try { probe.createGain().gain.exponentialRampToValueAtTime(0, 1); } catch (e) { errors += ":" + e.name; }
+  const ctx = new OfflineAudioContext(1, 8, 8);
+  const src = ctx.createConstantSource();
+  const gain = ctx.createGain();
+  gain.gain.setValueAtTime(0, 0);
+  gain.gain.linearRampToValueAtTime(1, 1);
+  src.connect(gain);
+  gain.connect(ctx.destination);
+  src.start();
+  let ramp = "";
+  ctx.startRendering().then((buffer) => {
+    const data = buffer.getChannelData(0);
+    ramp = (data[0] < 0.1) + ":" + (data[4] > 0.4 && data[4] < 0.6) + ":" + (data[7] > 0.8);
+  });
+  const delayCtx = new OfflineAudioContext(1, 4, 8);
+  const tone = delayCtx.createConstantSource();
+  tone.offset.value = 0.5;
+  const delay = delayCtx.createDelay();
+  delay.delayTime.value = 0.25;
+  const analyser = delayCtx.createAnalyser();
+  analyser.fftSize = 32;
+  tone.connect(delay);
+  delay.connect(analyser);
+  analyser.connect(delayCtx.destination);
+  tone.start();
+  delayCtx.startRendering().then((buffer) => {
+    const data = buffer.getChannelData(0);
+    const time = new Float32Array(32);
+    analyser.getFloatTimeDomainData(time);
+    let saw = false;
+    for (let i = 0; i < time.length; i++) {
+      if (time[i] > 0.1) saw = true;
+    }
+    paramNodesLog = ramp + ":" + errors + ":" + (data[0] === 0) + ":" + (data[2] > 0.4) + ":" + saw;
+  });
+  probe.audioWorklet.addModule("x.js").catch((e) => { paramNodesLog += ":" + e.name; });
+  return typeof AudioParam + ":" + typeof BiquadFilterNode + ":" + typeof AnalyserNode;
+}
+export function getWebAudioParamNodesLog() { return paramNodesLog; }
 let workerLog = "";
 export function workerShape() {
   const channel = new MessageChannel();
@@ -10069,7 +10539,7 @@ export function abortInFlightFetch(url) {
         .unwrap();
         let main_rs = format!(
             "#![allow(dead_code, unused_imports, unused_variables, unused_mut, non_upper_case_globals, unreachable_code, clippy::all)]\n{code}\n{}",
-            r#"
+            r##"
 macro_rules! matches_js_string {
     ($value:expr, $binding:ident, $guard:expr) => {{
         let $binding = $value.to_js_string();
@@ -10333,6 +10803,34 @@ fn main() {
         matches_js_string!(&r, s, s == "TypeError:NotAllowedError"),
         "Web Share invalid-data and unavailable-host rejection lifecycle: {r:?}"
     );
+    w3cos_runtime::web_share::reset();
+    w3cos_runtime::web_share_host::install_completed();
+    let _share_guard = w3cos_runtime::user_activation_web::begin_transient_activation();
+    let r = m0::m0_webShareHostShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == ""),
+        "Web Share host-injected share starts unresolved: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getWebShareHostLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "ok"),
+        "Web Share host injection completes a validated share: {r:?}"
+    );
+    drop(_share_guard);
+    w3cos_runtime::user_activation_web::reset();
+    w3cos_runtime::web_share_host::install_aborted();
+    let _share_guard = w3cos_runtime::user_activation_web::begin_transient_activation();
+    let _ = m0::m0_webShareHostShape(vec![]);
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getWebShareHostLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "AbortError"),
+        "Web Share host-injected cancel is AbortError: {r:?}"
+    );
+    drop(_share_guard);
+    w3cos_runtime::user_activation_web::reset();
+    w3cos_runtime::web_share::reset();
     let r = m0::m0_wakeLockShape(vec![]);
     assert!(
         matches_js_string!(&r, s, s == "function:function:true:"),
@@ -10373,8 +10871,16 @@ fn main() {
     );
     let r = m0::m0_networkInformationShape(vec![]);
     assert!(
-        matches_js_string!(&r, s, s == "function:true:true:true:unknown:4g:10:0:false:function"),
-        "Network Information identity, aliases and static snapshot: {r:?}"
+        matches_js_string!(&r, s, s == "function:true:true:true:true:true:true:true:true:function"),
+        "Network Information identity, aliases and typed snapshot: {r:?}"
+    );
+    assert!(w3cos_runtime::network_information_web::update_network_information(
+        "wifi", "3g", 0.7, 100.0, 270.0, true
+    ));
+    let r = m0::m0_getNetworkInformationChangeLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "wifi:3g:0.7:275:true"),
+        "Network Information host-injected change event: {r:?}"
     );
     let r = m0::m0_storageManagerShape(vec![]);
     assert!(
@@ -10384,9 +10890,20 @@ fn main() {
     w3cos_runtime::jsdom::drain_microtasks();
     let r = m0::m0_getStorageManagerLog(vec![]);
     assert!(
-        matches_js_string!(&r, s, s == "0:0:object:false:false"),
-        "StorageManager estimate, persistence and OPFS fallback lifecycle: {r:?}"
+        matches_js_string!(
+            &r,
+            s,
+            s == "number:number:true:true:object:number:number:false:false:w3cos-opfs:directory"
+        ),
+        "StorageManager estimate, persistence and OPFS lifecycle: {r:?}"
     );
+    let buckets_root = std::env::temp_dir().join(format!(
+        "w3cos-storage-buckets-esm-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&buckets_root);
+    std::fs::create_dir_all(&buckets_root).unwrap();
+    w3cos_runtime::storage_buckets_web::set_durable_root(Some(buckets_root.clone()));
     let r = m0::m0_storageBucketsShape(vec![]);
     assert!(
         matches_js_string!(&r, s, s == "function:function:true:function:function:function:function:"),
@@ -10398,6 +10915,8 @@ fn main() {
         matches_js_string!(&r, s, s == "true:app-data:1234:true:true:function:app-data:TypeError"),
         "Storage Buckets open/keys metadata and invalid-name lifecycle: {r:?}"
     );
+    w3cos_runtime::storage_buckets_web::set_durable_root(None);
+    let _ = std::fs::remove_dir_all(&buckets_root);
     let r = m0::m0_userActivationShape(vec![]);
     assert!(
         matches_js_string!(&r, s, s == "function:true:false:false"),
@@ -10481,8 +11000,59 @@ fn main() {
     w3cos_runtime::jsdom::drain_microtasks();
     let r = m0::m0_getMidiLog(vec![]);
     assert!(
+        matches_js_string!(&r, s, s == "NotAllowedError:NotAllowedError"),
+        "Web MIDI denied midi and sysex request lifecycle: {r:?}"
+    );
+    w3cos_runtime::capability_gate::grant("midi");
+    let r = m0::m0_midiGrantedShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == ""),
+        "Web MIDI granted request surface: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getMidiGrantedLog(vec![]);
+    assert!(
         matches_js_string!(&r, s, s == "true:true:true:0:0:false:function:SecurityError"),
         "Web MIDI empty host registry and sysex permission lifecycle: {r:?}"
+    );
+    w3cos_runtime::capability_gate::grant("midi-sysex");
+    let _ = m0::m0_midiSysexShape(vec![]);
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getMidiSysexLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "true:0"),
+        "Web MIDI sysex grant enables MIDIAccess.sysexEnabled: {r:?}"
+    );
+    w3cos_runtime::capability_gate::reset();
+    w3cos_runtime::capability_gate::grant("midi");
+    w3cos_runtime::midi_web::reset();
+    w3cos_runtime::midi_web::update_midi_port(
+        w3cos_runtime::midi_web::MidiPortState {
+            id: "in-1".into(),
+            kind: w3cos_runtime::midi_web::MidiPortKind::Input,
+            manufacturer: Some("W3COS".into()),
+            name: Some("Virtual In".into()),
+            version: Some("1".into()),
+            connected: true,
+        },
+    );
+    w3cos_runtime::midi_web::update_midi_port(
+        w3cos_runtime::midi_web::MidiPortState {
+            id: "out-1".into(),
+            kind: w3cos_runtime::midi_web::MidiPortKind::Output,
+            manufacturer: Some("W3COS".into()),
+            name: Some("Virtual Out".into()),
+            version: Some("1".into()),
+            connected: true,
+        },
+    );
+    let _ = m0::m0_midiPortShape(vec![]);
+    w3cos_runtime::jsdom::drain_microtasks();
+    w3cos_runtime::midi_web::dispatch_midi_message("in-1", &[0x90, 0x40, 0x7f]);
+    let r = m0::m0_getMidiPortLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "true:true:connected:closed:InvalidAccessError:msg:64"),
+        "Web MIDI host port lifecycle, sysex send denial and input delivery: {r:?}"
     );
     let r = m0::m0_encryptedMediaShape(vec![]);
     assert!(
@@ -10585,6 +11155,27 @@ fn main() {
         "IdleDetector host-injected user/screen state: {r:?}"
     );
     w3cos_runtime::user_mediated_web::set_idle_permission(false);
+    w3cos_runtime::user_mediated_web::set_eyedropper_color(Some("#Cc33AA"));
+    let r = m0::m0_openEyeDropper(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "started"),
+        "EyeDropper host-injected open start: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getUserMediatedLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "#cc33aa"),
+        "EyeDropper host-injected sRGBHex: {r:?}"
+    );
+    w3cos_runtime::user_mediated_web::set_eyedropper_aborted(true);
+    m0::m0_openEyeDropper(vec![]);
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getUserMediatedLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "AbortError"),
+        "EyeDropper host-injected cancellation: {r:?}"
+    );
+    w3cos_runtime::user_mediated_web::set_eyedropper_aborted(false);
     let r = m0::m0_textEncodingShape(vec![]);
     assert!(
         matches_js_string!(&r, s, s == "function:true:utf-8:4:65:226:156:147:1:2:195:169:true:function:true:utf-8:true:false:ok"),
@@ -10780,8 +11371,8 @@ fn main() {
     w3cos_runtime::jsdom::drain_microtasks();
     let r = m0::m0_getPressureLog(vec![]);
     assert!(
-        matches_js_string!(&r, s, s == "O:cpu:critical:true:true"),
-        "PressureObserver Promise and host-injected asynchronous record delivery: {r:?}"
+        matches_js_string!(&r, s, s.contains('O') && s.contains(":cpu:critical:true:true") && s.contains("UNotSupportedError")),
+        "PressureObserver Promise, host-injected delivery and unsupported-source rejection: {r:?}"
     );
     let r = m0::m0_fragmentDirectiveShape(vec![]);
     assert!(
@@ -10942,6 +11533,46 @@ fn main() {
         matches_js_string!(&r, s, s == "service-not-allowed:end"),
         "unsupported desktop SpeechRecognition error lifecycle: {r:?}"
     );
+    w3cos_runtime::speech_synthesis_web::reset();
+    w3cos_runtime::speech_synthesis_host::install_unavailable();
+    let r = m0::m0_speechSynthesisUnavailableShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "function:function:function:true:true:0:true"),
+        "speechSynthesis identity, empty voices, and speaking-until-error: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getSpeechSynthesisLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "synthesis-unavailable:true"),
+        "unavailable speechSynthesis emits SpeechSynthesisErrorEvent: {r:?}"
+    );
+    w3cos_runtime::speech_synthesis_web::reset();
+    w3cos_runtime::speech_synthesis_host::install_mock(vec![
+        w3cos_runtime::speech_synthesis_host::VoiceInfo {
+            name: "W3COS Test".into(),
+            lang: "en-US".into(),
+            voice_uri: "mock:w3cos".into(),
+            local_service: true,
+            default: true,
+        },
+    ]);
+    let r = m0::m0_speechSynthesisQueueShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "true:true:1:W3COS Test:en-US:true"),
+        "speechSynthesis voice enumeration, queue, pause and resume: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getSpeechSynthesisLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s.contains('S') && s.contains('P') && s.contains('R') && s.contains('E')),
+        "speechSynthesis utterance start/pause/resume/end events: {r:?}"
+    );
+    let r = m0::m0_speechSynthesisCancelShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "false:false:false"),
+        "speechSynthesis.cancel drops the speaking utterance and the pending queue: {r:?}"
+    );
+    w3cos_runtime::speech_synthesis_web::reset();
     w3cos_runtime::capability_gate::grant("geolocation");
     w3cos_runtime::geolocation_web::update_position(
         w3cos_runtime::geolocation_web::GeoPosition::new(31.23, 121.47, 8.0),
@@ -10992,6 +11623,47 @@ fn main() {
     assert!(
         matches_js_string!(&r, s, s == "TypeError:NotAllowedError:NotFoundError"),
         "MediaDevices validates video, refuses display capture without a grant, and rejects a missing audio output: {r:?}"
+    );
+    let r = m0::m0_webAudioDecodeShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "function:true"),
+        "decodeAudioData identity: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getWebAudioDecodeLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "8000:4:1:true:true:true:EncodingError"),
+        "decodeAudioData WAV round-trip and corrupt rejection: {r:?}"
+    );
+    w3cos_runtime::media_devices_web::set_devices(vec![
+        w3cos_runtime::media_devices_web::MediaDevice {
+            device_id: "virtual-speakers".into(),
+            kind: "audiooutput".into(),
+            label: "Virtual Speakers".into(),
+            group_id: "virtual".into(),
+        },
+    ]);
+    let r = m0::m0_webAudioSinkShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "function:string"),
+        "setSinkId identity and default sinkId: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getWebAudioSinkLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "true:none:1:true:2:virtual-speakers:3:NotFoundError"),
+        "setSinkId none/error/default/switch: {r:?}"
+    );
+    let r = m0::m0_webAudioParamNodesShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "function:function:function"),
+        "AudioParam/BiquadFilterNode/AnalyserNode identity: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getWebAudioParamNodesLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "true:true:true:TypeError:RangeError:RangeError:true:true:true:NotSupportedError"),
+        "AudioParam ramp, exceptions, delay and analyser data: {r:?}"
     );
     let r = m0::m0_workerShape(vec![]);
     assert!(
@@ -11275,7 +11947,7 @@ fn main() {
     assert!(matches_js_string!(&r, s, s == "MT"), "setTimeout: {r:?}");
     println!("W3COS_JSDOM_E2E_OK");
 }
-"#
+"##
         );
         std::fs::write(crate_dir.join("src/main.rs"), main_rs).unwrap();
 

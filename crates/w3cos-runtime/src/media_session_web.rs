@@ -7,6 +7,8 @@ use std::sync::Once;
 
 use w3cos_core::Value;
 
+use crate::media_session_host::{self, ApplyKind, HostAction, HostSnapshot};
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PositionState {
     pub duration: f64,
@@ -102,6 +104,53 @@ fn warn_host_adapter() {
              publishing metadata and receiving media-key actions require a platform media-center adapter"
         );
     });
+}
+
+fn metadata_fields(metadata: &Value) -> (String, String, String, Option<String>) {
+    if metadata.is_null() || metadata.is_undefined() {
+        return (String::new(), String::new(), String::new(), None);
+    }
+    let artwork = metadata.get_property("artwork");
+    let artwork_src = if artwork.is_object() {
+        let first = artwork.get_property("0");
+        let src = first.get_property("src").to_js_string();
+        if src.is_empty() { None } else { Some(src) }
+    } else {
+        None
+    };
+    (
+        metadata.get_property("title").to_js_string(),
+        metadata.get_property("artist").to_js_string(),
+        metadata.get_property("album").to_js_string(),
+        artwork_src,
+    )
+}
+
+fn current_snapshot() -> HostSnapshot {
+    STATE.with(|state| {
+        let session = state.borrow();
+        let (title, artist, album, artwork_src) = metadata_fields(&session.metadata);
+        let mut actions: Vec<String> = session.handlers.keys().cloned().collect();
+        actions.sort();
+        HostSnapshot {
+            title,
+            artist,
+            album,
+            artwork_src,
+            playback_state: session.playback_state.clone(),
+            duration: session.position.map(|position| position.duration),
+            playback_rate: session.position.map(|position| position.playback_rate),
+            position: session.position.map(|position| position.position),
+            actions,
+        }
+    })
+}
+
+fn publish_host() {
+    match media_session_host::publish(&current_snapshot()) {
+        Ok(ApplyKind::Host) => {}
+        Ok(ApplyKind::Compatibility) | Err(_) => warn_host_adapter(),
+    }
 }
 
 fn supported_action(action: &str) -> bool {
@@ -202,6 +251,7 @@ pub fn media_session_class() -> Value {
 fn set_position_state(value: Value) {
     if value.is_undefined() {
         STATE.with(|state| state.borrow_mut().position = None);
+        publish_host();
         return;
     }
     if !value.is_object() {
@@ -248,7 +298,7 @@ fn set_position_state(value: Value) {
             position,
         });
     });
-    warn_host_adapter();
+    publish_host();
 }
 
 pub fn media_session_value() -> Value {
@@ -278,7 +328,7 @@ pub fn media_session_value() -> Value {
                     ));
                 }
                 STATE.with(|state| state.borrow_mut().metadata = metadata);
-                warn_host_adapter();
+                publish_host();
                 Value::Undefined
             }),
         );
@@ -303,7 +353,7 @@ pub fn media_session_value() -> Value {
                     ));
                 }
                 STATE.with(|state| state.borrow_mut().playback_state = playback_state);
-                warn_host_adapter();
+                publish_host();
                 Value::Undefined
             }),
         );
@@ -333,9 +383,9 @@ pub fn media_session_value() -> Value {
                         state.borrow_mut().handlers.remove(&action);
                     } else {
                         state.borrow_mut().handlers.insert(action, handler);
-                        warn_host_adapter();
                     }
                 });
+                publish_host();
                 Value::Undefined
             }),
         );
@@ -351,7 +401,7 @@ pub fn media_session_value() -> Value {
     })
 }
 
-/// Deliver an action from a future platform media-center adapter.
+/// Deliver an action from a platform media-center adapter.
 pub fn dispatch_action(action: &str, details: Value) -> bool {
     let handler = STATE.with(|state| state.borrow().handlers.get(action).cloned());
     let Some(handler) = handler else {
@@ -367,12 +417,25 @@ pub fn dispatch_action(action: &str, details: Value) -> bool {
     true
 }
 
+/// Deliver a queued host media-key action, including seek details.
+pub fn dispatch_host_action(action: &HostAction) -> bool {
+    let details = Value::object(HashMap::new());
+    if let Some(offset) = action.seek_offset {
+        details.set_property("seekOffset", Value::Number(offset));
+    }
+    if let Some(time) = action.seek_time {
+        details.set_property("seekTime", Value::Number(time));
+    }
+    dispatch_action(&action.name, details)
+}
+
 pub fn current_position_state() -> Option<PositionState> {
     STATE.with(|state| state.borrow().position)
 }
 
 pub fn reset() {
     STATE.with(|state| *state.borrow_mut() = MediaSessionState::default());
+    media_session_host::reset();
 }
 
 #[cfg(test)]
@@ -456,5 +519,93 @@ mod tests {
                 position: 30.0,
             })
         );
+        reset();
+    }
+
+    #[test]
+    fn host_injection_publishes_metadata_without_a_media_center() {
+        reset();
+        media_session_host::install_applied();
+        let metadata = w3cos_core::class::construct(
+            &media_metadata_class(),
+            vec![Value::object(HashMap::from([
+                ("title".into(), Value::string("Aligned")),
+                ("artist".into(), Value::string("W3COS")),
+                ("album".into(), Value::string("Runtime")),
+            ]))],
+        );
+        let session = media_session_value();
+        session.set_property("metadata", metadata);
+        session.set_property("playbackState", Value::string("playing"));
+        session.call_method(
+            "setActionHandler",
+            vec![
+                Value::string("play"),
+                Value::function(|_, _| Value::Undefined),
+            ],
+        );
+        let recorded = media_session_host::recorded();
+        assert!(!recorded.is_empty());
+        let last = recorded.last().unwrap();
+        assert_eq!(last.title, "Aligned");
+        assert_eq!(last.artist, "W3COS");
+        assert_eq!(last.album, "Runtime");
+        assert_eq!(last.playback_state, "playing");
+        assert!(last.has_action("play"));
+        reset();
+    }
+
+    #[test]
+    fn unavailable_host_does_not_record_a_publication() {
+        reset();
+        media_session_host::install_unavailable("no host media center");
+        let session = media_session_value();
+        session.set_property("playbackState", Value::string("paused"));
+        assert!(media_session_host::recorded().is_empty());
+        assert_eq!(
+            session.get_property("playbackState").to_js_string(),
+            "paused"
+        );
+        reset();
+    }
+
+    #[test]
+    fn queued_host_media_keys_reach_page_handlers() {
+        reset();
+        let calls = Rc::new(Cell::new(0));
+        let seek_time = Rc::new(Cell::new(0.0));
+        let session = media_session_value();
+        let calls_for_play = Rc::clone(&calls);
+        session.call_method(
+            "setActionHandler",
+            vec![
+                Value::string("play"),
+                Value::function(move |_, _| {
+                    calls_for_play.set(calls_for_play.get() + 1);
+                    Value::Undefined
+                }),
+            ],
+        );
+        let seek_for_handler = Rc::clone(&seek_time);
+        session.call_method(
+            "setActionHandler",
+            vec![
+                Value::string("seekto"),
+                Value::function(move |_, args| {
+                    seek_for_handler.set(args[0].get_property("seekTime").to_number());
+                    Value::Undefined
+                }),
+            ],
+        );
+        media_session_host::queue_action(HostAction::named("play"));
+        media_session_host::queue_action(HostAction {
+            name: "seekto".into(),
+            seek_time: Some(42.0),
+            seek_offset: None,
+        });
+        assert_eq!(media_session_host::flush_host_actions(), 2);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(seek_time.get(), 42.0);
+        reset();
     }
 }

@@ -272,6 +272,14 @@ pub fn set_quota_bytes(bytes: u64) {
     }
 }
 
+/// Directory that currently holds this process's IndexedDB files.
+pub fn current_base_dir() -> PathBuf {
+    registry()
+        .lock()
+        .map(|reg| reg.base_dir.clone())
+        .unwrap_or_else(|_| Registry::new().base_dir)
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
