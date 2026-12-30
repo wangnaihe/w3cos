@@ -403,6 +403,10 @@ mod tests {
             .to_js_string()
             == "wifi"));
         assert_eq!(information.get_property("downlinkMax").to_number(), 144.0);
+        // Live monitoring wakes the window, but does not keep an otherwise idle
+        // JavaScript realm (such as a Node worker) alive.
+        assert!(next_sample_deadline().is_some());
+        assert!(crate::jsdom::next_timer_deadline().is_none());
         assert_eq!(information.get_property("downlink").to_number(), 0.0);
         assert_eq!(
             information.get_property("effectiveType").to_js_string(),
