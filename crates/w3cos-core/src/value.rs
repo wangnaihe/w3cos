@@ -3934,15 +3934,21 @@ impl Value {
                 }
                 return trap(&target, key, receiver);
             }
-            let value = o.borrow().get_direct(key);
-            return if !value.is_undefined() || !o.borrow().may_have_getter_properties() {
-                value
-            } else {
+            let getter = {
+                let object = o.borrow();
+                let value = object.get_direct(key);
+                if !value.is_undefined() || !object.may_have_getter_properties() {
+                    return value;
+                }
+                // Getter slots live on the instance or its prototype
+                // (`Map.size`, `location.hash`). Walk the same chain as the
+                // previous `get` lookup, then invoke without an argument Vec
+                // when the host closure is slice-aware.
                 let mut buf = [0u8; 96];
                 let getter_key = accessor_key(&mut buf, "__w3cos_getter_", key);
-                let getter = o.borrow().get(&getter_key, receiver).clone();
-                getter.call(receiver.clone(), vec![])
+                object.get_direct(&getter_key)
             };
+            return getter.call_slice(receiver.clone(), &[]);
         }
         if let Some(arr) = self.as_array() {
             if let Some(value) = crate::binary::typed_array_property(self, key) {
