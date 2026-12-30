@@ -6,6 +6,10 @@ use std::collections::HashMap;
 
 use crate::layout::{self, LayoutRect};
 use crate::paint_artifact::{PaintArtifact, PaintNode};
+
+#[cfg(feature = "cpu-render")]
+#[path = "headless_stream.rs"]
+mod headless_stream;
 #[cfg(feature = "skia")]
 use crate::render_skia::SkiaRasterizer;
 
@@ -2400,6 +2404,26 @@ fn finish_headless_frame(
         crate::render_skia::set_pending_paint_damage(damage);
         crate::render_skia::set_pending_lazy_damage(lazy);
     }
+    // The streaming reuse only repaints the CPU pixmap. Frames rasterized by
+    // Skia (force_cpu = false with the skia feature) take the unchanged path;
+    // rasterize_prepared_frame drops any streaming snapshot there.
+    #[cfg(feature = "cpu-render")]
+    let rgba = if headless_stream::mode() != 0 && (force_cpu || cfg!(not(feature = "skia"))) {
+        headless_stream::render(
+            width,
+            height,
+            force_cpu,
+            flat,
+            layout_results,
+            &nodes,
+            &scroll_info,
+            &artifact,
+            changes.as_ref(),
+        )?
+    } else {
+        rasterize_prepared_frame(width, height, &nodes, &scroll_info, &artifact, force_cpu)?
+    };
+    #[cfg(not(feature = "cpu-render"))]
     let rgba = rasterize_prepared_frame(width, height, &nodes, &scroll_info, &artifact, force_cpu)?;
     let rect_independent = component_rect_independent(root);
     let replaced = RETAINED_PAINT.with(|slot| {
@@ -3314,6 +3338,11 @@ fn cpu_pixmap_bytes(
                 })?);
         }
         let pixmap = slot.as_mut().expect("cpu pixmap");
+        // Any full CPU raster (including retained scroll reuse) replaces the
+        // pixels described by the streaming snapshot.
+        if headless_stream::mode() != 0 {
+            headless_stream::clear();
+        }
         let mut clips = crate::render_cpu::ClipMaskCache::default();
         crate::render_cpu::render_frame(
             pixmap,
@@ -3347,6 +3376,11 @@ fn rasterize_prepared_frame(
     artifact: &PaintArtifact,
     force_cpu: bool,
 ) -> Result<Vec<u8>> {
+    // Only a Skia raster replaces the pixels the streaming snapshot describes.
+    #[cfg(all(feature = "cpu-render", feature = "skia"))]
+    if !force_cpu && headless_stream::mode() != 0 {
+        headless_stream::clear();
+    }
     if force_cpu {
         #[cfg(feature = "skia")]
         {
