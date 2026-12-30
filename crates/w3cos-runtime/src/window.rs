@@ -9464,6 +9464,13 @@ impl ApplicationHandler for App {
                     .unwrap_or(poll.deadline),
             );
         }
+        if let Some(network_deadline) = crate::network_information_web::next_sample_deadline() {
+            timer_deadline = Some(
+                timer_deadline
+                    .map(|deadline| deadline.min(network_deadline))
+                    .unwrap_or(network_deadline),
+            );
+        }
         if let Some(speech_deadline) = crate::speech::next_deadline() {
             timer_deadline = Some(
                 timer_deadline
