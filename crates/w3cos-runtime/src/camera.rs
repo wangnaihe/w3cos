@@ -308,6 +308,23 @@ impl FrameHub {
             .clone()
             .map(|png| (frame.width, frame.height, png))
     }
+
+    fn peek(&self) -> Option<DeliveredFrame> {
+        let latest = self
+            .latest
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let frame = latest.as_ref()?;
+        if frame.rgba.is_empty() {
+            return None;
+        }
+        Some(DeliveredFrame {
+            width: frame.width,
+            height: frame.height,
+            rgba: frame.rgba.clone(),
+            timestamp_us: frame.timestamp_us,
+        })
+    }
 }
 
 struct DeviceSlot {
@@ -699,6 +716,17 @@ pub fn latest_png(track_id: &str) -> Option<(u32, u32, Vec<u8>)> {
             .map(|binding| Arc::clone(&binding.slot.hub))
     })?;
     hub.png()
+}
+
+/// Latest RGBA frame without consuming the processor queue.
+pub fn latest_frame(track_id: &str) -> Option<DeliveredFrame> {
+    let hub = TRACKS.with(|tracks| {
+        tracks
+            .borrow()
+            .get(track_id)
+            .map(|binding| Arc::clone(&binding.slot.hub))
+    })?;
+    hub.peek()
 }
 
 pub fn drain_frames(track_id: &str) -> Vec<DeliveredFrame> {
@@ -1434,6 +1462,8 @@ mod tests {
         assert_eq!(opened.settings.frame_rate, Some(30.0));
         bind_track("track-1", opened, "device".into(), "group".into());
         assert_eq!(live_track_count(), 1);
+        let peeked = latest_frame("track-1").expect("peeked frame");
+        assert_eq!(peeked.rgba[0], 1);
         let png = latest_png("track-1").unwrap();
         assert_eq!((png.0, png.1), (640, 480));
         assert_eq!(&png.2[1..4], b"PNG");
