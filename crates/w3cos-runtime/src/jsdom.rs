@@ -23930,6 +23930,7 @@ pub fn drain_microtasks() -> usize {
             ran += crate::dynamic_script::poll_script_fetches();
         }
         ran += crate::websocket::poll_js_events();
+        ran += crate::web_transport_web::poll_js_events();
         ran += crate::eventsource::poll_js_events();
         ran += crate::worker_web::poll_js_events();
         ran += crate::speech_web::poll_js_events();
@@ -23992,6 +23993,7 @@ pub fn has_pending_work() -> bool {
         MICROTASKS.with(|m| !m.borrow().is_empty()) || w3cos_core::promise::queue_count() > 0;
     let events = PENDING_EVENTS.with(|q| !q.borrow().is_empty());
     let native_io = crate::websocket::has_pending_js_sockets()
+        || crate::web_transport_web::has_pending_js_streams()
         || crate::eventsource::has_pending_js_sources()
         || {
             #[cfg(feature = "dynamic-js")]
@@ -24012,8 +24014,9 @@ pub fn has_pending_work() -> bool {
 /// rAF cadence is owned by the window rendering scheduler.
 pub fn next_timer_deadline() -> Option<Instant> {
     let timer = JS_TIMERS.with(|t| t.borrow().iter().map(|timer| timer.fire_at).min());
-    let network_sources =
-        crate::websocket::has_pending_js_sockets() || crate::eventsource::has_pending_js_sources();
+    let network_sources = crate::websocket::has_pending_js_sockets()
+        || crate::web_transport_web::has_pending_js_streams()
+        || crate::eventsource::has_pending_js_sources();
     let script_deadline = {
         #[cfg(feature = "dynamic-js")]
         {
