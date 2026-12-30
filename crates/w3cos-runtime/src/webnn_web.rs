@@ -42,6 +42,7 @@ enum FilterLayout {
 enum Node {
     Input {
         name: String,
+        len: usize,
     },
     Constant(Vec<f32>),
     Add(usize, usize),
@@ -82,6 +83,7 @@ enum Node {
 
 struct Graph {
     nodes: Vec<Node>,
+    #[cfg(feature = "webnn-extended")]
     shapes: Vec<Vec<usize>>,
     outputs: Vec<(String, usize)>,
 }
@@ -89,6 +91,7 @@ struct Graph {
 #[derive(Clone)]
 struct BuilderState {
     nodes: Vec<Node>,
+    #[cfg(feature = "webnn-extended")]
     shapes: Vec<Vec<usize>>,
 }
 
@@ -126,11 +129,11 @@ fn type_err(message: impl Into<String>) -> (&'static str, String) {
 }
 
 #[cfg(not(feature = "webnn-extended"))]
-fn unsupported(name: &'static str) -> Value {
-    realm_function(crate::jsdom::realm_generation(), move |_, _| {
+fn unsupported() -> Value {
+    realm_function(crate::jsdom::realm_generation(), |_, _| {
         w3cos_core::throw_value(error(
             "NotSupportedError",
-            &format!("MLGraphBuilder.{name} is not implemented by the CPU backend"),
+            "MLGraphBuilder operator is not implemented by the CPU backend",
         ))
     })
 }
@@ -150,6 +153,29 @@ fn class_named(name: &'static str, constructor: Value) -> Value {
     })
 }
 
+#[cfg(not(feature = "webnn-extended"))]
+fn length_of(descriptor: &Value) -> Result<usize, String> {
+    let dimensions = descriptor.get_property("dimensions");
+    let count = dimensions.get_property("length").to_u32() as usize;
+    if count == 0 {
+        return Err("an operand needs dimensions".into());
+    }
+    let mut length = 1usize;
+    for index in 0..count {
+        let dim = dimensions.get_property(&index.to_string()).to_u32() as usize;
+        if dim == 0 {
+            return Err("dimensions must be positive".into());
+        }
+        length = length.saturating_mul(dim);
+    }
+    let data_type = descriptor.get_property("dataType").to_js_string();
+    if !data_type.is_empty() && data_type != "float32" {
+        return Err(format!("{data_type} is not supported by the CPU backend"));
+    }
+    Ok(length)
+}
+
+#[cfg(feature = "webnn-extended")]
 fn product(shape: &[usize]) -> Result<usize, String> {
     shape.iter().try_fold(1usize, |acc, &dim| {
         acc.checked_mul(dim)
@@ -157,6 +183,7 @@ fn product(shape: &[usize]) -> Result<usize, String> {
     })
 }
 
+#[cfg(feature = "webnn-extended")]
 fn shape_from_descriptor(descriptor: &Value) -> Result<Vec<usize>, String> {
     let dimensions = descriptor.get_property("dimensions");
     let count = dimensions.get_property("length").to_u32() as usize;
@@ -241,17 +268,30 @@ fn required_operand(builder_id: u64, value: &Value) -> OpResult<usize> {
     operand_index(builder_id, value).map_err(type_err)
 }
 
+#[cfg(feature = "webnn-extended")]
 fn builder_shape(builder_id: u64, index: usize) -> Vec<usize> {
     BUILDERS
         .with(|builders| builders.borrow().get(&builder_id).expect("builder").shapes[index].clone())
 }
 
+#[cfg(feature = "webnn-extended")]
 fn push_node(builder_id: u64, node: Node, shape: Vec<usize>) -> Value {
     let index = BUILDERS.with(|builders| {
         let mut builders = builders.borrow_mut();
         let state = builders.get_mut(&builder_id).expect("builder");
         state.nodes.push(node);
         state.shapes.push(shape);
+        state.nodes.len() - 1
+    });
+    operand(builder_id, index)
+}
+
+#[cfg(not(feature = "webnn-extended"))]
+fn push_node(builder_id: u64, node: Node) -> Value {
+    let index = BUILDERS.with(|builders| {
+        let mut builders = builders.borrow_mut();
+        let state = builders.get_mut(&builder_id).expect("builder");
+        state.nodes.push(node);
         state.nodes.len() - 1
     });
     operand(builder_id, index)
@@ -306,6 +346,7 @@ pub fn ml_graph_builder_class() -> Value {
                 id,
                 BuilderState {
                     nodes: Vec::new(),
+                    #[cfg(feature = "webnn-extended")]
                     shapes: Vec::new(),
                 },
             );
@@ -316,8 +357,23 @@ pub fn ml_graph_builder_class() -> Value {
             realm_function(generation, move |_, args| {
                 let name = args.first().map(Value::to_js_string).unwrap_or_default();
                 let descriptor = args.get(1).cloned().unwrap_or(Value::Undefined);
+                #[cfg(not(feature = "webnn-extended"))]
+                match length_of(&descriptor) {
+                    Ok(len) if !name.is_empty() => push_node(id, Node::Input { name, len }),
+                    Ok(_) => w3cos_core::throw_value(error("TypeError", "input name is required")),
+                    Err(message) => w3cos_core::throw_value(error("NotSupportedError", &message)),
+                }
+                #[cfg(feature = "webnn-extended")]
                 match shape_from_descriptor(&descriptor) {
-                    Ok(shape) if !name.is_empty() => push_node(id, Node::Input { name }, shape),
+                    Ok(shape) if !name.is_empty() => {
+                        let len = match product(&shape) {
+                            Ok(len) => len,
+                            Err(message) => {
+                                w3cos_core::throw_value(error("NotSupportedError", &message));
+                            }
+                        };
+                        push_node(id, Node::Input { name, len }, shape)
+                    }
                     Ok(_) => w3cos_core::throw_value(error("TypeError", "input name is required")),
                     Err(message) => w3cos_core::throw_value(error("NotSupportedError", &message)),
                 }
@@ -328,12 +384,21 @@ pub fn ml_graph_builder_class() -> Value {
             realm_function(generation, move |_, args| {
                 let descriptor = args.first().cloned().unwrap_or(Value::Undefined);
                 let buffer = args.get(1).cloned().unwrap_or(Value::Undefined);
+                #[cfg(not(feature = "webnn-extended"))]
+                let len = match length_of(&descriptor) {
+                    Ok(len) => len,
+                    Err(message) => {
+                        w3cos_core::throw_value(error("NotSupportedError", &message));
+                    }
+                };
+                #[cfg(feature = "webnn-extended")]
                 let shape = match shape_from_descriptor(&descriptor) {
                     Ok(shape) => shape,
                     Err(message) => {
                         w3cos_core::throw_value(error("NotSupportedError", &message));
                     }
                 };
+                #[cfg(feature = "webnn-extended")]
                 let len = match product(&shape) {
                     Ok(len) => len,
                     Err(message) => {
@@ -350,7 +415,14 @@ pub fn ml_graph_builder_class() -> Value {
                     }
                     Err(message) => w3cos_core::throw_value(error("TypeError", &message)),
                 };
-                push_node(id, Node::Constant(data), shape)
+                #[cfg(not(feature = "webnn-extended"))]
+                {
+                    push_node(id, Node::Constant(data))
+                }
+                #[cfg(feature = "webnn-extended")]
+                {
+                    push_node(id, Node::Constant(data), shape)
+                }
             }),
         );
         for (method, binary) in [("add", true), ("mul", true), ("relu", false)] {
@@ -363,6 +435,7 @@ pub fn ml_graph_builder_class() -> Value {
                             Ok(index) => index,
                             Err(message) => w3cos_core::throw_value(error("TypeError", &message)),
                         };
+                    #[cfg(feature = "webnn-extended")]
                     let shape = builder_shape(id, left);
                     if binary {
                         let right = match operand_index(
@@ -372,17 +445,28 @@ pub fn ml_graph_builder_class() -> Value {
                             Ok(index) => index,
                             Err(message) => w3cos_core::throw_value(error("TypeError", &message)),
                         };
-                        push_node(
-                            id,
-                            if method == "add" {
-                                Node::Add(left, right)
-                            } else {
-                                Node::Mul(left, right)
-                            },
-                            shape,
-                        )
+                        let node = if method == "add" {
+                            Node::Add(left, right)
+                        } else {
+                            Node::Mul(left, right)
+                        };
+                        #[cfg(not(feature = "webnn-extended"))]
+                        {
+                            push_node(id, node)
+                        }
+                        #[cfg(feature = "webnn-extended")]
+                        {
+                            push_node(id, node, shape)
+                        }
                     } else {
-                        push_node(id, Node::Relu(left), shape)
+                        #[cfg(not(feature = "webnn-extended"))]
+                        {
+                            push_node(id, Node::Relu(left))
+                        }
+                        #[cfg(feature = "webnn-extended")]
+                        {
+                            push_node(id, Node::Relu(left), shape)
+                        }
                     }
                 }),
             );
@@ -408,8 +492,9 @@ pub fn ml_graph_builder_class() -> Value {
         }
         #[cfg(not(feature = "webnn-extended"))]
         {
+            let stub = unsupported();
             for name in ["conv2d", "gemm", "softmax", "reshape"] {
-                this.set_property(name, unsupported(name));
+                this.set_property(name, stub.clone());
             }
         }
         this.set_property(
@@ -812,13 +897,21 @@ fn build_graph(builder_id: u64, outputs: &Value) -> Result<Value, String> {
             operand_index(builder_id, &outputs.get_property(name))?,
         ));
     }
-    let (nodes, shapes) = BUILDERS.with(|builders| {
+    let nodes = BUILDERS.with(|builders| {
         builders
             .borrow()
             .get(&builder_id)
-            .map(|state| (state.nodes.clone(), state.shapes.clone()))
+            .map(|state| state.nodes.clone())
             .ok_or_else(|| "MLGraphBuilder is closed".to_string())
     })?;
+    #[cfg(feature = "webnn-extended")]
+    let shapes = BUILDERS.with(|builders| {
+        builders
+            .borrow()
+            .get(&builder_id)
+            .map(|state| state.shapes.clone())
+            .expect("builder")
+    });
     let id = NEXT_GRAPH.with(|next| {
         let id = *next.borrow();
         *next.borrow_mut() = id + 1;
@@ -829,6 +922,7 @@ fn build_graph(builder_id: u64, outputs: &Value) -> Result<Value, String> {
             id,
             Graph {
                 nodes,
+                #[cfg(feature = "webnn-extended")]
                 shapes,
                 outputs: resolved,
             },
@@ -907,7 +1001,6 @@ pub fn ml_value() -> Value {
     ml
 }
 
-#[inline(never)]
 fn compute(graph_value: &Value, feeds: &Value) -> Result<Value, String> {
     if !w3cos_core::class::instance_of(graph_value, &ml_graph_class()) {
         return Err("compute requires an MLGraph".into());
@@ -919,7 +1012,14 @@ fn compute(graph_value: &Value, feeds: &Value) -> Result<Value, String> {
     };
     let mut values: Vec<Option<Vec<f32>>> = vec![None; graph.nodes.len()];
     for (index, node) in graph.nodes.iter().enumerate() {
-        values[index] = Some(eval_node(node, index, &values, &graph.shapes, feeds)?);
+        #[cfg(feature = "webnn-extended")]
+        {
+            values[index] = Some(eval_node(node, index, &values, &graph.shapes, feeds)?);
+        }
+        #[cfg(not(feature = "webnn-extended"))]
+        {
+            values[index] = Some(eval_node(node, &values, feeds)?);
+        }
     }
     let mut results = HashMap::new();
     for (name, index) in &graph.outputs {
@@ -932,6 +1032,7 @@ fn compute(graph_value: &Value, feeds: &Value) -> Result<Value, String> {
 fn graph_clone(graph: &Graph) -> Graph {
     Graph {
         nodes: graph.nodes.clone(),
+        #[cfg(feature = "webnn-extended")]
         shapes: graph.shapes.clone(),
         outputs: graph.outputs.clone(),
     }
@@ -951,7 +1052,12 @@ fn require_data<'a>(
     Ok(data)
 }
 
-#[inline(never)]
+#[cfg(not(feature = "webnn-extended"))]
+fn eval_node(node: &Node, values: &[Option<Vec<f32>>], feeds: &Value) -> Result<Vec<f32>, String> {
+    eval_core_node(node, values, feeds)
+}
+
+#[cfg(feature = "webnn-extended")]
 fn eval_node(
     node: &Node,
     index: usize,
@@ -960,38 +1066,6 @@ fn eval_node(
     feeds: &Value,
 ) -> Result<Vec<f32>, String> {
     match node {
-        Node::Input { name } => {
-            let feed = feeds.get_property(name);
-            if feed.is_undefined() {
-                return Err(format!("missing input feed {name}"));
-            }
-            let data = floats_of(&feed).map_err(|message| format!("input {name}: {message}"))?;
-            let len = product(&shapes[index])?;
-            if data.len() != len {
-                return Err(format!("input {name} has the wrong length"));
-            }
-            Ok(data)
-        }
-        Node::Constant(data) => Ok(data.clone()),
-        Node::Add(left, right) | Node::Mul(left, right) => {
-            let left = values[*left].as_ref().ok_or("missing operand")?;
-            let right = values[*right].as_ref().ok_or("missing operand")?;
-            if left.len() != right.len() {
-                return Err("elementwise operands differ in length".into());
-            }
-            Ok(if matches!(node, Node::Add(_, _)) {
-                left.iter().zip(right).map(|(a, b)| a + b).collect()
-            } else {
-                left.iter().zip(right).map(|(a, b)| a * b).collect()
-            })
-        }
-        Node::Relu(input) => Ok(values[*input]
-            .as_ref()
-            .ok_or("missing operand")?
-            .iter()
-            .map(|value| value.max(0.0))
-            .collect()),
-        #[cfg(feature = "webnn-extended")]
         Node::Reshape { input } => {
             let data = require_data(values, *input, shapes)?;
             let out_len = product(&shapes[index])?;
@@ -1000,12 +1074,10 @@ fn eval_node(
             }
             Ok(data.to_vec())
         }
-        #[cfg(feature = "webnn-extended")]
         Node::Softmax { input, axis } => {
             let data = require_data(values, *input, shapes)?;
             eval_softmax(data, &shapes[*input], *axis)
         }
-        #[cfg(feature = "webnn-extended")]
         Node::Gemm {
             a,
             b,
@@ -1036,7 +1108,6 @@ fn eval_node(
                 *b_transpose,
             )
         }
-        #[cfg(feature = "webnn-extended")]
         Node::Conv2d {
             input,
             filter,
@@ -1069,6 +1140,48 @@ fn eval_node(
                 &shapes[index],
             )
         }
+        core => eval_core_node(core, values, feeds),
+    }
+}
+
+fn eval_core_node(
+    node: &Node,
+    values: &[Option<Vec<f32>>],
+    feeds: &Value,
+) -> Result<Vec<f32>, String> {
+    match node {
+        Node::Input { name, len } => {
+            let feed = feeds.get_property(name);
+            if feed.is_undefined() {
+                return Err(format!("missing input feed {name}"));
+            }
+            let data = floats_of(&feed).map_err(|message| format!("input {name}: {message}"))?;
+            if data.len() != *len {
+                return Err(format!("input {name} has the wrong length"));
+            }
+            Ok(data)
+        }
+        Node::Constant(data) => Ok(data.clone()),
+        Node::Add(left, right) | Node::Mul(left, right) => {
+            let left = values[*left].as_ref().ok_or("missing operand")?;
+            let right = values[*right].as_ref().ok_or("missing operand")?;
+            if left.len() != right.len() {
+                return Err("elementwise operands differ in length".into());
+            }
+            Ok(if matches!(node, Node::Add(_, _)) {
+                left.iter().zip(right).map(|(a, b)| a + b).collect()
+            } else {
+                left.iter().zip(right).map(|(a, b)| a * b).collect()
+            })
+        }
+        Node::Relu(input) => Ok(values[*input]
+            .as_ref()
+            .ok_or("missing operand")?
+            .iter()
+            .map(|value| value.max(0.0))
+            .collect()),
+        #[cfg(feature = "webnn-extended")]
+        _ => Err("internal: unexpected extended node in core eval".into()),
     }
 }
 
