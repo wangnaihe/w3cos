@@ -8256,6 +8256,7 @@ fn direct_scroll_chain_parent(
 /// Build scroll info using pre-computed scroll ancestors and optionally the
 /// retained PrePaint ownership/geometry produced by the last layout pass.
 /// O(n) instead of O(n * tree_depth), with no tree walk on compositor scroll.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_headless_scroll_info(
     scroll_ancestor: &[Option<usize>],
     scrollable: &[(usize, LayoutRect, ScrollExtent)],
@@ -8302,6 +8303,355 @@ pub(crate) fn build_headless_scroll_info_with_prepaint<T: PaintNodeView>(
         viewport_w,
         viewport_h,
     )
+}
+
+/// `W3COS_SCROLL_INFO_TAIL_EXTEND` (on by default, `=0` turns it off,
+/// `=verify` checks incremental prefix reuse / tail extend against a full
+/// `build_scroll_info_fast`).
+pub(crate) fn scroll_info_tail_extend_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = SCROLL_INFO_TAIL_EXTEND_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_SCROLL_INFO_TAIL_EXTEND").as_deref() {
+            Ok("0" | "false" | "no") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SCROLL_INFO_TAIL_EXTEND_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+    /// (incremental hits, full-rebuild fallbacks, verify mismatches).
+    pub(crate) static SCROLL_INFO_TAIL_EXTEND_STATS: std::cell::Cell<(u64, u64, u64)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+fn rect_bits_eq(a: LayoutRect, b: LayoutRect) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.width.to_bits() == b.width.to_bits()
+        && a.height.to_bits() == b.height.to_bits()
+}
+
+fn scroll_clip_rects_bits_eq(a: &ScrollClipRects, b: &ScrollClipRects) -> bool {
+    a.entries.len() == b.entries.len()
+        && a.entries
+            .iter()
+            .zip(&b.entries)
+            .all(|((i1, r1), (i2, r2))| i1 == i2 && rect_bits_eq(*r1, *r2))
+}
+
+pub(crate) struct HeadlessScrollInfoToken {
+    generation: u64,
+    viewport_w_bits: u32,
+    viewport_h_bits: u32,
+    scrollable_rect: std::sync::Arc<ScrollClipRects>,
+    clip_only_rect: std::sync::Arc<ScrollClipRects>,
+    offsets: Vec<(usize, (u32, u32))>,
+    has_sticky: bool,
+}
+
+struct CachedHeadlessScrollInfo {
+    token: HeadlessScrollInfoToken,
+    scroll_info: Vec<Option<(f32, f32, LayoutRect)>>,
+}
+
+thread_local! {
+    static CACHED_HEADLESS_SCROLL_INFO: std::cell::RefCell<Option<CachedHeadlessScrollInfo>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn clear_cached_scroll_info() {
+    CACHED_HEADLESS_SCROLL_INFO.with(|slot| *slot.borrow_mut() = None);
+}
+
+pub(crate) fn recycle_headless_scroll_info(
+    scroll_info: Vec<Option<(f32, f32, LayoutRect)>>,
+    token: Option<HeadlessScrollInfoToken>,
+) {
+    if let Some(token) = token {
+        CACHED_HEADLESS_SCROLL_INFO.with(|slot| {
+            *slot.borrow_mut() = Some(CachedHeadlessScrollInfo { token, scroll_info });
+        });
+    }
+}
+
+fn resolve_scroll_clip_rects<T: PaintNodeView>(
+    scroll_ancestor: &[Option<usize>],
+    scrollable: &[(usize, LayoutRect, ScrollExtent)],
+    clip_only: &[(usize, LayoutRect)],
+    flat: &[T],
+) -> (
+    std::sync::Arc<ScrollClipRects>,
+    std::sync::Arc<ScrollClipRects>,
+) {
+    if let Some(cached) = cached_scroll_tree_clips(scroll_ancestor, scrollable, clip_only) {
+        return cached;
+    }
+    publish_scroll_tree_clips(scroll_ancestor, scrollable, clip_only, flat);
+    cached_scroll_tree_clips(scroll_ancestor, scrollable, clip_only).unwrap_or_else(|| {
+        let scrollable_rect = ScrollClipRects::from_entries(scrollable.iter().map(|(i, r, _)| {
+            (
+                *i,
+                flat.get(*i).map_or(*r, |node| {
+                    crate::paint_artifact::overflow_clip_rect(node.paint_style(), *r)
+                }),
+            )
+        }));
+        let clip_only_rect = ScrollClipRects::from_entries(clip_only.iter().map(|(i, r)| {
+            (
+                *i,
+                flat.get(*i).map_or(*r, |node| {
+                    crate::paint_artifact::overflow_clip_rect(node.paint_style(), *r)
+                }),
+            )
+        }));
+        (
+            std::sync::Arc::new(scrollable_rect),
+            std::sync::Arc::new(clip_only_rect),
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub(crate) fn build_headless_scroll_info_incremental<T: PaintNodeView>(
+    scroll_ancestor: &[Option<usize>],
+    scrollable: &[(usize, LayoutRect, ScrollExtent)],
+    clip_only: &[(usize, LayoutRect)],
+    offsets: &HashMap<usize, (f32, f32)>,
+    layouts: &[(LayoutRect, usize)],
+    flat: &[T],
+    viewport_w: f32,
+    viewport_h: f32,
+    changes: Option<&crate::incremental_layout::PaintChanges>,
+    generation: u64,
+) -> (
+    Vec<Option<(f32, f32, LayoutRect)>>,
+    Option<HeadlessScrollInfoToken>,
+) {
+    let mode = scroll_info_tail_extend_mode();
+    if mode == 0 || scroll_ancestor.is_empty() {
+        clear_cached_scroll_info();
+        let out = build_scroll_info_fast(
+            scroll_ancestor,
+            scrollable,
+            clip_only,
+            offsets,
+            &HashMap::new(),
+            layouts,
+            flat,
+            None,
+            viewport_w,
+            viewport_h,
+        );
+        return (out, None);
+    }
+
+    let (scrollable_rect, clip_only_rect) =
+        resolve_scroll_clip_rects(scroll_ancestor, scrollable, clip_only, flat);
+    let mut offsets_key: Vec<(usize, (u32, u32))> = offsets
+        .iter()
+        .map(|(&idx, &(x, y))| (idx, (x.to_bits(), y.to_bits())))
+        .collect();
+    offsets_key.sort_unstable_by_key(|&(idx, _)| idx);
+
+    let viewport_w_bits = viewport_w.to_bits();
+    let viewport_h_bits = viewport_h.to_bits();
+
+    let prev = CACHED_HEADLESS_SCROLL_INFO.with(|slot| slot.borrow_mut().take());
+    if let (Some(prev), Some(changes)) = (prev, changes) {
+        let can_reuse = changes.started
+            && changes.generation == generation
+            && prev.token.generation.checked_add(1) == Some(generation)
+            && prev.scroll_info.len() == changes.base_len
+            && scroll_ancestor.len() == changes.len
+            && changes.segments.len() == 1
+            && changes.segments[0] == (0, 0)
+            && !prev.token.has_sticky
+            && prev.token.viewport_w_bits == viewport_w_bits
+            && prev.token.viewport_h_bits == viewport_h_bits
+            && prev.token.offsets == offsets_key
+            && scroll_clip_rects_bits_eq(&prev.token.scrollable_rect, &scrollable_rect)
+            && scroll_clip_rects_bits_eq(&prev.token.clip_only_rect, &clip_only_rect)
+            && changes.changed.iter().all(|&(start, end)| {
+                let s = (start as usize).min(flat.len());
+                let e = (end as usize).min(flat.len());
+                flat[s..e]
+                    .iter()
+                    .all(|node| !matches!(node.paint_style().position, Position::Sticky))
+            });
+        if can_reuse {
+            let empty_overscroll = HashMap::new();
+            let mut out = prev.scroll_info;
+            out.resize(scroll_ancestor.len(), None);
+            let mut memo: Vec<Option<Option<(f32, f32, LayoutRect)>>> =
+                vec![None; scrollable_rect.len() + clip_only_rect.len()];
+            for &(start, end) in &changes.changed {
+                let s = (start as usize).min(scroll_ancestor.len());
+                let e = (end as usize).min(scroll_ancestor.len());
+                for idx in s..e {
+                    let Some(anc_idx) = scroll_ancestor[idx] else {
+                        out[idx] = None;
+                        continue;
+                    };
+                    if let Some(at) = scrollable_rect.find(anc_idx) {
+                        let val = if let Some(cached) = memo[at] {
+                            cached
+                        } else {
+                            let clip = scrollable_rect.entries[at].1;
+                            let (outer_sx, outer_sy) = accumulated_outer_scroll_transform(
+                                scroll_ancestor.get(anc_idx).copied().flatten(),
+                                scroll_ancestor,
+                                &scrollable_rect,
+                                offsets,
+                                &empty_overscroll,
+                            );
+                            let (own_sx, own_sy) =
+                                offsets.get(&anc_idx).copied().unwrap_or((0.0, 0.0));
+                            let sx = own_sx + outer_sx;
+                            let sy = own_sy + outer_sy;
+                            let mut effective_clip = clip;
+                            effective_clip.x -= outer_sx;
+                            effective_clip.y -= outer_sy;
+                            if anc_idx == 0 {
+                                effective_clip.width = effective_clip.width.max(viewport_w);
+                                effective_clip.height = effective_clip.height.max(viewport_h);
+                            }
+                            if let Some(outer_clip) = outer_scrollport_visual_clip(
+                                scroll_ancestor.get(anc_idx).copied().flatten(),
+                                scroll_ancestor,
+                                &scrollable_rect,
+                                offsets,
+                                &empty_overscroll,
+                            ) {
+                                effective_clip =
+                                    intersect_layout_rect(effective_clip, outer_clip);
+                            }
+                            let computed = Some((sx, sy, effective_clip));
+                            memo[at] = Some(computed);
+                            computed
+                        };
+                        out[idx] = val;
+                    } else if let Some(at) = clip_only_rect.find(anc_idx) {
+                        let memo_at = scrollable_rect.len() + at;
+                        let val = if let Some(cached) = memo[memo_at] {
+                            cached
+                        } else {
+                            let clip = clip_only_rect.entries[at].1;
+                            let (sx, sy) = accumulated_outer_scroll_transform(
+                                scroll_ancestor.get(anc_idx).copied().flatten(),
+                                scroll_ancestor,
+                                &scrollable_rect,
+                                offsets,
+                                &empty_overscroll,
+                            );
+                            let mut effective_clip = LayoutRect {
+                                x: clip.x - sx,
+                                y: clip.y - sy,
+                                ..clip
+                            };
+                            if let Some(outer_clip) = outer_scrollport_visual_clip(
+                                scroll_ancestor.get(anc_idx).copied().flatten(),
+                                scroll_ancestor,
+                                &scrollable_rect,
+                                offsets,
+                                &empty_overscroll,
+                            ) {
+                                effective_clip =
+                                    intersect_layout_rect(effective_clip, outer_clip);
+                            }
+                            let computed = Some((sx, sy, effective_clip));
+                            memo[memo_at] = Some(computed);
+                            computed
+                        };
+                        out[idx] = val;
+                    } else {
+                        out[idx] = None;
+                    }
+                }
+            }
+            #[cfg(test)]
+            SCROLL_INFO_TAIL_EXTEND_STATS.with(|s| {
+                let (hits, fallbacks, bad) = s.get();
+                s.set((hits + 1, fallbacks, bad));
+            });
+            if mode == 2 {
+                w3cos_dom::verify_hit!("W3COS_SCROLL_INFO_TAIL_EXTEND");
+                let fresh = build_scroll_info_fast(
+                    scroll_ancestor,
+                    scrollable,
+                    clip_only,
+                    offsets,
+                    &empty_overscroll,
+                    layouts,
+                    flat,
+                    None,
+                    viewport_w,
+                    viewport_h,
+                );
+                if fresh != out {
+                    #[cfg(test)]
+                    SCROLL_INFO_TAIL_EXTEND_STATS.with(|s| {
+                        let (hits, fallbacks, bad) = s.get();
+                        s.set((hits, fallbacks, bad + 1));
+                    });
+                    eprintln!(
+                        "[scroll-info-tail-extend-verify] mismatch: len={}/{}",
+                        out.len(),
+                        fresh.len()
+                    );
+                    out = fresh;
+                }
+            }
+            let token = HeadlessScrollInfoToken {
+                generation,
+                viewport_w_bits,
+                viewport_h_bits,
+                scrollable_rect,
+                clip_only_rect,
+                offsets: offsets_key,
+                has_sticky: false,
+            };
+            return (out, Some(token));
+        }
+    }
+
+    #[cfg(test)]
+    SCROLL_INFO_TAIL_EXTEND_STATS.with(|s| {
+        let (hits, fallbacks, bad) = s.get();
+        s.set((hits, fallbacks + 1, bad));
+    });
+    let out = build_scroll_info_fast(
+        scroll_ancestor,
+        scrollable,
+        clip_only,
+        offsets,
+        &HashMap::new(),
+        layouts,
+        flat,
+        None,
+        viewport_w,
+        viewport_h,
+    );
+    let has_sticky = flat
+        .iter()
+        .any(|node| matches!(node.paint_style().position, Position::Sticky));
+    let token = HeadlessScrollInfoToken {
+        generation,
+        viewport_w_bits,
+        viewport_h_bits,
+        scrollable_rect,
+        clip_only_rect,
+        offsets: offsets_key,
+        has_sticky,
+    };
+    (out, Some(token))
 }
 
 /// `W3COS_SCROLL_INFO_SHARED` (on by default, `=0` turns it off, `=verify`
@@ -13420,5 +13770,211 @@ mod compact_scroll_clip_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod scroll_info_tail_extend_tests {
+    use super::*;
+
+    struct SimpleNode {
+        style: w3cos_std::Style,
+        parent: Option<usize>,
+    }
+
+    impl PaintNodeView for SimpleNode {
+        fn paint_style(&self) -> &w3cos_std::Style {
+            &self.style
+        }
+        fn paint_parent(&self) -> Option<usize> {
+            self.parent
+        }
+    }
+
+    fn make_nodes(count: usize, sticky_at: Option<usize>) -> Vec<SimpleNode> {
+        let mut nodes = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut style = w3cos_std::Style::default();
+            if sticky_at == Some(i) {
+                style.position = Position::Sticky;
+            }
+            nodes.push(SimpleNode {
+                style,
+                parent: if i == 0 { None } else { Some(0) },
+            });
+        }
+        nodes
+    }
+
+    #[test]
+    fn tail_extend_reuses_prefix_and_falls_back_on_offset_resize_or_sticky() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SCROLL_INFO_TAIL_EXTEND_OVERRIDE.with(|c| c.set(None));
+                clear_cached_scroll_info();
+            }
+        }
+        let _reset = Reset;
+        clear_cached_scroll_info();
+        SCROLL_INFO_TAIL_EXTEND_OVERRIDE.with(|c| c.set(Some(2)));
+        SCROLL_INFO_TAIL_EXTEND_STATS.with(|s| s.set((0, 0, 0)));
+
+        let scroller_rect = LayoutRect {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let extent = ScrollExtent {
+            max_x: 0.0,
+            max_y: 600.0,
+        };
+        let scrollable = vec![(0usize, scroller_rect, extent)];
+        let clip_only: Vec<(usize, LayoutRect)> = Vec::new();
+        let mut offsets = HashMap::new();
+        offsets.insert(0usize, (0.0, 0.0));
+
+        // Frame 1 (gen 1): 5 nodes -> fallback builds cache.
+        let anc1 = vec![None, Some(0), Some(0), Some(0), Some(0)];
+        let flat1 = make_nodes(5, None);
+        let (info1, tok1) = build_headless_scroll_info_incremental(
+            &anc1,
+            &scrollable,
+            &clip_only,
+            &offsets,
+            &[],
+            &flat1,
+            800.0,
+            600.0,
+            None,
+            1,
+        );
+        recycle_headless_scroll_info(info1, tok1);
+        assert_eq!(SCROLL_INFO_TAIL_EXTEND_STATS.with(std::cell::Cell::get), (0, 1, 0));
+
+        // Frame 2 (gen 2): tail append 3 nodes -> incremental hit with 0 verify mismatches.
+        let anc2 = vec![None, Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0)];
+        let flat2 = make_nodes(8, None);
+        let changes2 = crate::incremental_layout::PaintChanges {
+            started: true,
+            base_len: 5,
+            len: 8,
+            changed: vec![(0, 1), (5, 8)],
+            moved: Vec::new(),
+            generation: 2,
+            segments: vec![(0, 0)],
+            texts_sorted: false,
+        };
+        let (info2, tok2) = build_headless_scroll_info_incremental(
+            &anc2,
+            &scrollable,
+            &clip_only,
+            &offsets,
+            &[],
+            &flat2,
+            800.0,
+            600.0,
+            Some(&changes2),
+            2,
+        );
+        recycle_headless_scroll_info(info2, tok2);
+        assert_eq!(SCROLL_INFO_TAIL_EXTEND_STATS.with(std::cell::Cell::get), (1, 1, 0));
+
+        // Frame 3 (gen 3): scroll offset changed -> must fall back.
+        offsets.insert(0usize, (0.0, 40.0));
+        let anc3 = vec![None, Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0)];
+        let flat3 = make_nodes(9, None);
+        let changes3 = crate::incremental_layout::PaintChanges {
+            started: true,
+            base_len: 8,
+            len: 9,
+            changed: vec![(0, 1), (8, 9)],
+            moved: Vec::new(),
+            generation: 3,
+            segments: vec![(0, 0)],
+            texts_sorted: false,
+        };
+        let (info3, tok3) = build_headless_scroll_info_incremental(
+            &anc3,
+            &scrollable,
+            &clip_only,
+            &offsets,
+            &[],
+            &flat3,
+            800.0,
+            600.0,
+            Some(&changes3),
+            3,
+        );
+        assert_eq!(info3[1].map(|v| v.1), Some(40.0));
+        recycle_headless_scroll_info(info3, tok3);
+        assert_eq!(SCROLL_INFO_TAIL_EXTEND_STATS.with(std::cell::Cell::get), (1, 2, 0));
+
+        // Frame 4 (gen 4): container resized -> must fall back.
+        let resized = vec![(
+            0usize,
+            LayoutRect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 500.0,
+            },
+            extent,
+        )];
+        let anc4 = vec![None, Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0)];
+        let flat4 = make_nodes(10, None);
+        let changes4 = crate::incremental_layout::PaintChanges {
+            started: true,
+            base_len: 9,
+            len: 10,
+            changed: vec![(0, 1), (9, 10)],
+            moved: Vec::new(),
+            generation: 4,
+            segments: vec![(0, 0)],
+            texts_sorted: false,
+        };
+        let (info4, tok4) = build_headless_scroll_info_incremental(
+            &anc4,
+            &resized,
+            &clip_only,
+            &offsets,
+            &[],
+            &flat4,
+            800.0,
+            600.0,
+            Some(&changes4),
+            4,
+        );
+        recycle_headless_scroll_info(info4, tok4);
+        assert_eq!(SCROLL_INFO_TAIL_EXTEND_STATS.with(std::cell::Cell::get), (1, 3, 0));
+
+        // Frame 5 (gen 5): appended sticky node -> must fall back.
+        let anc5 = vec![None, Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0)];
+        let flat5 = make_nodes(11, Some(10));
+        let changes5 = crate::incremental_layout::PaintChanges {
+            started: true,
+            base_len: 10,
+            len: 11,
+            changed: vec![(0, 1), (10, 11)],
+            moved: Vec::new(),
+            generation: 5,
+            segments: vec![(0, 0)],
+            texts_sorted: false,
+        };
+        let (info5, tok5) = build_headless_scroll_info_incremental(
+            &anc5,
+            &resized,
+            &clip_only,
+            &offsets,
+            &[],
+            &flat5,
+            800.0,
+            600.0,
+            Some(&changes5),
+            5,
+        );
+        recycle_headless_scroll_info(info5, tok5);
+        assert_eq!(SCROLL_INFO_TAIL_EXTEND_STATS.with(std::cell::Cell::get), (1, 4, 0));
     }
 }
