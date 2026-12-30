@@ -2253,72 +2253,6 @@ fn finish_headless_frame(
     if cull_mode == 2 {
         verify_paint_cull(&artifact, width, height);
     }
-    let skip_culled = culled_paint_nodes(&artifact);
-    let nodes = artifact
-        .rect_by_index
-        .iter()
-        .enumerate()
-        .filter_map(|(index, rect)| {
-            let rect = (*rect)?;
-            if skip_culled.as_ref().is_some_and(|skip| skip[index]) {
-                return None;
-            }
-            let node = artifact.nodes.get(index)?;
-            Some((index, rect, &node.kind, node.style.as_style()))
-        })
-        .collect::<Vec<(usize, LayoutRect, _, _)>>();
-    let nodes = crate::paint_artifact::sort_by_paint_order(&artifact, nodes, |node| node.0);
-
-    let table_replay = crate::table_paint::replay(&nodes, &artifact);
-    let nodes = table_replay
-        .iter()
-        .map(|node| {
-            (
-                node.index,
-                node.rect,
-                node.kind.as_ref(),
-                node.style.as_ref(),
-            )
-        })
-        .collect::<Vec<_>>();
-    let bidi_replay = crate::bidi_paint::replay(&nodes, &artifact);
-    let nodes = bidi_replay
-        .iter()
-        .map(|node| {
-            (
-                node.index,
-                node.rect,
-                node.kind.as_ref(),
-                node.style.as_ref(),
-            )
-        })
-        .collect::<Vec<_>>();
-    if skip_culled.is_some() && skip_culled_paint_nodes_mode() == 2 {
-        verify_skip_culled_paint_nodes(&artifact, &nodes);
-    }
-    if std::env::var_os("W3COS_DUMP_HEADLESS_LAYOUT").is_some() {
-        for (index, rect, kind, style) in &nodes {
-            eprintln!(
-                "W3COS_HEADLESS_REPLAY index={index} rect={rect:?} kind={kind:?} color={:?} background={:?} opacity={} properties={:?} text_decoration={:?} applied_decorations={:?}",
-                style.color,
-                style.background,
-                style.opacity,
-                style.custom_properties(),
-                style.text_decoration(),
-                artifact
-                    .ancestor_text_decorations(*index)
-                    .iter()
-                    .map(|owner| (
-                        owner.style.text_decoration(),
-                        owner.style.color,
-                        owner.style.font_size,
-                        owner.style.font_family.as_deref(),
-                        owner.baseline_shift
-                    ))
-                    .collect::<Vec<_>>()
-            );
-        }
-    }
     let scroll_offsets = layout_results
         .scrollable_nodes
         .iter()
@@ -2342,6 +2276,96 @@ fn finish_headless_frame(
         width as f32,
         height as f32,
     );
+    #[cfg(feature = "cpu-render")]
+    let early_render = if headless_stream::mode() != 0
+        && headless_stream::prepared_list_reuse_mode() != 0
+        && (force_cpu || cfg!(not(feature = "skia")))
+        && std::env::var_os("W3COS_DUMP_HEADLESS_LAYOUT").is_none()
+        && skip_culled_paint_nodes_mode() != 2
+    {
+        Some(headless_stream::try_render_early(
+            width,
+            height,
+            force_cpu,
+            flat,
+            layout_results,
+            &scroll_info,
+            &artifact,
+            changes.as_ref(),
+        )?)
+    } else {
+        None
+    };
+    #[cfg(feature = "cpu-render")]
+    let rgba = if let Some(headless_stream::EarlyRender::Rendered(rgba)) = early_render {
+        rgba
+    } else {
+        let skip_culled = culled_paint_nodes(&artifact);
+        let nodes = artifact
+            .rect_by_index
+            .iter()
+            .enumerate()
+            .filter_map(|(index, rect)| {
+                let rect = (*rect)?;
+                if skip_culled.as_ref().is_some_and(|skip| skip[index]) {
+                    return None;
+                }
+                let node = artifact.nodes.get(index)?;
+                Some((index, rect, &node.kind, node.style.as_style()))
+            })
+            .collect::<Vec<(usize, LayoutRect, _, _)>>();
+        let nodes = crate::paint_artifact::sort_by_paint_order(&artifact, nodes, |node| node.0);
+
+        let table_replay = crate::table_paint::replay(&nodes, &artifact);
+        let nodes = table_replay
+            .iter()
+            .map(|node| {
+                (
+                    node.index,
+                    node.rect,
+                    node.kind.as_ref(),
+                    node.style.as_ref(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let bidi_replay = crate::bidi_paint::replay(&nodes, &artifact);
+        let nodes = bidi_replay
+            .iter()
+            .map(|node| {
+                (
+                    node.index,
+                    node.rect,
+                    node.kind.as_ref(),
+                    node.style.as_ref(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if skip_culled.is_some() && skip_culled_paint_nodes_mode() == 2 {
+            verify_skip_culled_paint_nodes(&artifact, &nodes);
+        }
+        if std::env::var_os("W3COS_DUMP_HEADLESS_LAYOUT").is_some() {
+            for (index, rect, kind, style) in &nodes {
+                eprintln!(
+                    "W3COS_HEADLESS_REPLAY index={index} rect={rect:?} kind={kind:?} color={:?} background={:?} opacity={} properties={:?} text_decoration={:?} applied_decorations={:?}",
+                    style.color,
+                    style.background,
+                    style.opacity,
+                    style.custom_properties(),
+                    style.text_decoration(),
+                    artifact
+                        .ancestor_text_decorations(*index)
+                        .iter()
+                        .map(|owner| (
+                            owner.style.text_decoration(),
+                            owner.style.color,
+                            owner.style.font_size,
+                            owner.style.font_family.as_deref(),
+                            owner.baseline_shift
+                        ))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
     // What the layout splice of this frame touched (if it was one splice).
     #[cfg(feature = "skia")]
     if paint_layer_reuse_enabled() {
@@ -2404,27 +2428,196 @@ fn finish_headless_frame(
         crate::render_skia::set_pending_paint_damage(damage);
         crate::render_skia::set_pending_lazy_damage(lazy);
     }
-    // The streaming reuse only repaints the CPU pixmap. Frames rasterized by
-    // Skia (force_cpu = false with the skia feature) take the unchanged path;
-    // rasterize_prepared_frame drops any streaming snapshot there.
-    #[cfg(feature = "cpu-render")]
-    let rgba = if headless_stream::mode() != 0 && (force_cpu || cfg!(not(feature = "skia"))) {
-        headless_stream::render(
-            width,
-            height,
-            force_cpu,
-            flat,
-            layout_results,
-            &nodes,
-            &scroll_info,
-            &artifact,
-            changes.as_ref(),
-        )?
-    } else {
-        rasterize_prepared_frame(width, height, &nodes, &scroll_info, &artifact, force_cpu)?
+        match early_render {
+            Some(headless_stream::EarlyRender::Verify {
+                partial,
+                top,
+                bottom,
+                previous,
+                state,
+            }) => {
+                let full = rasterize_prepared_frame(
+                    width,
+                    height,
+                    &nodes,
+                    &scroll_info,
+                    &artifact,
+                    force_cpu,
+                )?;
+                headless_stream::finish_early_verify(partial, top, bottom, previous, state);
+                full
+            }
+            Some(headless_stream::EarlyRender::Fallback(state)) => {
+                let full = rasterize_prepared_frame(
+                    width,
+                    height,
+                    &nodes,
+                    &scroll_info,
+                    &artifact,
+                    force_cpu,
+                )?;
+                headless_stream::restore(state);
+                full
+            }
+            Some(headless_stream::EarlyRender::Rendered(_)) => unreachable!(),
+            None => {
+                if headless_stream::mode() != 0 && (force_cpu || cfg!(not(feature = "skia"))) {
+                    headless_stream::render(
+                        width,
+                        height,
+                        force_cpu,
+                        flat,
+                        layout_results,
+                        &nodes,
+                        &scroll_info,
+                        &artifact,
+                        changes.as_ref(),
+                    )?
+                } else {
+                    rasterize_prepared_frame(
+                        width,
+                        height,
+                        &nodes,
+                        &scroll_info,
+                        &artifact,
+                        force_cpu,
+                    )?
+                }
+            }
+        }
     };
     #[cfg(not(feature = "cpu-render"))]
-    let rgba = rasterize_prepared_frame(width, height, &nodes, &scroll_info, &artifact, force_cpu)?;
+    let rgba = {
+        let skip_culled = culled_paint_nodes(&artifact);
+        let nodes = artifact
+            .rect_by_index
+            .iter()
+            .enumerate()
+            .filter_map(|(index, rect)| {
+                let rect = (*rect)?;
+                if skip_culled.as_ref().is_some_and(|skip| skip[index]) {
+                    return None;
+                }
+                let node = artifact.nodes.get(index)?;
+                Some((index, rect, &node.kind, node.style.as_style()))
+            })
+            .collect::<Vec<(usize, LayoutRect, _, _)>>();
+        let nodes = crate::paint_artifact::sort_by_paint_order(&artifact, nodes, |node| node.0);
+
+        let table_replay = crate::table_paint::replay(&nodes, &artifact);
+        let nodes = table_replay
+            .iter()
+            .map(|node| {
+                (
+                    node.index,
+                    node.rect,
+                    node.kind.as_ref(),
+                    node.style.as_ref(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let bidi_replay = crate::bidi_paint::replay(&nodes, &artifact);
+        let nodes = bidi_replay
+            .iter()
+            .map(|node| {
+                (
+                    node.index,
+                    node.rect,
+                    node.kind.as_ref(),
+                    node.style.as_ref(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if skip_culled.is_some() && skip_culled_paint_nodes_mode() == 2 {
+            verify_skip_culled_paint_nodes(&artifact, &nodes);
+        }
+        if std::env::var_os("W3COS_DUMP_HEADLESS_LAYOUT").is_some() {
+            for (index, rect, kind, style) in &nodes {
+                eprintln!(
+                    "W3COS_HEADLESS_REPLAY index={index} rect={rect:?} kind={kind:?} color={:?} background={:?} opacity={} properties={:?} text_decoration={:?} applied_decorations={:?}",
+                    style.color,
+                    style.background,
+                    style.opacity,
+                    style.custom_properties(),
+                    style.text_decoration(),
+                    artifact
+                        .ancestor_text_decorations(*index)
+                        .iter()
+                        .map(|owner| (
+                            owner.style.text_decoration(),
+                            owner.style.color,
+                            owner.style.font_size,
+                            owner.style.font_family.as_deref(),
+                            owner.baseline_shift
+                        ))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    // What the layout splice of this frame touched (if it was one splice).
+    #[cfg(feature = "skia")]
+    if paint_layer_reuse_enabled() {
+        // Diff against the artifact the retained recordings were made from.
+        // Loaded fonts change glyphs without changing the artifact.
+        let same_fonts = HEADLESS_SKIA_FONTS.with(Cell::get)
+            == crate::font_face::FontRegistry::global().revision();
+        let dirty = (same_fonts && HEADLESS_SKIA_CURRENT.with(Cell::get))
+            .then(|| {
+                RETAINED_PAINT.with(|slot| {
+                    slot.borrow().as_ref().and_then(|retained| {
+                        let diff = crate::retained_layers::paint_diff_clients(
+                            &retained.artifact,
+                            &artifact,
+                        )?;
+                        if paint_changes_verify() {
+                            verify_paint_changes(
+                                changes.as_ref(),
+                                &diff,
+                                &retained.artifact,
+                                &artifact,
+                            );
+                        }
+                        // The off-surface skip needs the damage even under a
+                        // full composite: only to see it is all off surface.
+                        // Skip only: the composite stays full, so the damage
+                        // is computed in `replay_frame` only once its first
+                        // client is known to lie off the surface.
+                        let skip_only = !crate::render_skia::paint_damage_enabled()
+                            && crate::render_skia::paint_offscreen_skip_mode() != 0;
+                        // The early-out measures the damage where the layers
+                        // place it, stopping once most of the frame is damaged.
+                        let early_out = crate::render_skia::paint_damage_early_out_active();
+                        let damage = (crate::render_skia::paint_damage_enabled() && !early_out)
+                            .then(|| {
+                                crate::retained_layers::paint_damage(
+                                    &retained.artifact,
+                                    &artifact,
+                                    &diff,
+                                )
+                            })
+                            .flatten();
+                        if damage.is_none()
+                            && crate::render_skia::paint_damage_enabled()
+                            && !early_out
+                        {
+                            crate::render_skia::note_unbounded_damage();
+                        }
+                        Some((diff, damage, skip_only || early_out))
+                    })
+                })
+            })
+            .flatten();
+        let (dirty, moved, damage, lazy) = dirty
+            .map_or((None, None, None, false), |(diff, damage, lazy)| {
+                (Some(diff.dirty), Some(diff.moved), damage, lazy)
+            });
+        crate::render_skia::set_pending_paint_invalidation(dirty);
+        crate::render_skia::set_pending_paint_moved(moved);
+        crate::render_skia::set_pending_paint_damage(damage);
+        crate::render_skia::set_pending_lazy_damage(lazy);
+    }
+        rasterize_prepared_frame(width, height, &nodes, &scroll_info, &artifact, force_cpu)?
+    };
     let rect_independent = component_rect_independent(root);
     let replaced = RETAINED_PAINT.with(|slot| {
         slot.borrow_mut().replace(RetainedPaint {
