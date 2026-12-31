@@ -339,8 +339,10 @@ suite is red.
   unavailable AI/Ink/Profiler/Privacy Sandbox capabilities with one-time
   compatibility warnings.
 - [x] Add `WebSocketStream` and the WebTransport object/stream/error family
-  with URL validation and Promise-shaped lifecycle. WebSocket-to-Streams and
-  HTTP/3/QUIC delivery reject explicitly until native adapters are connected.
+  with URL validation and Promise-shaped lifecycle. `WebSocketStream` is
+  adapted onto the native RFC 6455 client (`tungstenite`) and WHATWG streams.
+  HTTP/3/QUIC `WebTransport` delivery still rejects explicitly until a native
+  adapter is connected.
 - [x] Add the complete WebXR constructor/prototype family and `navigator.xr`
   capability surface, with fully computed `XRRigidTransform` inverse matrices
   and normalized `XRRay` geometry. Hardware capability queries return false

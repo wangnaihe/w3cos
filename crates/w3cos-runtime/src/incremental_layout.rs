@@ -4980,8 +4980,7 @@ where
     cache.results.clip_only_nodes = clip_only;
     cache.results.scroll_ancestor = scroll_ancestor;
     cache.results.layout_slots = Some(slots);
-    cache.node_ids = flat.iter().map(flat_host_id).collect();
-    note_paint_host_ids(&cache.node_ids);
+    update_splice_node_ids(&mut cache.node_ids, &flat);
     cache.shift_lists = None;
     let shared = shared_paint_flat_mode() != 0;
     let flat = if flat_keep != 0 {
@@ -5042,18 +5041,202 @@ thread_local! {
     static PAINT_STALE_AFTER_FLUSH: Cell<bool> = const { Cell::new(false) };
 }
 
+/// `W3COS_SPLICE_NODE_IDS_INCREMENTAL` (on by default, `=0` turns it off,
+/// `=verify` compares incremental `cache.node_ids` / `PAINT_HOST_IDS` against
+/// a full rebuild from `flat`).
+pub(crate) fn splice_node_ids_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = SPLICE_NODE_IDS_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_SPLICE_NODE_IDS_INCREMENTAL").as_deref() {
+            Ok("0" | "false" | "no") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SPLICE_NODE_IDS_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+    /// (incremental hits, full-rebuild fallbacks, verify mismatches).
+    pub(crate) static SPLICE_NODE_IDS_STATS: std::cell::Cell<(u64, u64, u64)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// Update `node_ids` in place (or via segment memcpy for shifted splices)
+/// using `changes`. Returns `(ok, no_shift_inplace)` where `no_shift_inplace`
+/// is true when `changes.segments == [(0, 0)]` so `PAINT_HOST_IDS` can apply
+/// the same in-place patch.
+fn patch_node_ids_from_changes(
+    node_ids: &mut Vec<u32>,
+    flat: &[crate::layout::FlatNodeInfo<'_>],
+    changes: &PaintChanges,
+) -> (bool, bool) {
+    if !changes.started
+        || node_ids.len() != changes.base_len
+        || flat.len() != changes.len
+        || changes.segments.is_empty()
+    {
+        return (false, false);
+    }
+    if changes.segments.len() == 1 && changes.segments[0] == (0, 0) {
+        node_ids.resize(flat.len(), u32::MAX);
+        for &(start, end) in &changes.changed {
+            let s = (start as usize).min(flat.len());
+            let e = (end as usize).min(flat.len());
+            for i in s..e {
+                node_ids[i] = flat_host_id(&flat[i]);
+            }
+        }
+        return (true, true);
+    }
+    let old_len = node_ids.len();
+    let mut next = vec![u32::MAX; flat.len()];
+    for (k, &(from, offset)) in changes.segments.iter().enumerate() {
+        let seg_start = (from as usize).min(flat.len());
+        let seg_end = changes
+            .segments
+            .get(k + 1)
+            .map_or(flat.len(), |&(n, _)| (n as usize).min(flat.len()));
+        let mut cursor = seg_start;
+        while cursor < seg_end {
+            let ch_idx = changes
+                .changed
+                .partition_point(|&(_, end)| (end as usize) <= cursor);
+            let gap_end = match changes.changed.get(ch_idx) {
+                Some(&(cs, ce)) if (cs as usize) <= cursor => {
+                    cursor = (ce as usize).min(seg_end);
+                    continue;
+                }
+                Some(&(cs, _)) => (cs as usize).min(seg_end),
+                None => seg_end,
+            };
+            let old_start = cursor as i64 + offset;
+            let old_end = gap_end as i64 + offset;
+            if old_start < 0 || old_end < old_start || (old_end as usize) > old_len {
+                return (false, false);
+            }
+            next[cursor..gap_end].copy_from_slice(&node_ids[old_start as usize..old_end as usize]);
+            cursor = gap_end;
+        }
+    }
+    for &(start, end) in &changes.changed {
+        let s = (start as usize).min(flat.len());
+        let e = (end as usize).min(flat.len());
+        for i in s..e {
+            next[i] = flat_host_id(&flat[i]);
+        }
+    }
+    *node_ids = next;
+    (true, false)
+}
+
+fn update_splice_node_ids(node_ids: &mut Vec<u32>, flat: &[crate::layout::FlatNodeInfo<'_>]) {
+    let mode = splice_node_ids_mode();
+    let now_gen = paint_layout_generation();
+    let (ok, no_shift_ranges) = if mode != 0 {
+        splice::with_paint_changes(|changes| {
+            let Some(changes) = changes.filter(|c| c.generation == now_gen) else {
+                return (false, None);
+            };
+            let old_len = node_ids.len();
+            let (ok, no_shift) = patch_node_ids_from_changes(node_ids, flat, changes);
+            if ok && no_shift {
+                (true, Some((old_len, changes.changed.clone())))
+            } else {
+                (ok, None)
+            }
+        })
+    } else {
+        (false, None)
+    };
+    if ok {
+        #[cfg(test)]
+        SPLICE_NODE_IDS_STATS.with(|s| {
+            let (hits, fallbacks, bad) = s.get();
+            s.set((hits + 1, fallbacks, bad));
+        });
+        if let Some((old_len, changed)) = no_shift_ranges {
+            note_paint_host_ids_patched(node_ids, old_len, &changed, now_gen);
+        } else {
+            note_paint_host_ids(node_ids);
+        }
+        if mode == 2 {
+            w3cos_dom::verify_hit!("W3COS_SPLICE_NODE_IDS_INCREMENTAL");
+            let fresh: Vec<u32> = flat.iter().map(flat_host_id).collect();
+            let host_matches = PAINT_HOST_IDS.with(|slot| *slot.borrow() == fresh);
+            if *node_ids != fresh || !host_matches {
+                #[cfg(test)]
+                SPLICE_NODE_IDS_STATS.with(|s| {
+                    let (hits, fallbacks, bad) = s.get();
+                    s.set((hits, fallbacks, bad + 1));
+                });
+                eprintln!(
+                    "[splice-node-ids-verify] mismatch: cache_eq={} host_eq={} len={}/{}",
+                    *node_ids == fresh,
+                    host_matches,
+                    node_ids.len(),
+                    fresh.len()
+                );
+                *node_ids = fresh;
+                note_paint_host_ids(node_ids);
+            }
+        }
+    } else {
+        #[cfg(test)]
+        SPLICE_NODE_IDS_STATS.with(|s| {
+            let (hits, fallbacks, bad) = s.get();
+            s.set((hits, fallbacks + 1, bad));
+        });
+        *node_ids = flat.iter().map(flat_host_id).collect();
+        note_paint_host_ids(node_ids);
+    }
+}
+
 thread_local! {
     /// Copy of the paint tree's host ids. Headless paint runs while `PAINT`
     /// is borrowed, so offscreen skip reads this snapshot instead.
     static PAINT_HOST_IDS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    /// `paint_layout_generation()` at which `PAINT_HOST_IDS` was last synced.
+    static PAINT_HOST_IDS_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn note_paint_host_ids(ids: &[u32]) {
+    let generation = paint_layout_generation();
     PAINT_HOST_IDS.with(|slot| {
         let mut slot = slot.borrow_mut();
         slot.clear();
         slot.extend_from_slice(ids);
     });
+    PAINT_HOST_IDS_GEN.with(|g| g.set(generation));
+}
+
+fn note_paint_host_ids_patched(ids: &[u32], old_len: usize, changed: &[(u32, u32)], now_gen: u64) {
+    let prev_gen = PAINT_HOST_IDS_GEN.with(std::cell::Cell::get);
+    let patched = prev_gen.checked_add(1) == Some(now_gen)
+        && PAINT_HOST_IDS.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.len() != old_len {
+                return false;
+            }
+            slot.resize(ids.len(), u32::MAX);
+            for &(start, end) in changed {
+                let s = (start as usize).min(ids.len());
+                let e = (end as usize).min(ids.len());
+                slot[s..e].copy_from_slice(&ids[s..e]);
+            }
+            true
+        });
+    if patched {
+        PAINT_HOST_IDS_GEN.with(|g| g.set(now_gen));
+    } else {
+        note_paint_host_ids(ids);
+    }
 }
 
 /// Host ids of the current paint tree, cloned so callers can read them
@@ -7930,5 +8113,91 @@ mod virtual_dom_rects_tests {
         assert_eq!(rects.get(&7).map(|rect| rect.x), Some(4.0));
         assert_eq!(rects.get(&3).map(|rect| rect.x), Some(5.0));
         assert_eq!(rects.get(&1).map(|rect| rect.x), Some(6.0));
+    }
+}
+
+#[cfg(test)]
+mod splice_node_ids_tests {
+    use super::*;
+
+    fn host_box(id: u32, children: Vec<Component>) -> Component {
+        let mut c = Component::column(w3cos_std::Style::default(), children);
+        c.on_click = EventAction::NativeHost {
+            id: id as u64,
+            click: false,
+            scroll: false,
+            input: false,
+            focus: false,
+            keyboard: false,
+            pointer: false,
+            submit: false,
+            wheel: false,
+        };
+        c
+    }
+
+    fn make_tree(ids: &[u32]) -> Component {
+        let children = ids.iter().map(|&id| host_box(id, Vec::new())).collect();
+        host_box(1, children)
+    }
+
+    #[test]
+    fn patch_node_ids_matches_full_for_append_mid_splice_and_shrink() {
+        // 1. Initial tree: root(1) + [10, 20, 30, 40]
+        let t0 = make_tree(&[10, 20, 30, 40]);
+        let f0 = pre_flatten(&t0);
+        let mut ids: Vec<u32> = f0.iter().map(flat_host_id).collect();
+        assert_eq!(ids, vec![1, 10, 20, 30, 40]);
+
+        // 2. Tail append: root(1) + [10, 20, 30, 40, 50, 60]
+        let t1 = make_tree(&[10, 20, 30, 40, 50, 60]);
+        let f1 = pre_flatten(&t1);
+        let c1 = PaintChanges {
+            started: true,
+            base_len: 5,
+            len: 7,
+            changed: vec![(0, 1), (5, 7)],
+            moved: Vec::new(),
+            generation: 1,
+            segments: vec![(0, 0)],
+            texts_sorted: false,
+        };
+        let (ok, no_shift) = patch_node_ids_from_changes(&mut ids, &f1, &c1);
+        assert!(ok && no_shift);
+        assert_eq!(ids, f1.iter().map(flat_host_id).collect::<Vec<_>>());
+
+        // 3. Mid-splice insert at index 3: insert 25, 26 -> root(1) + [10, 20, 25, 26, 30, 40, 50, 60]
+        let t2 = make_tree(&[10, 20, 25, 26, 30, 40, 50, 60]);
+        let f2 = pre_flatten(&t2);
+        let c2 = PaintChanges {
+            started: true,
+            base_len: 7,
+            len: 9,
+            changed: vec![(0, 1), (3, 5)],
+            moved: Vec::new(),
+            generation: 2,
+            segments: vec![(0, 0), (5, -2)],
+            texts_sorted: false,
+        };
+        let (ok, no_shift) = patch_node_ids_from_changes(&mut ids, &f2, &c2);
+        assert!(ok && !no_shift);
+        assert_eq!(ids, f2.iter().map(flat_host_id).collect::<Vec<_>>());
+
+        // 4. Mid-splice shrink: remove 20, 25, 26 (indices 2..5) -> root(1) + [10, 30, 40, 50, 60]
+        let t3 = make_tree(&[10, 30, 40, 50, 60]);
+        let f3 = pre_flatten(&t3);
+        let c3 = PaintChanges {
+            started: true,
+            base_len: 9,
+            len: 6,
+            changed: vec![(0, 1)],
+            moved: Vec::new(),
+            generation: 3,
+            segments: vec![(0, 0), (2, 3)],
+            texts_sorted: false,
+        };
+        let (ok, no_shift) = patch_node_ids_from_changes(&mut ids, &f3, &c3);
+        assert!(ok && !no_shift);
+        assert_eq!(ids, f3.iter().map(flat_host_id).collect::<Vec<_>>());
     }
 }
