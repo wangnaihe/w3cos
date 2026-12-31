@@ -553,6 +553,7 @@ pub fn define_field(this: &Value, key: &str, value: Value) {
         crate::intrinsics::bump_dom_shape();
     }
     crate::intrinsics::note_watched_prototype_write(this);
+    crate::value::note_location_surface_write(this);
     if let Some(object) = this.as_object() {
         object.borrow_mut().set_direct(key, value);
         // Keep the materialized wrapper alive until `pin_dom` upgrades the
@@ -567,6 +568,7 @@ pub fn define_field(this: &Value, key: &str, value: Value) {
 /// Set `obj`'s prototype link from generated code (`obj` must be an object).
 pub fn set_prototype_of(obj: &Value, proto: &Value) {
     crate::intrinsics::bump_dom_shape();
+    crate::value::note_location_surface_write(obj);
     // A DOM node's own prototype change, or a new prototype that can supply
     // event methods or a get trap, invalidates cached builtin lookups.
     // Unrelated setPrototypeOf calls, such as element.style setup, do not.
