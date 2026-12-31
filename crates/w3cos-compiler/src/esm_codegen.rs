@@ -8702,13 +8702,13 @@ export function canvasObjectShape() {
   sourceContext.fillRect(0, 0, 1, 1);
   context.drawImage(sourceCanvas, 0, 0, 4, 5);
   const drawn = context.getImageData(0, 0, 1, 1).data;
-  const blob = canvas.convertToBlob();
+  const encoded = canvas.convertToBlob();
   const bitmap = canvas.transferToImageBitmap();
   return typeof ImageData + ":" + typeof Path2D + ":" + typeof OffscreenCanvas + ":" +
     (pixels instanceof ImageData) + ":" + (pixels.data instanceof Uint8ClampedArray) + ":" +
     pixels.data.length + ":" + copied.height + ":" + (pathCopy instanceof Path2D) + ":" +
     (canvas instanceof OffscreenCanvas) + ":" + canvas.width + ":" + canvas.height + ":" +
-    typeof context.fillRect + ":" + blob.type + ":" + bitmap.width + ":" + bitmap.height + ":" +
+    typeof context.fillRect + ":" + typeof encoded.then + ":" + bitmap.width + ":" + bitmap.height + ":" +
     drawn[0] + ":" + drawn[1] + ":" + drawn[2] + ":" + drawn[3] + ":" +
     (clonedPixels instanceof ImageData) + ":" + (clonedPixels.data !== pixels.data) + ":" +
     clonedPixels.data[0] + ":" + clonedPixels.colorSpace;
@@ -10853,7 +10853,7 @@ fn main() {
     );
     let r = m0::m0_canvasObjectShape(vec![]);
     assert!(
-        matches_js_string!(&r, s, s == "function:function:function:true:true:24:3:true:true:4:5:function:image/png:4:5:255:0:0:255:true:true:255:srgb"),
+        matches_js_string!(&r, s, s == "function:function:function:true:true:24:3:true:true:4:5:function:function:4:5:255:0:0:255:true:true:255:srgb"),
         "ImageData clone, Path2D, OffscreenCanvas, and drawImage: {r:?}"
     );
     let r = m0::m0_webgl2GapShape(vec![]);

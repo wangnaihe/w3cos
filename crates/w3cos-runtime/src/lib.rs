@@ -37,6 +37,7 @@ pub mod browser_page_domain;
 pub mod cache_web;
 pub mod camera;
 pub mod canvas2d;
+pub(crate) mod canvas_encode;
 pub mod canvas_web;
 pub mod capability_gate;
 #[cfg(all(
