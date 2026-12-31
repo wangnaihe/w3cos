@@ -18,9 +18,6 @@ use w3cos_std::component::ComponentKind;
 #[cfg(test)]
 use w3cos_std::style::Style;
 
-const UNPAINTABLE: &str =
-    "View transition snapshot could not be captured or composited; no frame was invented";
-
 #[derive(Clone, Copy)]
 struct Snap {
     rect: LayoutRect,
@@ -41,10 +38,16 @@ thread_local! {
 #[cold]
 fn warn_unpaintable() {
     #[cfg(test)]
-    LAST_WARNING.with(|slot| {
-        *slot.borrow_mut() = Some(UNPAINTABLE.to_string());
-    });
-    eprintln!("[w3cos] warning: {UNPAINTABLE}");
+    {
+        const UNPAINTABLE: &str =
+            "View transition snapshot could not be captured or composited; no frame was invented";
+        LAST_WARNING.with(|slot| {
+            *slot.borrow_mut() = Some(UNPAINTABLE.to_string());
+        });
+        eprintln!("[w3cos] warning: {UNPAINTABLE}");
+    }
+    #[cfg(not(test))]
+    eprintln!("[w3cos] warning: view transition unpaintable");
 }
 
 fn clear_visual() {
@@ -56,20 +59,15 @@ fn clear_visual() {
 fn capture_one() -> Option<Snap> {
     let flush: fn() -> bool = crate::incremental_layout::flush;
     let _ = flush();
-    let child = crate::dom::children(crate::dom::body_id())
-        .into_iter()
-        .find(|&node| crate::dom::node_type(node) == 1)?;
+    let child = *crate::dom::children(crate::dom::body_id()).first()?;
     let color = crate::dom::with_document(|document| {
         document
             .get_style(w3cos_dom::NodeId::from_u32(child))
             .inner
             .background
     });
-    if color.a == 0 {
-        return None;
-    }
     let rect = crate::dom::bounding_rect(child);
-    if rect.is_empty() {
+    if color.a == 0 || rect.is_empty() {
         return None;
     }
     Some(Snap {
@@ -89,9 +87,9 @@ fn store_visual(pair: Option<(Snap, Snap)>) {
     VISUAL.set(pair);
     if pair.is_none() {
         warn_unpaintable();
-        return;
+    } else {
+        crate::incremental_layout::invalidate();
     }
-    crate::incremental_layout::invalidate();
 }
 
 /// Paint-only `::view-transition-old` / `::view-transition-new` overlay boxes.

@@ -124,6 +124,7 @@ fn slice_node_rect(node: u32, start: u32, end: u32) -> Option<LayoutRect> {
     Some(rect)
 }
 
+#[inline(never)]
 pub(crate) fn push_overlay(
     nodes: &mut Vec<PaintNode>,
     rects: &mut Vec<Option<LayoutRect>>,
