@@ -5058,8 +5058,7 @@ fn patch_node_ids_from_changes(
             if old_start < 0 || old_end < old_start || (old_end as usize) > old_len {
                 return (false, false);
             }
-            next[cursor..gap_end]
-                .copy_from_slice(&node_ids[old_start as usize..old_end as usize]);
+            next[cursor..gap_end].copy_from_slice(&node_ids[old_start as usize..old_end as usize]);
             cursor = gap_end;
         }
     }
@@ -5154,12 +5153,7 @@ fn note_paint_host_ids(ids: &[u32]) {
     PAINT_HOST_IDS_GEN.with(|g| g.set(generation));
 }
 
-fn note_paint_host_ids_patched(
-    ids: &[u32],
-    old_len: usize,
-    changed: &[(u32, u32)],
-    now_gen: u64,
-) {
+fn note_paint_host_ids_patched(ids: &[u32], old_len: usize, changed: &[(u32, u32)], now_gen: u64) {
     let prev_gen = PAINT_HOST_IDS_GEN.with(std::cell::Cell::get);
     let patched = prev_gen.checked_add(1) == Some(now_gen)
         && PAINT_HOST_IDS.with(|slot| {

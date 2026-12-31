@@ -166,8 +166,8 @@ pub(crate) fn compute_cpu_pixmap_checksum_full(width: u32, height: u32, rgba: &[
         CPU_PIXMAP_ROW_CHECKSUMS.with(|cache| cache.borrow_mut().clear());
         return frame_byte_checksum(rgba);
     }
-    let checksum = CPU_PIXMAP_ROW_CHECKSUMS
-        .with(|cache| cache.borrow_mut().rebuild(width, height, rgba));
+    let checksum =
+        CPU_PIXMAP_ROW_CHECKSUMS.with(|cache| cache.borrow_mut().rebuild(width, height, rgba));
     if mode == 2 {
         w3cos_dom::verify_hit!("W3COS_INCREMENTAL_CHECKSUM");
         let fresh = frame_byte_checksum(rgba);
@@ -198,8 +198,11 @@ pub(crate) fn compute_cpu_pixmap_checksum_rows(
         CPU_PIXMAP_ROW_CHECKSUMS.with(|cache| cache.borrow_mut().clear());
         return frame_byte_checksum(rgba);
     }
-    let (checksum, hit) = CPU_PIXMAP_ROW_CHECKSUMS
-        .with(|cache| cache.borrow_mut().update_rows(width, height, rgba, dirty_rows));
+    let (checksum, hit) = CPU_PIXMAP_ROW_CHECKSUMS.with(|cache| {
+        cache
+            .borrow_mut()
+            .update_rows(width, height, rgba, dirty_rows)
+    });
     #[cfg(test)]
     if hit {
         INCREMENTAL_CHECKSUM_STATS.with(|s| {
@@ -2513,19 +2516,18 @@ fn finish_headless_frame(
             })
         })
         .collect::<HashMap<_, _>>();
-    let (scroll_info, scroll_info_token) =
-        crate::window::build_headless_scroll_info_incremental(
-            &layout_results.scroll_ancestor,
-            &layout_results.scrollable_nodes,
-            &layout_results.clip_only_nodes,
-            &scroll_offsets,
-            layout_cache,
-            flat,
-            width as f32,
-            height as f32,
-            changes.as_ref(),
-            crate::incremental_layout::paint_layout_generation(),
-        );
+    let (scroll_info, scroll_info_token) = crate::window::build_headless_scroll_info_incremental(
+        &layout_results.scroll_ancestor,
+        &layout_results.scrollable_nodes,
+        &layout_results.clip_only_nodes,
+        &scroll_offsets,
+        layout_cache,
+        flat,
+        width as f32,
+        height as f32,
+        changes.as_ref(),
+        crate::incremental_layout::paint_layout_generation(),
+    );
     // What the layout splice of this frame touched (if it was one splice).
     #[cfg(feature = "skia")]
     if paint_layer_reuse_enabled() {
@@ -3538,8 +3540,13 @@ fn cpu_pixmap_bytes(
             None,
             &mut clips,
         );
-        LAST_FRAME_CHECKSUM
-            .with(|cell| cell.set(compute_cpu_pixmap_checksum_full(width, height, pixmap.data())));
+        LAST_FRAME_CHECKSUM.with(|cell| {
+            cell.set(compute_cpu_pixmap_checksum_full(
+                width,
+                height,
+                pixmap.data(),
+            ))
+        });
         LAST_FRAME_CHECKSUM_FRESH.with(|cell| cell.set(true));
         Ok(())
     })?;
@@ -3707,7 +3714,10 @@ mod checksum_tests {
             // Mutate several different damage bands (top, middle, bottom, full).
             let bands = [
                 (0usize, (1usize).min(h as usize)),
-                ((h as usize) / 3, ((h as usize) * 2 / 3).max(1).min(h as usize)),
+                (
+                    (h as usize) / 3,
+                    ((h as usize) * 2 / 3).max(1).min(h as usize),
+                ),
                 ((h as usize).saturating_sub(5), h as usize),
                 (0usize, h as usize),
             ];

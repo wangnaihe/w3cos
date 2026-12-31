@@ -8530,8 +8530,7 @@ pub(crate) fn build_headless_scroll_info_incremental<T: PaintNodeView>(
                                 offsets,
                                 &empty_overscroll,
                             ) {
-                                effective_clip =
-                                    intersect_layout_rect(effective_clip, outer_clip);
+                                effective_clip = intersect_layout_rect(effective_clip, outer_clip);
                             }
                             let computed = Some((sx, sy, effective_clip));
                             memo[at] = Some(computed);
@@ -8563,8 +8562,7 @@ pub(crate) fn build_headless_scroll_info_incremental<T: PaintNodeView>(
                                 offsets,
                                 &empty_overscroll,
                             ) {
-                                effective_clip =
-                                    intersect_layout_rect(effective_clip, outer_clip);
+                                effective_clip = intersect_layout_rect(effective_clip, outer_clip);
                             }
                             let computed = Some((sx, sy, effective_clip));
                             memo[memo_at] = Some(computed);
@@ -13851,10 +13849,22 @@ mod scroll_info_tail_extend_tests {
             1,
         );
         recycle_headless_scroll_info(info1, tok1);
-        assert_eq!(SCROLL_INFO_TAIL_EXTEND_STATS.with(std::cell::Cell::get), (0, 1, 0));
+        assert_eq!(
+            SCROLL_INFO_TAIL_EXTEND_STATS.with(std::cell::Cell::get),
+            (0, 1, 0)
+        );
 
         // Frame 2 (gen 2): tail append 3 nodes -> incremental hit with 0 verify mismatches.
-        let anc2 = vec![None, Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0)];
+        let anc2 = vec![
+            None,
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+        ];
         let flat2 = make_nodes(8, None);
         let changes2 = crate::incremental_layout::PaintChanges {
             started: true,
@@ -13879,11 +13889,24 @@ mod scroll_info_tail_extend_tests {
             2,
         );
         recycle_headless_scroll_info(info2, tok2);
-        assert_eq!(SCROLL_INFO_TAIL_EXTEND_STATS.with(std::cell::Cell::get), (1, 1, 0));
+        assert_eq!(
+            SCROLL_INFO_TAIL_EXTEND_STATS.with(std::cell::Cell::get),
+            (1, 1, 0)
+        );
 
         // Frame 3 (gen 3): scroll offset changed -> must fall back.
         offsets.insert(0usize, (0.0, 40.0));
-        let anc3 = vec![None, Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0)];
+        let anc3 = vec![
+            None,
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+        ];
         let flat3 = make_nodes(9, None);
         let changes3 = crate::incremental_layout::PaintChanges {
             started: true,
@@ -13909,7 +13932,10 @@ mod scroll_info_tail_extend_tests {
         );
         assert_eq!(info3[1].map(|v| v.1), Some(40.0));
         recycle_headless_scroll_info(info3, tok3);
-        assert_eq!(SCROLL_INFO_TAIL_EXTEND_STATS.with(std::cell::Cell::get), (1, 2, 0));
+        assert_eq!(
+            SCROLL_INFO_TAIL_EXTEND_STATS.with(std::cell::Cell::get),
+            (1, 2, 0)
+        );
 
         // Frame 4 (gen 4): container resized -> must fall back.
         let resized = vec![(
@@ -13922,7 +13948,18 @@ mod scroll_info_tail_extend_tests {
             },
             extent,
         )];
-        let anc4 = vec![None, Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0)];
+        let anc4 = vec![
+            None,
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+        ];
         let flat4 = make_nodes(10, None);
         let changes4 = crate::incremental_layout::PaintChanges {
             started: true,
@@ -13947,10 +13984,25 @@ mod scroll_info_tail_extend_tests {
             4,
         );
         recycle_headless_scroll_info(info4, tok4);
-        assert_eq!(SCROLL_INFO_TAIL_EXTEND_STATS.with(std::cell::Cell::get), (1, 3, 0));
+        assert_eq!(
+            SCROLL_INFO_TAIL_EXTEND_STATS.with(std::cell::Cell::get),
+            (1, 3, 0)
+        );
 
         // Frame 5 (gen 5): appended sticky node -> must fall back.
-        let anc5 = vec![None, Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0)];
+        let anc5 = vec![
+            None,
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+        ];
         let flat5 = make_nodes(11, Some(10));
         let changes5 = crate::incremental_layout::PaintChanges {
             started: true,
@@ -13975,6 +14027,9 @@ mod scroll_info_tail_extend_tests {
             5,
         );
         recycle_headless_scroll_info(info5, tok5);
-        assert_eq!(SCROLL_INFO_TAIL_EXTEND_STATS.with(std::cell::Cell::get), (1, 4, 0));
+        assert_eq!(
+            SCROLL_INFO_TAIL_EXTEND_STATS.with(std::cell::Cell::get),
+            (1, 4, 0)
+        );
     }
 }
