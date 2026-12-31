@@ -189,6 +189,10 @@ fn string_method_result(method: &str) -> Option<RegClass> {
     }
 }
 
+fn is_string_method(method: &str) -> bool {
+    string_method_result(method).is_some()
+}
+
 fn proven_literal<'a>(proven_strings: &'a HashMap<u32, String>, register: u32) -> Option<&'a str> {
     proven_strings.get(&register).map(String::as_str)
 }
@@ -263,9 +267,7 @@ pub(crate) fn string_specializable_params(function: &Function) -> Vec<u32> {
                 Instruction::CallMethod { object, key, .. }
                 | Instruction::CallMethodWithArguments { object, key, .. } => {
                     if let Some(&binding) = loaded.get(&object.0) {
-                        if proven_literal(&proven, key.0)
-                            .is_some_and(|method| string_method_result(method).is_some())
-                        {
+                        if proven_literal(&proven, key.0).is_some_and(is_string_method) {
                             used_as_string.insert(binding);
                         } else {
                             disqualified.insert(binding);
@@ -331,14 +333,206 @@ pub(crate) fn numeric_companion_params(function: &Function, string_ids: &HashSet
     with_string_params(function, string_ids, || {
         with_number_param_ids(&candidates, || {
             let numeric = numeric_local_bindings(function, string_ids, &HashMap::new());
+            let object_uses = bindings_used_as_objects(function);
+            let numeric_uses = bindings_with_numeric_use(function);
             function
                 .parameters
                 .iter()
                 .map(|binding| binding.0)
-                .filter(|id| candidates.contains(id) && numeric.contains(id))
+                .filter(|id| {
+                    candidates.contains(id)
+                        && numeric.contains(id)
+                        && numeric_uses.contains(id)
+                        && !object_uses.contains(id)
+                })
                 .collect()
         })
     })
+}
+
+/// Parameter bindings whose loaded value is a property/method receiver or a
+/// call callee. Those values are objects, even if assuming Number would not
+/// contradict any store.
+fn bindings_used_as_objects(function: &Function) -> HashSet<u32> {
+    let param_ids = function
+        .parameters
+        .iter()
+        .map(|binding| binding.0)
+        .collect::<HashSet<_>>();
+    let mut alias_of: HashMap<u32, u32> = param_ids.iter().map(|id| (*id, *id)).collect();
+    for block in &function.blocks {
+        let mut loaded: HashMap<u32, u32> = HashMap::new();
+        for instruction in &block.instructions {
+            match instruction {
+                Instruction::InitializeBinding { binding, value }
+                | Instruction::StoreBinding { binding, value } => {
+                    if let Some(&origin) = loaded.get(&value.0) {
+                        alias_of.insert(binding.0, origin);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(dst) = written_register(instruction) {
+                loaded.remove(&dst.0);
+            }
+            match instruction {
+                Instruction::LoadBinding { dst, binding } => {
+                    if let Some(&origin) = alias_of.get(&binding.0) {
+                        loaded.insert(dst.0, origin);
+                    }
+                }
+                Instruction::Move { dst, src } => {
+                    if let Some(&origin) = loaded.get(&src.0) {
+                        loaded.insert(dst.0, origin);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut used = HashSet::new();
+    for block in &function.blocks {
+        let mut loaded: HashMap<u32, u32> = HashMap::new();
+        for instruction in &block.instructions {
+            let object = match instruction {
+                Instruction::GetProperty { object, .. }
+                | Instruction::DeleteProperty { object, .. }
+                | Instruction::SetProperty { object, .. }
+                | Instruction::DefineField { object, .. }
+                | Instruction::GetPrivate { object, .. }
+                | Instruction::HasPrivate { object, .. }
+                | Instruction::SetPrivate { object, .. }
+                | Instruction::CallMethod { object, .. }
+                | Instruction::CallMethodWithArguments { object, .. } => Some(object.0),
+                Instruction::Call { callee, .. } => Some(callee.0),
+                _ => None,
+            };
+            if let Some(object) = object
+                && let Some(&binding) = loaded.get(&object)
+            {
+                used.insert(binding);
+            }
+            if let Some(dst) = written_register(instruction) {
+                loaded.remove(&dst.0);
+            }
+            match instruction {
+                Instruction::LoadBinding { dst, binding } => {
+                    if let Some(&origin) = alias_of.get(&binding.0) {
+                        loaded.insert(dst.0, origin);
+                    }
+                }
+                Instruction::Move { dst, src } => {
+                    if let Some(&origin) = loaded.get(&src.0) {
+                        loaded.insert(dst.0, origin);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    used
+}
+
+/// Parameter bindings that participate in arithmetic, numeric compares, or
+/// numeric string-method indexes. A companion with no such use stays boxed.
+fn bindings_with_numeric_use(function: &Function) -> HashSet<u32> {
+    let param_ids = function
+        .parameters
+        .iter()
+        .map(|binding| binding.0)
+        .collect::<HashSet<_>>();
+    let mut alias_of: HashMap<u32, u32> = param_ids.iter().map(|id| (*id, *id)).collect();
+    for block in &function.blocks {
+        let mut loaded: HashMap<u32, u32> = HashMap::new();
+        for instruction in &block.instructions {
+            match instruction {
+                Instruction::InitializeBinding { binding, value }
+                | Instruction::StoreBinding { binding, value } => {
+                    if let Some(&origin) = loaded.get(&value.0) {
+                        alias_of.insert(binding.0, origin);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(dst) = written_register(instruction) {
+                loaded.remove(&dst.0);
+            }
+            match instruction {
+                Instruction::LoadBinding { dst, binding } => {
+                    if let Some(&origin) = alias_of.get(&binding.0) {
+                        loaded.insert(dst.0, origin);
+                    }
+                }
+                Instruction::Move { dst, src } => {
+                    if let Some(&origin) = loaded.get(&src.0) {
+                        loaded.insert(dst.0, origin);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut used = HashSet::new();
+    for block in &function.blocks {
+        let mut proven = HashMap::new();
+        let mut loaded: HashMap<u32, u32> = HashMap::new();
+        for instruction in &block.instructions {
+            let mut mark = |register: u32| {
+                if let Some(&binding) = loaded.get(&register) {
+                    used.insert(binding);
+                }
+            };
+            match instruction {
+                Instruction::Add { lhs, rhs, .. } => {
+                    mark(lhs.0);
+                    mark(rhs.0);
+                }
+                Instruction::Binary { lhs, rhs, .. } => {
+                    mark(lhs.0);
+                    mark(rhs.0);
+                }
+                Instruction::Unary {
+                    operator: UnaryOperator::Negate | UnaryOperator::BitwiseNot,
+                    value,
+                    ..
+                } => mark(value.0),
+                Instruction::CallMethod {
+                    object,
+                    key,
+                    arguments,
+                    ..
+                } if loaded.contains_key(&object.0)
+                    && proven_literal(&proven, key.0).is_some_and(is_string_method) =>
+                {
+                    for argument in arguments {
+                        mark(argument.0);
+                    }
+                }
+                Instruction::CallMethodWithArguments { object, key, .. }
+                    if loaded.contains_key(&object.0)
+                        && proven_literal(&proven, key.0).is_some_and(is_string_method) => {}
+                _ => {}
+            }
+            if let Some(dst) = written_register(instruction) {
+                loaded.remove(&dst.0);
+            }
+            match instruction {
+                Instruction::LoadBinding { dst, binding } => {
+                    if let Some(&origin) = alias_of.get(&binding.0) {
+                        loaded.insert(dst.0, origin);
+                    }
+                }
+                Instruction::Move { dst, src } => {
+                    if let Some(&origin) = loaded.get(&src.0) {
+                        loaded.insert(dst.0, origin);
+                    }
+                }
+                _ => {}
+            }
+            advance_proven_string_keys(&mut proven, instruction);
+        }
+    }
+    used
 }
 
 /// Whether a Number-parameter entry of `function` keeps every parameter as a
