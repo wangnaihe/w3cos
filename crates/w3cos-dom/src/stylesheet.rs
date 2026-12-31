@@ -923,29 +923,17 @@ fn strip_terminal_highlight_pseudo(selector: &str, base: &str) -> Option<(String
     if close + 1 != base.len() {
         return None;
     }
-    let open = base.rfind("::highlight(").or_else(|| {
-        base.rfind(":highlight(")
-            .filter(|&index| index == 0 || !base[..index].ends_with(':'))
-    })?;
-    let prefix_len = if base[open..].starts_with("::") {
-        12
-    } else {
-        11
-    };
-    let name = selector.get(open + prefix_len..selector.len() - (base.len() - close))?;
-    let name = name.trim();
+    let open = base.rfind("::highlight(")?;
+    let name = selector
+        .get(open + 12..selector.len() - (base.len() - close))?
+        .trim();
     if name.is_empty() {
         return None;
     }
     let subject = &selector[..selector.len() - (base.len() - open)];
-    let implicit_subject = subject.chars().last().is_some_and(|character| {
-        character.is_ascii_whitespace() || matches!(character, '>' | '+' | '~')
-    });
     Some((
         if subject.trim().is_empty() {
             "*".to_string()
-        } else if implicit_subject {
-            format!("{subject}*")
         } else {
             subject.to_string()
         },

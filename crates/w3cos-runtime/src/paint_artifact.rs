@@ -117,10 +117,8 @@ impl PaintNode {
     /// UA paint children are appended after all DOM/layout source nodes.
     pub(crate) fn is_paint_only(&self) -> bool {
         self.style.custom_properties().as_ref().is_some_and(|p| {
-            const MEDIA: &str = "--w3cos-internal-media-controls-layer";
-            const HIGHLIGHT: &str = crate::highlight_web::LAYER_PROPERTY;
-            (p.may_contain(MEDIA) && p.contains_key(MEDIA))
-                || (p.may_contain(HIGHLIGHT) && p.contains_key(HIGHLIGHT))
+            const KEY: &str = "--w3cos-internal-media-controls-layer";
+            p.may_contain(KEY) && p.contains_key(KEY)
         })
     }
 
@@ -129,6 +127,14 @@ impl PaintNode {
             .as_deref()
             .or_else(|| w3cos_std::inline_text::source_run_from_style(&self.style))
     }
+}
+
+#[inline(never)]
+fn append_highlight_range_overlays(
+    nodes: &mut Vec<PaintNode>,
+    rects: &mut Vec<Option<LayoutRect>>,
+) {
+    crate::highlight_web::append_paint_nodes(nodes, rects);
 }
 
 pub(crate) struct AppliedTextDecoration<'a> {
@@ -5930,7 +5936,7 @@ impl PaintArtifact {
                     |(nodes, rects)| media_controls::append(nodes, rects),
                     "media-controls",
                 );
-                crate::highlight_web::append_paint_nodes(&mut both.0, &mut both.1);
+                append_highlight_range_overlays(&mut both.0, &mut both.1);
                 (nodes, rect_by_index) = both;
             }
             let ordinal_scan = range_aligned

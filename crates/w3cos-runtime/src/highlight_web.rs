@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Once;
 
 use crate::jsdom::realm_function;
 use crate::layout::LayoutRect;
@@ -16,9 +17,10 @@ use w3cos_std::Color;
 use w3cos_std::component::ComponentKind;
 use w3cos_std::style::{Display, Position, Style};
 
-pub(crate) const LAYER_PROPERTY: &str = "--w3cos-internal-highlight-layer";
+const LAYER: &str = "--w3cos-internal-media-controls-layer";
 const TARGET_TEXT: &str = "target-text";
 const TARGET_TEXT_UA_FILL: Color = Color::rgb(255, 213, 0);
+const UNPAINTABLE: &str = "CSS.highlights range could not be painted; no decoration was invented";
 
 thread_local! {
     static HIGHLIGHT_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
@@ -47,18 +49,12 @@ fn invalidate_paint() {
 }
 
 fn warn_unpaintable() {
-    const MESSAGE: &str = "CSS.highlights range could not be painted; no decoration was invented";
     #[cfg(test)]
     LAST_WARNING.with(|slot| {
-        *slot.borrow_mut() = Some(MESSAGE.to_string());
+        *slot.borrow_mut() = Some(UNPAINTABLE.to_string());
     });
-    eprintln!("[w3cos] warning: {MESSAGE}");
-}
-
-struct Overlay {
-    priority: i32,
-    color: Color,
-    rect: LayoutRect,
+    static WARNING: Once = Once::new();
+    WARNING.call_once(|| eprintln!("[w3cos] warning: {UNPAINTABLE}"));
 }
 
 fn nearest_element(mut node: u32) -> Option<u32> {
@@ -72,17 +68,20 @@ fn nearest_element(mut node: u32) -> Option<u32> {
 
 fn overlay_fill(name: &str, originating: u32) -> Option<Color> {
     let pseudo = if name == TARGET_TEXT {
-        "::target-text".to_string()
+        "::target-text".into()
     } else {
         format!("::highlight({name})")
     };
-    let style = crate::dom::with_document(|document| {
-        document.computed_pseudo_style_for(w3cos_dom::NodeId::from_u32(originating), &pseudo)
+    let background = crate::dom::with_document(|document| {
+        document
+            .computed_pseudo_style_for(w3cos_dom::NodeId::from_u32(originating), &pseudo)
+            .background
     });
-    if style.background.a > 0 {
-        return Some(style.background);
+    if background.a > 0 {
+        Some(background)
+    } else {
+        (name == TARGET_TEXT).then_some(TARGET_TEXT_UA_FILL)
     }
-    (name == TARGET_TEXT).then_some(TARGET_TEXT_UA_FILL)
 }
 
 fn slice_node_rect(node: u32, start: u32, end: u32) -> Option<LayoutRect> {
@@ -90,7 +89,7 @@ fn slice_node_rect(node: u32, start: u32, end: u32) -> Option<LayoutRect> {
     if full.is_empty() {
         return None;
     }
-    let rect = LayoutRect {
+    let mut rect = LayoutRect {
         x: full.x,
         y: full.y,
         width: full.width,
@@ -99,73 +98,71 @@ fn slice_node_rect(node: u32, start: u32, end: u32) -> Option<LayoutRect> {
     if crate::dom::node_type(node) != 3 {
         return Some(rect);
     }
-    let text = crate::dom::get_text_content(node)?;
-    let total = text.chars().count() as u32;
-    if total == 0 {
-        return None;
-    }
+    let total = crate::dom::get_text_content(node)?.len() as u32;
     let start = start.min(total);
     let end = end.min(total);
-    if start >= end {
+    if total == 0 || start >= end {
         return None;
     }
-    if start == 0 && end == total {
-        return Some(rect);
+    if start != 0 || end != total {
+        let scale = rect.width / total as f32;
+        rect.x += scale * start as f32;
+        rect.width = scale * (end - start) as f32;
+        if rect.width <= 0.0 {
+            return None;
+        }
     }
-    let width = rect.width * ((end - start) as f32 / total as f32);
-    if width <= 0.0 {
-        return None;
-    }
-    Some(LayoutRect {
-        x: rect.x + rect.width * (start as f32 / total as f32),
-        y: rect.y,
-        width,
-        height: rect.height,
-    })
+    Some(rect)
 }
 
-fn range_overlay_rects(range: &Value) -> Option<Vec<LayoutRect>> {
+fn push_range_rects(
+    range: &Value,
+    color: Color,
+    priority: i32,
+    overlays: &mut Vec<(i32, Color, LayoutRect)>,
+) -> bool {
     let start_container = range.get_property("__sc").to_u32();
     let start_offset = range.get_property("__so").to_u32();
     let end_container = range.get_property("__ec").to_u32();
     let end_offset = range.get_property("__eo").to_u32();
     if start_container == 0 || end_container == 0 {
-        return None;
-    }
-    if start_container == end_container && start_offset == end_offset {
-        return None;
+        return false;
     }
     if start_container == end_container {
-        return slice_node_rect(start_container, start_offset, end_offset).map(|rect| vec![rect]);
+        return if let Some(rect) = slice_node_rect(start_container, start_offset, end_offset) {
+            overlays.push((priority, color, rect));
+            true
+        } else {
+            false
+        };
     }
-    let mut rects = Vec::new();
+    let mut painted = false;
     if let Some(rect) = slice_node_rect(start_container, start_offset, u32::MAX) {
-        rects.push(rect);
+        overlays.push((priority, color, rect));
+        painted = true;
     }
     if let Some(rect) = slice_node_rect(end_container, 0, end_offset) {
-        rects.push(rect);
+        overlays.push((priority, color, rect));
+        painted = true;
     }
-    (!rects.is_empty()).then_some(rects)
+    painted
 }
 
-fn collect_overlays() -> Vec<Overlay> {
-    let registry = HIGHLIGHT_REGISTRY.with(|slot| slot.borrow().clone());
-    let Some(registry) = registry else {
-        return Vec::new();
+/// Paint-only overlay boxes for registered highlight ranges.
+#[inline(never)]
+pub(crate) fn append_paint_nodes(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Option<LayoutRect>>) {
+    if nodes.is_empty() {
+        return;
+    }
+    let Some(registry) = HIGHLIGHT_REGISTRY.with(|slot| slot.borrow().clone()) else {
+        return;
     };
     let mut overlays = Vec::new();
     for entry in registry.call_method("entries", vec![]).iter() {
         let name = entry.get_property("0").to_js_string();
         let highlight = entry.get_property("1");
         let priority = highlight.get_property("priority").to_number() as i32;
-        for range in highlight
-            .call_method("__w3cos_ranges_snapshot", vec![])
-            .iter()
-        {
-            let Some(rects) = range_overlay_rects(&range) else {
-                warn_unpaintable();
-                continue;
-            };
+        for range in highlight.call_method("values", vec![]).iter() {
             let Some(originating) = nearest_element(range.get_property("__sc").to_u32()) else {
                 warn_unpaintable();
                 continue;
@@ -173,43 +170,29 @@ fn collect_overlays() -> Vec<Overlay> {
             let Some(color) = overlay_fill(&name, originating) else {
                 continue;
             };
-            overlays.extend(rects.into_iter().map(|rect| Overlay {
-                priority,
-                color,
-                rect,
-            }));
+            if !push_range_rects(&range, color, priority, &mut overlays) {
+                warn_unpaintable();
+            }
         }
     }
-    overlays.sort_by_key(|overlay| overlay.priority);
-    overlays
-}
-
-fn overlay_style(color: Color) -> Style {
-    let mut style = Style::default();
-    style.display = Display::Block;
-    style.position = Position::Relative;
-    style.background = color;
-    style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
-        (LAYER_PROPERTY.into(), "1".into()),
-        ("--w3cos-internal-z-index-specified".into(), "1".into()),
-    ])));
-    style
-}
-
-/// Paint-only overlay boxes for registered highlight ranges.
-pub(crate) fn append_paint_nodes(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Option<LayoutRect>>) {
-    if nodes.is_empty() {
-        return;
-    }
-    for overlay in collect_overlays() {
+    overlays.sort_unstable_by_key(|overlay| overlay.0);
+    for (_, color, rect) in overlays {
+        let mut style = Style::default();
+        style.display = Display::Block;
+        style.position = Position::Relative;
+        style.background = color;
+        style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
+            (LAYER.into(), "no-source".into()),
+            ("--w3cos-internal-z-index-specified".into(), "1".into()),
+        ])));
         nodes.push(PaintNode {
             kind: ComponentKind::Box,
-            style: overlay_style(overlay.color).into(),
+            style: style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
             source_run: None,
         });
-        rects.push(Some(overlay.rect));
+        rects.push(Some(rect));
     }
 }
 
@@ -341,13 +324,6 @@ pub fn highlight_class() -> Value {
                 realm_function(generation, {
                     let ranges = Rc::clone(&ranges);
                     move |_, _| Value::Number(ranges.borrow().len() as f64)
-                }),
-            );
-            this.set_property(
-                "__w3cos_ranges_snapshot",
-                realm_function(generation, {
-                    let ranges = Rc::clone(&ranges);
-                    move |_, _| range_array(&ranges.borrow())
                 }),
             );
             Value::Undefined
@@ -547,7 +523,7 @@ pub fn highlight_registry_value() -> Value {
                     }
                     let mut hits = Vec::new();
                     for highlight in entries.borrow().values() {
-                        let ranges = highlight.call_method("__w3cos_ranges_snapshot", vec![]);
+                        let ranges = highlight.call_method("values", vec![]);
                         let matching = ranges
                             .iter()
                             .filter(|range| {
