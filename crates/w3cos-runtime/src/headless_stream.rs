@@ -33,7 +33,6 @@ pub(super) fn reuse_stats() -> (u64, u64) {
     REUSE_STATS.with(Cell::get)
 }
 
-
 /// `W3COS_STREAM_DAMAGE_RELAX` (`=0|1|verify`, default `0`): Plan B on top
 /// of stream retained reuse.
 /// - When a scroll shift would fail for a nonuniform backdrop behind the
@@ -503,11 +502,7 @@ fn compute_damage_band(
                     // outside-scroller cases still fall back.
                     let relax = stream_damage_relax_mode() != 0;
                     let inside = |idx: usize| {
-                        layout_results
-                            .scroll_ancestor
-                            .get(idx)
-                            .copied()
-                            .flatten()
+                        layout_results.scroll_ancestor.get(idx).copied().flatten()
                             == Some(state.scroller)
                             || idx == state.scroller
                     };

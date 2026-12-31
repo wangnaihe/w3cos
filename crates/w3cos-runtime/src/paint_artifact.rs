@@ -1192,8 +1192,7 @@ fn persistent_nodes_plan<'a>(
         return full("percentage padding");
     }
     let remap = persist_remap_enabled();
-    let grow = stream_artifact_incremental_mode() != 0
-        && nodes.len() > previous.nodes.len();
+    let grow = stream_artifact_incremental_mode() != 0 && nodes.len() > previous.nodes.len();
     if nodes.is_empty()
         || (!remap && !grow && previous.nodes.len() != nodes.len())
         || (grow && nodes.len() < previous.nodes.len())
@@ -1498,7 +1497,6 @@ fn next_artifact_serial() -> u64 {
     SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-
 /// `W3COS_STREAM_ARTIFACT_INCREMENTAL` (`=0|1|verify`, default `0`): on
 /// stream frames, allow append-reuse and persistent-node plans to keep an
 /// aligned prefix when the flat tree only grew a dirty suffix (Plan A).
@@ -1510,10 +1508,15 @@ pub(crate) fn stream_artifact_incremental_mode() -> u8 {
         return mode;
     }
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("W3COS_STREAM_ARTIFACT_INCREMENTAL").ok().as_deref() {
-        Some("1" | "true" | "yes") => 1,
-        Some("verify") => 2,
-        _ => 0,
+    *MODE.get_or_init(|| {
+        match std::env::var("W3COS_STREAM_ARTIFACT_INCREMENTAL")
+            .ok()
+            .as_deref()
+        {
+            Some("1" | "true" | "yes") => 1,
+            Some("verify") => 2,
+            _ => 0,
+        }
     })
 }
 
@@ -7105,8 +7108,7 @@ impl PaintArtifact {
                 && old.paint_order.spans.len() == prev_len
                 && record.marks.len() == prev_len
                 && record.memo.fixed_owner.len() == prev_len
-                && (prev_len == len
-                    || (stream_artifact_incremental_mode() != 0 && len > prev_len))
+                && (prev_len == len || (stream_artifact_incremental_mode() != 0 && len > prev_len))
         });
         old.node_properties.resize(len, PaintProperties::default());
         old.self_clip.resize(len, 0);
@@ -7357,7 +7359,10 @@ impl PaintArtifact {
             let past_prefix = base.is_some_and(|(previous, record)| {
                 index >= previous.nodes.len() || index >= record.marks.len()
             });
-            if !past_prefix && splice && let Some((previous, record)) = base {
+            if !past_prefix
+                && splice
+                && let Some((previous, record)) = base
+            {
                 let end = self.copy_aligned_run(
                     index,
                     previous,
@@ -7381,7 +7386,10 @@ impl PaintArtifact {
                     continue;
                 }
             }
-            if !past_prefix && cull_runs && let Some((previous, record)) = base {
+            if !past_prefix
+                && cull_runs
+                && let Some((previous, record)) = base
+            {
                 let end = self.copy_culled_run(
                     index,
                     previous,
@@ -10878,7 +10886,10 @@ mod tests {
         );
         let fresh = PaintArtifact::build(nodes_long, &layouts_long, 2);
         let (frames, grew) = stream_artifact_incremental_stats();
-        assert!(next.append_output_eq(&fresh), "grown rebuild must match full");
+        assert!(
+            next.append_output_eq(&fresh),
+            "grown rebuild must match full"
+        );
         assert!(frames > frames_before, "incremental base considered");
         assert!(grew > grew_before, "growth path taken");
         APPEND_REUSE_OVERRIDE.with(|flag| flag.set(None));
