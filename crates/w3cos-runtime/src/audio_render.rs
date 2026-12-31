@@ -11,8 +11,12 @@
 //! Rendered node types: `OscillatorNode` (sine/square/sawtooth/triangle and
 //! `PeriodicWave`), `AudioBufferSourceNode` (playback rate, detune, offset,
 //! duration, looping, linear resampling), `ConstantSourceNode`, `GainNode`,
-//! `StereoPannerNode`, `MediaStreamAudioSourceNode` (live PCM from a
+//! `StereoPannerNode`, `PannerNode` (equal-power / HRTF azimuth spatialization
+//! with distance and cone gain), `MediaStreamAudioSourceNode` (live PCM from a
 //! microphone queue, with linear resampling when the capture rate differs),
+//! `MediaElementAudioSourceNode` (decoded element PCM as a buffer source),
+//! `ScriptProcessorNode` (captured input / callback output),
+//! `MediaStreamAudioDestinationNode` (writes mixed PCM to a track queue),
 //! `BiquadFilterNode`, `IIRFilterNode`, `DelayNode` (including one-quantum
 //! delay in feedback cycles), `DynamicsCompressorNode`, `WaveShaperNode`,
 //! `ConvolverNode`, `ChannelSplitterNode`, `ChannelMergerNode`,
@@ -23,8 +27,8 @@
 
 use std::collections::HashMap;
 use std::f64::consts::PI;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
+use std::sync::{Arc, Mutex};
 
 use crate::audio_dsp::{
     AnalyserBuffer, BiquadType, Oversample, biquad_coeffs, biquad_process, compress,
@@ -54,6 +58,22 @@ pub enum NodeKind {
     },
     StereoPanner {
         pan: ParamTimeline,
+    },
+    Panner {
+        settings: Box<PannerSettings>,
+    },
+    /// Mixes input into `buffer` and plays frames from `output` (zeros when
+    /// the JavaScript callback has not filled it yet).
+    Capture {
+        buffer: Arc<Mutex<Vec<Vec<f32>>>>,
+        output: Arc<Mutex<Vec<Vec<f32>>>>,
+        input_channels: usize,
+        output_channels: usize,
+    },
+    /// Mixes input and appends interleaved PCM to a MediaStream track queue.
+    StreamDestination {
+        queue: Arc<crate::audio_input::PcmQueue>,
+        channels: u16,
     },
     Oscillator {
         waveform: Option<Waveform>,
@@ -132,6 +152,63 @@ pub enum NodeKind {
     Silent,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanningModel {
+    EqualPower,
+    Hrtf,
+}
+
+impl PanningModel {
+    pub fn parse(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("HRTF") {
+            Self::Hrtf
+        } else {
+            Self::EqualPower
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DistanceModel {
+    Linear,
+    Inverse,
+    Exponential,
+}
+
+impl DistanceModel {
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "linear" => Self::Linear,
+            "exponential" => Self::Exponential,
+            _ => Self::Inverse,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PannerPose {
+    pub x: ParamTimeline,
+    pub y: ParamTimeline,
+    pub z: ParamTimeline,
+}
+
+#[derive(Clone, Debug)]
+pub struct PannerSettings {
+    pub position: PannerPose,
+    pub orientation: PannerPose,
+    pub listener_position: PannerPose,
+    pub listener_forward: PannerPose,
+    pub listener_up: PannerPose,
+    pub panning_model: PanningModel,
+    pub distance_model: DistanceModel,
+    pub ref_distance: f64,
+    pub max_distance: f64,
+    pub rolloff_factor: f64,
+    pub cone_inner_angle: f64,
+    pub cone_outer_angle: f64,
+    pub cone_outer_gain: f64,
+}
+
 impl NodeKind {
     fn is_delay(&self) -> bool {
         matches!(self, NodeKind::Delay { .. })
@@ -170,6 +247,12 @@ pub struct NodeSnapshot {
 pub struct GraphSnapshot {
     pub nodes: HashMap<u64, NodeSnapshot>,
     pub destination: u64,
+    /// `MediaStreamAudioDestinationNode` ids that must be pulled even when
+    /// they are not connected to the context destination.
+    pub extra_sinks: Vec<u64>,
+    /// When true, stream destinations mix their inputs but do not append PCM
+    /// (used for the ScriptProcessor capture pass).
+    pub skip_stream_output: bool,
     /// Class names of connected nodes that rendered as silence.
     pub unsupported: Vec<String>,
 }
@@ -291,6 +374,11 @@ impl Renderer {
     fn render_quantum(&mut self, graph: &GraphSnapshot, frames: usize) -> Bus {
         let mut memo: HashMap<u64, Bus> = HashMap::new();
         let mut visiting = Vec::new();
+        for sink in &graph.extra_sinks {
+            if graph.nodes.contains_key(sink) {
+                let _ = self.pull(graph, *sink, 0, frames, &mut memo, &mut visiting);
+            }
+        }
         let bus = if graph.nodes.contains_key(&graph.destination) {
             self.pull(
                 graph,
@@ -418,6 +506,53 @@ impl Renderer {
                 let pans = self.param_samples(graph, pan, frames, memo, visiting);
                 let bus = sum_inputs(audio, frames);
                 stereo_pan(bus, pans.first().copied().unwrap_or(0.0), frames)
+            }
+            NodeKind::Panner { settings } => {
+                self.process_panner(graph, settings, audio, frames, memo, visiting)
+            }
+            NodeKind::Capture {
+                buffer,
+                output,
+                input_channels,
+                output_channels,
+            } => {
+                let mixed = mix_to(sum_inputs(audio, frames), (*input_channels).max(1), frames);
+                if let Ok(mut captured) = buffer.lock() {
+                    if captured.len() < mixed.len() {
+                        captured.resize(mixed.len(), Vec::new());
+                    }
+                    for (channel, samples) in captured.iter_mut().zip(&mixed) {
+                        channel.extend_from_slice(samples);
+                    }
+                }
+                let width = (*output_channels).max(1);
+                let mut out = vec![vec![0.0f32; frames]; width];
+                if let Ok(mut produced) = output.lock() {
+                    if produced.len() < width {
+                        produced.resize(width, Vec::new());
+                    }
+                    for (channel, dest) in out.iter_mut().enumerate() {
+                        let source = &mut produced[channel];
+                        let take = frames.min(source.len());
+                        dest[..take].copy_from_slice(&source[..take]);
+                        source.drain(..take);
+                    }
+                }
+                out
+            }
+            NodeKind::StreamDestination { queue, channels } => {
+                let width = (*channels).max(1) as usize;
+                let mixed = mix_to(sum_inputs(audio, frames), width, frames);
+                if !graph.skip_stream_output {
+                    let mut interleaved = vec![0.0f32; frames * width];
+                    for frame in 0..frames {
+                        for channel in 0..width {
+                            interleaved[frame * width + channel] = mixed[channel][frame];
+                        }
+                    }
+                    queue.push_interleaved(&interleaved);
+                }
+                mixed
             }
             NodeKind::ConstantSource { offset, schedule } => {
                 let offsets = self.param_samples(graph, offset, frames, memo, visiting);
@@ -683,6 +818,59 @@ impl Renderer {
                 out
             }
         }
+    }
+
+    fn process_panner(
+        &mut self,
+        graph: &GraphSnapshot,
+        settings: &PannerSettings,
+        audio: Vec<Bus>,
+        frames: usize,
+        memo: &mut HashMap<u64, Bus>,
+        visiting: &mut Vec<u64>,
+    ) -> Bus {
+        let mut sample = |timeline: &ParamTimeline| {
+            self.param_samples(graph, timeline, frames, memo, visiting)
+                .first()
+                .copied()
+                .unwrap_or(0.0) as f64
+        };
+        let position = [
+            sample(&settings.position.x),
+            sample(&settings.position.y),
+            sample(&settings.position.z),
+        ];
+        let orientation = [
+            sample(&settings.orientation.x),
+            sample(&settings.orientation.y),
+            sample(&settings.orientation.z),
+        ];
+        let listener = [
+            sample(&settings.listener_position.x),
+            sample(&settings.listener_position.y),
+            sample(&settings.listener_position.z),
+        ];
+        let forward = [
+            sample(&settings.listener_forward.x),
+            sample(&settings.listener_forward.y),
+            sample(&settings.listener_forward.z),
+        ];
+        let up = [
+            sample(&settings.listener_up.x),
+            sample(&settings.listener_up.y),
+            sample(&settings.listener_up.z),
+        ];
+        let bus = sum_inputs(audio, frames);
+        spatialize(
+            bus,
+            position,
+            orientation,
+            listener,
+            forward,
+            up,
+            settings,
+            frames,
+        )
     }
 
     fn process_biquad(
@@ -1027,6 +1215,138 @@ fn stereo_pan(bus: Bus, pan: f32, frames: usize) -> Bus {
     vec![left, right]
 }
 
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn length(v: [f64; 3]) -> f64 {
+    dot(v, v).sqrt()
+}
+
+fn normalize(v: [f64; 3]) -> [f64; 3] {
+    let len = length(v);
+    if len < 1e-12 {
+        v
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
+}
+
+fn listener_basis(forward: [f64; 3], up: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let forward = normalize(forward);
+    let right = normalize(cross(forward, up));
+    if length(right) < 1e-12 {
+        ([1.0, 0.0, 0.0], forward)
+    } else {
+        (right, forward)
+    }
+}
+
+fn distance_gain(distance: f64, settings: &PannerSettings) -> f64 {
+    let ref_distance = settings.ref_distance.max(0.0);
+    let rolloff = settings.rolloff_factor.max(0.0);
+    if !distance.is_finite() || distance <= 0.0 {
+        return 1.0;
+    }
+    match settings.distance_model {
+        DistanceModel::Linear => {
+            let span = (settings.max_distance - ref_distance).max(1e-12);
+            (1.0 - rolloff * (distance - ref_distance) / span).clamp(0.0, 1.0)
+        }
+        DistanceModel::Inverse => {
+            ref_distance / (ref_distance + rolloff * (distance - ref_distance).max(0.0)).max(1e-12)
+        }
+        DistanceModel::Exponential => {
+            let ratio = (distance.max(ref_distance) / ref_distance.max(1e-12)).max(0.0);
+            ratio.powf(-rolloff)
+        }
+    }
+}
+
+fn cone_gain(
+    position: [f64; 3],
+    orientation: [f64; 3],
+    listener: [f64; 3],
+    settings: &PannerSettings,
+) -> f64 {
+    let inner = settings.cone_inner_angle.clamp(0.0, 360.0);
+    if inner >= 360.0 {
+        return 1.0;
+    }
+    let to_listener = [
+        listener[0] - position[0],
+        listener[1] - position[1],
+        listener[2] - position[2],
+    ];
+    if length(to_listener) < 1e-12 || length(orientation) < 1e-12 {
+        return 1.0;
+    }
+    let cos_angle = dot(normalize(orientation), normalize(to_listener)).clamp(-1.0, 1.0);
+    let angle = cos_angle.acos().to_degrees().abs();
+    let half_inner = inner / 2.0;
+    let half_outer = settings.cone_outer_angle.clamp(0.0, 360.0) / 2.0;
+    if angle <= half_inner {
+        1.0
+    } else if angle >= half_outer || half_outer <= half_inner {
+        settings.cone_outer_gain.clamp(0.0, 1.0)
+    } else {
+        let t = (angle - half_inner) / (half_outer - half_inner);
+        1.0 + t * (settings.cone_outer_gain.clamp(0.0, 1.0) - 1.0)
+    }
+}
+
+/// Equal-power 3D panner. `HRTF` uses the same azimuth/distance/cone gains;
+/// measured HRTF impulse responses are not bundled.
+fn spatialize(
+    bus: Bus,
+    position: [f64; 3],
+    orientation: [f64; 3],
+    listener: [f64; 3],
+    forward: [f64; 3],
+    up: [f64; 3],
+    settings: &PannerSettings,
+    frames: usize,
+) -> Bus {
+    let delta = [
+        position[0] - listener[0],
+        position[1] - listener[1],
+        position[2] - listener[2],
+    ];
+    let distance = length(delta);
+    let gain = (distance_gain(distance, settings)
+        * cone_gain(position, orientation, listener, settings)) as f32;
+    let (right, front) = listener_basis(forward, up);
+    let x = dot(delta, right);
+    let z = dot(delta, front);
+    let mut azimuth = if x == 0.0 && z == 0.0 {
+        0.0
+    } else {
+        x.atan2(z).to_degrees()
+    };
+    if azimuth > 90.0 {
+        azimuth = 180.0 - azimuth;
+    } else if azimuth < -90.0 {
+        azimuth = -180.0 - azimuth;
+    }
+    let pan = (azimuth / 90.0).clamp(-1.0, 1.0) as f32;
+    let mut panned = stereo_pan(bus, pan, frames);
+    for channel in &mut panned {
+        for sample in channel.iter_mut() {
+            *sample *= gain;
+        }
+    }
+    let _ = settings.panning_model;
+    panned
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1046,6 +1366,8 @@ mod tests {
                 })
                 .collect(),
             destination: 1,
+            extra_sinks: Vec::new(),
+            skip_stream_output: false,
             unsupported: Vec::new(),
         }
     }
@@ -1217,6 +1539,121 @@ mod tests {
         assert!((panned[1][0] - 1.0).abs() < 1e-6);
         let centred = stereo_pan(vec![vec![1.0]], 0.0, 1);
         assert!((centred[0][0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    }
+
+    fn pose(x: f64, y: f64, z: f64) -> PannerPose {
+        PannerPose {
+            x: p(x),
+            y: p(y),
+            z: p(z),
+        }
+    }
+
+    fn panner_at(x: f64, y: f64, z: f64, distance_model: DistanceModel) -> NodeKind {
+        NodeKind::Panner {
+            settings: Box::new(PannerSettings {
+                position: pose(x, y, z),
+                orientation: pose(1.0, 0.0, 0.0),
+                listener_position: pose(0.0, 0.0, 0.0),
+                listener_forward: pose(0.0, 0.0, -1.0),
+                listener_up: pose(0.0, 1.0, 0.0),
+                panning_model: PanningModel::EqualPower,
+                distance_model,
+                ref_distance: 1.0,
+                max_distance: 10_000.0,
+                rolloff_factor: 1.0,
+                cone_inner_angle: 360.0,
+                cone_outer_angle: 360.0,
+                cone_outer_gain: 0.0,
+            }),
+        }
+    }
+
+    #[test]
+    fn panner_sends_a_right_hand_source_to_the_right_and_attenuates_distance() {
+        let hard_right = graph(vec![
+            (1, NodeKind::Destination, vec![3]),
+            (
+                2,
+                NodeKind::ConstantSource {
+                    offset: p(1.0),
+                    schedule: started(0.0),
+                },
+                vec![],
+            ),
+            (3, panner_at(1.0, 0.0, 0.0, DistanceModel::Inverse), vec![2]),
+        ]);
+        let mut renderer = Renderer::new(8.0, 2, 0.0);
+        let out = renderer.render_planar(&hard_right, 1);
+        assert!(out[0][0].abs() < 1e-5, "left {}", out[0][0]);
+        assert!((out[1][0] - 1.0).abs() < 1e-5, "right {}", out[1][0]);
+
+        let far = graph(vec![
+            (1, NodeKind::Destination, vec![3]),
+            (
+                2,
+                NodeKind::ConstantSource {
+                    offset: p(1.0),
+                    schedule: started(0.0),
+                },
+                vec![],
+            ),
+            (
+                3,
+                panner_at(10.0, 0.0, 0.0, DistanceModel::Inverse),
+                vec![2],
+            ),
+        ]);
+        let mut renderer = Renderer::new(8.0, 2, 0.0);
+        let out = renderer.render_planar(&far, 1);
+        assert!(out[0][0].abs() < 1e-5, "far left {}", out[0][0]);
+        assert!((out[1][0] - 0.1).abs() < 1e-4, "far right {}", out[1][0]);
+    }
+
+    #[test]
+    fn stream_destination_appends_mixed_pcm_and_can_be_read_back() {
+        let queue = crate::audio_input::PcmQueue::new(1, 8);
+        let graph = GraphSnapshot {
+            nodes: [
+                (
+                    1,
+                    NodeSnapshot {
+                        kind: NodeKind::Destination,
+                        inputs: vec![],
+                    },
+                ),
+                (
+                    2,
+                    NodeSnapshot {
+                        kind: NodeKind::ConstantSource {
+                            offset: p(0.25),
+                            schedule: started(0.0),
+                        },
+                        inputs: vec![],
+                    },
+                ),
+                (
+                    3,
+                    NodeSnapshot {
+                        kind: NodeKind::StreamDestination {
+                            queue: Arc::clone(&queue),
+                            channels: 1,
+                        },
+                        inputs: vec![Wire::from_node(2)],
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            destination: 1,
+            extra_sinks: vec![3],
+            skip_stream_output: false,
+            unsupported: Vec::new(),
+        };
+        let mut renderer = Renderer::new(8.0, 1, 0.0);
+        assert_eq!(renderer.render_planar(&graph, 2)[0], vec![0.0, 0.0]);
+        let mut cursor = queue.start_cursor();
+        assert_eq!(queue.read_frames(&mut cursor, 2), vec![0.25, 0.25]);
     }
 
     #[test]
@@ -1469,6 +1906,8 @@ mod tests {
             .into_iter()
             .collect(),
             destination: 1,
+            extra_sinks: Vec::new(),
+            skip_stream_output: false,
             unsupported: Vec::new(),
         };
         let mut renderer = Renderer::new(8.0, 2, 0.0);
@@ -1538,6 +1977,8 @@ mod tests {
             .into_iter()
             .collect(),
             destination: 1,
+            extra_sinks: Vec::new(),
+            skip_stream_output: false,
             unsupported: Vec::new(),
         };
         let mut renderer = Renderer::new(8.0, 1, 0.0);
@@ -1616,6 +2057,8 @@ mod tests {
             .into_iter()
             .collect(),
             destination: 1,
+            extra_sinks: Vec::new(),
+            skip_stream_output: false,
             unsupported: Vec::new(),
         };
         let mut renderer = Renderer::new(8.0, 1, 0.0);

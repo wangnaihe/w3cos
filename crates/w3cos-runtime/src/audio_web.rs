@@ -1,10 +1,12 @@
 //! Web Audio graph, buffer and lifecycle layer.
 //!
 //! Connected graphs render through [`crate::audio_render`]: oscillator,
-//! buffer-source, constant-source, gain, stereo-panner,
-//! `MediaStreamAudioSourceNode`, biquad/IIR, delay, compressor, wave shaper,
-//! convolver, channel splitter/merger and analyser produce real samples in
-//! `OfflineAudioContext.startRendering()` and, after `AudioContext.resume()`,
+//! buffer-source, constant-source, gain, stereo-panner, panner,
+//! `MediaStreamAudioSourceNode`, `MediaElementAudioSourceNode` (decoded
+//! element PCM), `ScriptProcessorNode` callbacks, `MediaStreamAudioDestinationNode`
+//! (rendered PCM on a real audio track), biquad/IIR, delay, compressor, wave
+//! shaper, convolver, channel splitter/merger and analyser produce real samples
+//! in `OfflineAudioContext.startRendering()` and, after `AudioContext.resume()`,
 //! on the selected output device via [`crate::audio_device`] (cpal). AudioParam
 //! automation follows the audio clock; AudioParam inputs are mixed with the
 //! intrinsic value. `decodeAudioData` decodes WAV/MP3/OGG/Vorbis/FLAC through
@@ -16,7 +18,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 
 use crate::audio_dsp::{
     AnalyserBuffer, BiquadType, Oversample, biquad_coeffs, biquad_frequency_response,
@@ -26,11 +28,20 @@ use crate::audio_param::{
     AutomationEvent, EventKind, ParamTimeline, Wire, cancel_and_hold, cancel_scheduled,
     insert_event,
 };
-use crate::audio_render::{GraphSnapshot, NodeKind, NodeSnapshot, Schedule, Waveform};
+use crate::audio_render::{
+    DistanceModel, GraphSnapshot, NodeKind, NodeSnapshot, PannerPose, PannerSettings, PanningModel,
+    Schedule, Waveform,
+};
 
 use w3cos_core::Value;
 
 use crate::jsdom::realm_function;
+
+#[derive(Clone)]
+struct ScriptProcBuffers {
+    input: Arc<Mutex<Vec<Vec<f32>>>>,
+    output: Arc<Mutex<Vec<Vec<f32>>>>,
+}
 
 thread_local! {
     static CLASSES: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
@@ -50,6 +61,11 @@ thread_local! {
     static PARAM_OWNERS: RefCell<HashMap<u64, (u64, &'static str)>> = RefCell::new(HashMap::new());
     static ANALYSERS: RefCell<HashMap<u64, AnalyserBuffer>> = RefCell::new(HashMap::new());
     static COMPRESSORS: RefCell<HashMap<u64, Arc<AtomicU32>>> = RefCell::new(HashMap::new());
+    /// `MediaStreamAudioDestinationNode` sinks, keyed by node id.
+    static STREAM_SINKS: RefCell<HashMap<u64, (Value, u64)>> = RefCell::new(HashMap::new());
+    static SCRIPT_BUFFERS: RefCell<HashMap<u64, ScriptProcBuffers>> = RefCell::new(HashMap::new());
+    static SCRIPT_PLAYBACK: RefCell<HashMap<u64, Arc<Vec<Vec<f32>>>>> =
+        RefCell::new(HashMap::new());
 }
 
 struct GraphEntry {
@@ -108,6 +124,12 @@ fn add_param_input(kind: &mut NodeKind, name: &str, wire: Wire) {
     let timeline = match (kind, name) {
         (NodeKind::Gain { gain }, "gain") => gain,
         (NodeKind::StereoPanner { pan }, "pan") => pan,
+        (NodeKind::Panner { settings }, "positionX") => &mut settings.position.x,
+        (NodeKind::Panner { settings }, "positionY") => &mut settings.position.y,
+        (NodeKind::Panner { settings }, "positionZ") => &mut settings.position.z,
+        (NodeKind::Panner { settings }, "orientationX") => &mut settings.orientation.x,
+        (NodeKind::Panner { settings }, "orientationY") => &mut settings.orientation.y,
+        (NodeKind::Panner { settings }, "orientationZ") => &mut settings.orientation.z,
         (NodeKind::ConstantSource { offset, .. }, "offset") => offset,
         (NodeKind::Oscillator { frequency, .. }, "frequency") => frequency,
         (NodeKind::Oscillator { detune, .. }, "detune") => detune,
@@ -345,6 +367,12 @@ fn node_kind(id: u64, node: &Value, kind: &'static str, unsupported: &mut Vec<St
         "ChannelMergerNode" => NodeKind::ChannelMerger {
             inputs: node.get_property("numberOfInputs").to_u32() as usize,
         },
+        "PannerNode" => NodeKind::Panner {
+            settings: Box::new(panner_settings(node)),
+        },
+        "ScriptProcessorNode" => script_processor_kind(id, node),
+        "MediaElementAudioSourceNode" => media_element_kind(node, unsupported),
+        "MediaStreamAudioDestinationNode" => stream_destination_kind(node, unsupported),
         other => {
             if !unsupported.iter().any(|name| name == other) {
                 unsupported.push(other.to_string());
@@ -383,6 +411,33 @@ fn graph_snapshot(context_id: u64, destination: u64) -> GraphSnapshot {
             inputs: Vec::new(),
         },
     );
+    let sinks: Vec<(u64, Value)> = STREAM_SINKS.with(|sinks| {
+        sinks
+            .borrow()
+            .iter()
+            .filter(|(_, (_, sink_context))| *sink_context == context_id)
+            .map(|(id, (node, _))| (*id, node.clone()))
+            .collect()
+    });
+    for (id, node) in &sinks {
+        snapshot.extra_sinks.push(*id);
+        if snapshot.nodes.contains_key(id) {
+            continue;
+        }
+        let kind = node_kind(
+            *id,
+            node,
+            "MediaStreamAudioDestinationNode",
+            &mut snapshot.unsupported,
+        );
+        snapshot.nodes.insert(
+            *id,
+            NodeSnapshot {
+                kind,
+                inputs: Vec::new(),
+            },
+        );
+    }
     for (id, node, kind, _) in &entries {
         let kind = node_kind(*id, node, kind, &mut snapshot.unsupported);
         snapshot.nodes.insert(
@@ -448,13 +503,278 @@ fn graph_snapshot(context_id: u64, destination: u64) -> GraphSnapshot {
         WARNING.call_once(|| {
             eprintln!(
                 "[w3cos] warning: Web Audio renders oscillator, buffer-source, constant-source, \
-                 gain, stereo-panner, media-stream source, biquad/IIR, delay, compressor, \
+                 gain, stereo-panner, panner, media-stream source, media-element source, \
+                 script processor, media-stream destination, biquad/IIR, delay, compressor, \
                  wave shaper, convolver, channel splitter/merger and analyser nodes; {names} \
-                 render silence until their DSP lands"
+                 render silence because they have no audio to process"
             );
         });
     }
     snapshot
+}
+
+fn snapshot_pose(node: &Value, x: &str, y: &str, z: &str, defaults: [f64; 3]) -> PannerPose {
+    PannerPose {
+        x: snapshot_param(
+            node,
+            x,
+            defaults[0],
+            f64::from(-f32::MAX),
+            f64::from(f32::MAX),
+        ),
+        y: snapshot_param(
+            node,
+            y,
+            defaults[1],
+            f64::from(-f32::MAX),
+            f64::from(f32::MAX),
+        ),
+        z: snapshot_param(
+            node,
+            z,
+            defaults[2],
+            f64::from(-f32::MAX),
+            f64::from(f32::MAX),
+        ),
+    }
+}
+
+fn panner_settings(node: &Value) -> PannerSettings {
+    let listener = node.get_property("context").get_property("listener");
+    PannerSettings {
+        position: snapshot_pose(node, "positionX", "positionY", "positionZ", [0.0, 0.0, 0.0]),
+        orientation: snapshot_pose(
+            node,
+            "orientationX",
+            "orientationY",
+            "orientationZ",
+            [1.0, 0.0, 0.0],
+        ),
+        listener_position: snapshot_pose(
+            &listener,
+            "positionX",
+            "positionY",
+            "positionZ",
+            [0.0, 0.0, 0.0],
+        ),
+        listener_forward: snapshot_pose(
+            &listener,
+            "forwardX",
+            "forwardY",
+            "forwardZ",
+            [0.0, 0.0, -1.0],
+        ),
+        listener_up: snapshot_pose(&listener, "upX", "upY", "upZ", [0.0, 1.0, 0.0]),
+        panning_model: PanningModel::parse(&node.get_property("panningModel").to_js_string()),
+        distance_model: DistanceModel::parse(&node.get_property("distanceModel").to_js_string()),
+        ref_distance: node.get_property("refDistance").to_number(),
+        max_distance: node.get_property("maxDistance").to_number(),
+        rolloff_factor: node.get_property("rolloffFactor").to_number(),
+        cone_inner_angle: node.get_property("coneInnerAngle").to_number(),
+        cone_outer_angle: node.get_property("coneOuterAngle").to_number(),
+        cone_outer_gain: node.get_property("coneOuterGain").to_number(),
+    }
+}
+
+fn script_processor_kind(id: u64, node: &Value) -> NodeKind {
+    if let Some(playback) = SCRIPT_PLAYBACK.with(|slot| slot.borrow().get(&id).cloned()) {
+        let rate = node
+            .get_property("context")
+            .get_property("sampleRate")
+            .to_number();
+        return NodeKind::BufferSource {
+            channels: playback,
+            buffer_rate: if rate.is_finite() && rate > 0.0 {
+                rate
+            } else {
+                48_000.0
+            },
+            playback_rate: ParamTimeline::constant(1.0),
+            detune: ParamTimeline::constant(0.0),
+            looping: false,
+            loop_start: 0.0,
+            loop_end: 0.0,
+            offset: 0.0,
+            duration: None,
+            schedule: Schedule {
+                start: Some(0.0),
+                stop: None,
+            },
+        };
+    }
+    let input_channels = node
+        .get_property("__w3cos_script_input_channels")
+        .to_u32()
+        .max(1) as usize;
+    let output_channels = node
+        .get_property("__w3cos_script_output_channels")
+        .to_u32()
+        .max(1) as usize;
+    let buffers = SCRIPT_BUFFERS.with(|slot| {
+        slot.borrow_mut()
+            .entry(id)
+            .or_insert_with(|| ScriptProcBuffers {
+                input: Arc::new(Mutex::new(Vec::new())),
+                output: Arc::new(Mutex::new(Vec::new())),
+            })
+            .clone()
+    });
+    NodeKind::Capture {
+        buffer: buffers.input,
+        output: buffers.output,
+        input_channels,
+        output_channels,
+    }
+}
+
+fn mark_unsupported(unsupported: &mut Vec<String>, name: &str) {
+    if !unsupported.iter().any(|existing| existing == name) {
+        unsupported.push(name.to_string());
+    }
+}
+
+fn media_element_kind(node: &Value, unsupported: &mut Vec<String>) -> NodeKind {
+    let element = node.get_property("mediaElement");
+    if let Some(source) = media_element_stream_source(&element) {
+        return NodeKind::MediaStream {
+            queue: source.queue,
+            audibility: source.audibility,
+            channels: source.channels,
+            sample_rate: source.sample_rate,
+        };
+    }
+    if let Some((channels, buffer_rate)) = media_element_decoded_pcm(&element) {
+        let playback_rate = {
+            let value = element.get_property("playbackRate").to_number();
+            if value.is_finite() && value > 0.0 {
+                value
+            } else {
+                1.0
+            }
+        };
+        let offset = {
+            let value = element.get_property("currentTime").to_number();
+            if value.is_finite() && value > 0.0 {
+                value
+            } else {
+                0.0
+            }
+        };
+        return NodeKind::BufferSource {
+            channels,
+            buffer_rate,
+            playback_rate: ParamTimeline::constant(playback_rate),
+            detune: ParamTimeline::constant(0.0),
+            looping: element.get_property("loop").to_bool(),
+            loop_start: 0.0,
+            loop_end: 0.0,
+            offset,
+            duration: None,
+            schedule: Schedule {
+                start: Some(0.0),
+                stop: None,
+            },
+        };
+    }
+    mark_unsupported(unsupported, "MediaElementAudioSourceNode");
+    NodeKind::Silent
+}
+
+fn media_element_stream_source(element: &Value) -> Option<crate::audio_input::RenderSource> {
+    let stream = element.get_property("srcObject");
+    if !w3cos_core::class::instance_of(&stream, &crate::media_devices_web::media_stream_class()) {
+        return None;
+    }
+    let track = stream
+        .call_method("getAudioTracks", vec![])
+        .get_property("0");
+    if track.is_undefined() || track.is_null() {
+        return None;
+    }
+    crate::audio_input::source_for_track(&track.get_property("id").to_js_string())
+}
+
+fn media_element_decoded_pcm(element: &Value) -> Option<(Arc<Vec<Vec<f32>>>, f64)> {
+    if let Some(content) = buffer_channels(&element.get_property("__w3cos_decoded_audio")) {
+        return Some(content);
+    }
+    let src = element.get_property("src").to_js_string();
+    if src.is_empty() {
+        return None;
+    }
+    let bytes = media_src_bytes(&src)?;
+    let decoded = decode_media_bytes(&bytes)?;
+    let buffer = audio_buffer_from_planar(&decoded.0, decoded.1);
+    element.set_property("__w3cos_decoded_audio", buffer);
+    Some(decoded)
+}
+
+fn media_src_bytes(src: &str) -> Option<Vec<u8>> {
+    if src.starts_with("blob:") {
+        return w3cos_core::web::object_url_resource(src).map(|(bytes, _)| bytes);
+    }
+    None
+}
+
+fn decode_media_bytes(bytes: &[u8]) -> Option<(Arc<Vec<Vec<f32>>>, f64)> {
+    #[cfg(feature = "web-media-advanced")]
+    {
+        let decoded = crate::audio_decode::decode_audio_bytes(bytes).ok()?;
+        if decoded.length() == 0 || decoded.channel_count() == 0 {
+            return None;
+        }
+        return Some((
+            Arc::new(decoded.channels),
+            f64::from(decoded.sample_rate.max(1)),
+        ));
+    }
+    #[cfg(not(feature = "web-media-advanced"))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
+fn audio_buffer_from_planar(channels: &Arc<Vec<Vec<f32>>>, sample_rate: f64) -> Value {
+    let length = channels.first().map(Vec::len).unwrap_or(0);
+    let buffer = audio_buffer_value(Value::object(HashMap::from([
+        (
+            "numberOfChannels".into(),
+            Value::Number(channels.len().max(1) as f64),
+        ),
+        ("length".into(), Value::Number(length.max(1) as f64)),
+        ("sampleRate".into(), Value::Number(sample_rate.max(1.0))),
+    ])));
+    for (index, samples) in channels.iter().enumerate() {
+        let data = buffer.call_method("getChannelData", vec![Value::Number(index as f64)]);
+        let bytes: Vec<u8> = samples
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        w3cos_core::binary::fill_array_buffer_view(&data, &bytes);
+    }
+    buffer
+}
+
+fn stream_destination_kind(node: &Value, unsupported: &mut Vec<String>) -> NodeKind {
+    let stream = node.get_property("stream");
+    let track = stream
+        .call_method("getAudioTracks", vec![])
+        .get_property("0");
+    if track.is_undefined() || track.is_null() {
+        mark_unsupported(unsupported, "MediaStreamAudioDestinationNode");
+        return NodeKind::Silent;
+    }
+    match crate::audio_input::source_for_track(&track.get_property("id").to_js_string()) {
+        Some(source) => NodeKind::StreamDestination {
+            queue: source.queue,
+            channels: source.channels,
+        },
+        None => {
+            mark_unsupported(unsupported, "MediaStreamAudioDestinationNode");
+            NodeKind::Silent
+        }
+    }
 }
 
 /// The first audio track of a `MediaStreamAudioSourceNode`, when that track
@@ -604,6 +924,22 @@ pub fn poll_live_outputs() -> usize {
     let mut ran = 0;
     for context_id in contexts {
         refresh_live(context_id);
+        let rate = GRAPH_NODES.with(|nodes| {
+            nodes
+                .borrow()
+                .values()
+                .find(|entry| entry.context_id == context_id)
+                .map(|entry| {
+                    entry
+                        .node
+                        .get_property("context")
+                        .get_property("sampleRate")
+                        .to_number()
+                })
+                .unwrap_or(48_000.0)
+        });
+        fire_script_processors(rate, false);
+        refresh_live(context_id);
         let finished = LIVE_OUTPUTS.with(|outputs| {
             outputs
                 .borrow()
@@ -667,6 +1003,53 @@ fn throw(name: &str, message: &str) -> ! {
 
 fn illegal(name: &str) -> ! {
     throw("TypeError", &format!("Illegal constructor: {name}"))
+}
+
+fn is_html_media_element(value: &Value) -> bool {
+    crate::jsdom::node_id_of(value)
+        .is_some_and(|id| matches!(crate::dom::tag_name(id).as_str(), "audio" | "video"))
+}
+
+fn context_sample_rate(node: &Value) -> u32 {
+    let rate = node
+        .get_property("context")
+        .get_property("sampleRate")
+        .to_number();
+    if rate.is_finite() && rate > 0.0 {
+        rate.round() as u32
+    } else {
+        48_000
+    }
+}
+
+fn normalize_script_buffer_size(value: f64) -> usize {
+    if !value.is_finite() || value < 0.0 {
+        throw(
+            "IndexSizeError",
+            "ScriptProcessorNode bufferSize must be 0 or a power of two from 256 to 16384",
+        );
+    }
+    let size = value as u32;
+    if size == 0 {
+        return 4096;
+    }
+    if (256..=16384).contains(&size) && size.is_power_of_two() {
+        return size as usize;
+    }
+    throw(
+        "IndexSizeError",
+        "ScriptProcessorNode bufferSize must be 0 or a power of two from 256 to 16384",
+    );
+}
+
+fn script_channel_count(value: f64, name: &str) -> usize {
+    if !value.is_finite() || value < 1.0 || value > 32.0 {
+        throw(
+            "IndexSizeError",
+            &format!("ScriptProcessorNode {name} must be between 1 and 32"),
+        );
+    }
+    value as usize
 }
 
 fn option(options: &Value, name: &str, fallback: Value) -> Value {
@@ -1370,8 +1753,9 @@ fn node_value(class_name: &'static str, context: Value, options: Value) -> Value
         "AudioBufferSourceNode"
         | "ConstantSourceNode"
         | "OscillatorNode"
+        | "MediaElementAudioSourceNode"
         | "MediaStreamAudioSourceNode" => (0, 1),
-        "AudioDestinationNode" => (1, 0),
+        "AudioDestinationNode" | "MediaStreamAudioDestinationNode" => (1, 0),
         "ChannelMergerNode" => (
             option(&options, "numberOfInputs", Value::Number(6.0)).to_u32(),
             1,
@@ -1567,16 +1951,32 @@ fn node_value(class_name: &'static str, context: Value, options: Value) -> Value
             install_frequency_response(&value);
         }
         "MediaElementAudioSourceNode" => {
-            value.set_property("mediaElement", options.get_property("mediaElement"));
+            let element = options.get_property("mediaElement");
+            if !is_html_media_element(&element) {
+                throw(
+                    "TypeError",
+                    "MediaElementAudioSourceNode requires an HTMLMediaElement",
+                );
+            }
+            value.set_property("mediaElement", element);
         }
         "MediaStreamAudioDestinationNode" => {
-            value.set_property(
-                "stream",
-                w3cos_core::class::construct(
-                    &crate::media_devices_web::media_stream_class(),
-                    Vec::new(),
-                ),
-            );
+            let sample_rate = context_sample_rate(&value);
+            let channels = value.get_property("channelCount").to_u32().max(1) as u16;
+            let track =
+                crate::media_devices_web::track_value("audio", "MediaStreamAudioDestinationNode");
+            let track_id = track.get_property("id").to_js_string();
+            let (_, audibility) =
+                crate::audio_input::bind_graph_destination(&track_id, channels, sample_rate);
+            crate::media_devices_web::install_mic_accessors(&track, audibility);
+            let stream = crate::media_devices_web::stream_value(vec![track]);
+            value.set_property("stream", stream);
+            if let Some(id) = audio_id(&value) {
+                let context_id = audio_id(&value.get_property("context")).unwrap_or(0);
+                STREAM_SINKS.with(|sinks| {
+                    sinks.borrow_mut().insert(id, (value.clone(), context_id));
+                });
+            }
         }
         "MediaStreamAudioSourceNode" => {
             let stream = options.get_property("mediaStream");
@@ -1657,10 +2057,27 @@ fn node_value(class_name: &'static str, context: Value, options: Value) -> Value
             install_position_methods(&value);
         }
         "ScriptProcessorNode" => {
-            value.set_property(
-                "bufferSize",
-                option(&options, "bufferSize", Value::Number(0.0)),
+            let buffer_size = normalize_script_buffer_size(
+                option(&options, "bufferSize", Value::Number(0.0)).to_number(),
             );
+            let input_channels = script_channel_count(
+                option(&options, "numberOfInputChannels", Value::Number(2.0)).to_number(),
+                "numberOfInputChannels",
+            );
+            let output_channels = script_channel_count(
+                option(&options, "numberOfOutputChannels", Value::Number(2.0)).to_number(),
+                "numberOfOutputChannels",
+            );
+            value.set_property("bufferSize", Value::Number(buffer_size as f64));
+            value.set_property(
+                "__w3cos_script_input_channels",
+                Value::Number(input_channels as f64),
+            );
+            value.set_property(
+                "__w3cos_script_output_channels",
+                Value::Number(output_channels as f64),
+            );
+            value.set_property("channelCount", Value::Number(output_channels as f64));
             value.set_property("onaudioprocess", Value::Null);
         }
         "StereoPannerNode" => set_param(&value, "pan", 0.0, -1.0, 1.0),
@@ -2370,7 +2787,22 @@ fn render_offline(
     ) else {
         return;
     };
-    let snapshot = graph_snapshot(context_id, destination.to_number() as u64);
+    let destination = destination.to_number() as u64;
+    SCRIPT_PLAYBACK.with(|slot| slot.borrow_mut().clear());
+    let has_script = GRAPH_NODES.with(|nodes| {
+        nodes
+            .borrow()
+            .values()
+            .any(|entry| entry.context_id == context_id && entry.kind == "ScriptProcessorNode")
+    });
+    if has_script {
+        let mut capture = graph_snapshot(context_id, destination);
+        capture.skip_stream_output = true;
+        let mut renderer = crate::audio_render::Renderer::new(sample_rate, channels, 0.0);
+        let _ = renderer.render_planar(&capture, length);
+        fire_script_processors(sample_rate, true);
+    }
+    let snapshot = graph_snapshot(context_id, destination);
     let mut renderer = crate::audio_render::Renderer::new(sample_rate, channels, 0.0);
     let rendered = renderer.render_planar(&snapshot, length);
     for (channel, samples) in rendered.iter().enumerate() {
@@ -2388,6 +2820,134 @@ fn render_offline(
             if !node.get_property("__w3cos_ended").to_bool() {
                 node.set_property("__w3cos_ended", Value::Bool(true));
                 dispatch(&node, "ended");
+            }
+        }
+    }
+}
+
+fn fire_script_processors(sample_rate: f64, record_playback: bool) {
+    let nodes: Vec<(u64, Value)> = GRAPH_NODES.with(|nodes| {
+        nodes
+            .borrow()
+            .iter()
+            .filter(|(_, entry)| entry.kind == "ScriptProcessorNode")
+            .map(|(id, entry)| (*id, entry.node.clone()))
+            .collect()
+    });
+    for (id, node) in nodes {
+        let Some(buffers) = SCRIPT_BUFFERS.with(|slot| slot.borrow().get(&id).cloned()) else {
+            continue;
+        };
+        let captured = buffers
+            .input
+            .lock()
+            .map(|slot| slot.clone())
+            .unwrap_or_default();
+        let input_channels = captured.len().max(1);
+        let frames = captured.first().map(Vec::len).unwrap_or(0);
+        if frames == 0 {
+            continue;
+        }
+        let buffer_size = node.get_property("bufferSize").to_u32().max(1) as usize;
+        let process_frames = if record_playback {
+            frames
+        } else {
+            (frames / buffer_size) * buffer_size
+        };
+        if process_frames == 0 {
+            continue;
+        }
+        let output_channels = node
+            .get_property("__w3cos_script_output_channels")
+            .to_u32()
+            .max(1) as usize;
+        let mut produced = vec![vec![0.0f32; process_frames]; output_channels];
+        let mut offset = 0;
+        let mut playback_time = 0.0;
+        while offset < process_frames {
+            let count = buffer_size.min(process_frames - offset);
+            let input = audio_buffer_value(Value::object(HashMap::from([
+                (
+                    "numberOfChannels".into(),
+                    Value::Number(input_channels as f64),
+                ),
+                ("length".into(), Value::Number(buffer_size as f64)),
+                ("sampleRate".into(), Value::Number(sample_rate.max(1.0))),
+            ])));
+            for channel in 0..input_channels {
+                let data = input.call_method("getChannelData", vec![Value::Number(channel as f64)]);
+                let samples = captured.get(channel).map(Vec::as_slice).unwrap_or(&[]);
+                let mut bytes = vec![0u8; buffer_size * 4];
+                for index in 0..count {
+                    let sample = samples.get(offset + index).copied().unwrap_or(0.0);
+                    bytes[index * 4..index * 4 + 4].copy_from_slice(&sample.to_le_bytes());
+                }
+                w3cos_core::binary::fill_array_buffer_view(&data, &bytes);
+            }
+            let output = audio_buffer_value(Value::object(HashMap::from([
+                (
+                    "numberOfChannels".into(),
+                    Value::Number(output_channels as f64),
+                ),
+                ("length".into(), Value::Number(buffer_size as f64)),
+                ("sampleRate".into(), Value::Number(sample_rate.max(1.0))),
+            ])));
+            let event = w3cos_core::class::construct(
+                &crate::web_events::event_subclass_class("AudioProcessingEvent"),
+                vec![Value::string("audioprocess")],
+            );
+            event.set_property("inputBuffer", input);
+            event.set_property("outputBuffer", output.clone());
+            event.set_property("playbackTime", Value::Number(playback_time));
+            node.call_method("dispatchEvent", vec![event]);
+            for channel in 0..output_channels {
+                let data =
+                    output.call_method("getChannelData", vec![Value::Number(channel as f64)]);
+                let bytes = w3cos_core::binary::bytes_of(&data).unwrap_or_default();
+                for index in 0..count {
+                    let start = index * 4;
+                    if start + 4 > bytes.len() {
+                        break;
+                    }
+                    produced[channel][offset + index] = f32::from_le_bytes([
+                        bytes[start],
+                        bytes[start + 1],
+                        bytes[start + 2],
+                        bytes[start + 3],
+                    ]);
+                }
+            }
+            offset += count;
+            playback_time += buffer_size as f64 / sample_rate.max(1.0);
+        }
+        if let Ok(mut output) = buffers.output.lock() {
+            if record_playback {
+                *output = produced.clone();
+            } else {
+                if output.len() < produced.len() {
+                    output.resize(produced.len(), Vec::new());
+                }
+                for (dest, src) in output.iter_mut().zip(&produced) {
+                    dest.extend_from_slice(src);
+                }
+            }
+        }
+        if record_playback {
+            SCRIPT_PLAYBACK.with(|slot| {
+                slot.borrow_mut().insert(id, Arc::new(produced));
+            });
+        }
+        if let Ok(mut input) = buffers.input.lock() {
+            if record_playback || process_frames >= frames {
+                input.clear();
+            } else {
+                for channel in input.iter_mut() {
+                    if process_frames <= channel.len() {
+                        channel.drain(..process_frames);
+                    } else {
+                        channel.clear();
+                    }
+                }
             }
         }
     }
@@ -2427,10 +2987,20 @@ fn install_context_factories(context: &Value) {
                         "maxDelayTime".into(),
                         args.first().cloned().unwrap_or(Value::Number(1.0)),
                     )])),
-                    "createScriptProcessor" => Value::object(HashMap::from([(
-                        "bufferSize".into(),
-                        args.first().cloned().unwrap_or(Value::Number(0.0)),
-                    )])),
+                    "createScriptProcessor" => Value::object(HashMap::from([
+                        (
+                            "bufferSize".into(),
+                            args.first().cloned().unwrap_or(Value::Number(0.0)),
+                        ),
+                        (
+                            "numberOfInputChannels".into(),
+                            args.get(1).cloned().unwrap_or(Value::Number(2.0)),
+                        ),
+                        (
+                            "numberOfOutputChannels".into(),
+                            args.get(2).cloned().unwrap_or(Value::Number(2.0)),
+                        ),
+                    ])),
                     _ => Value::Undefined,
                 };
                 node_value(class_name, this, options)
@@ -2871,6 +3441,9 @@ pub fn reset() {
     PARAM_OWNERS.with(|owners| owners.borrow_mut().clear());
     ANALYSERS.with(|analysers| analysers.borrow_mut().clear());
     COMPRESSORS.with(|compressors| compressors.borrow_mut().clear());
+    STREAM_SINKS.with(|sinks| sinks.borrow_mut().clear());
+    SCRIPT_BUFFERS.with(|buffers| buffers.borrow_mut().clear());
+    SCRIPT_PLAYBACK.with(|playback| playback.borrow_mut().clear());
     LAST_LIVE_POLL.with(|last| last.set(f64::NEG_INFINITY));
     let callback_targets =
         CALLBACK_TARGETS.with(|targets| std::mem::take(&mut *targets.borrow_mut()));
@@ -3694,5 +4267,174 @@ mod tests {
             rejected.get_property("name").to_js_string(),
             "NotSupportedError"
         );
+    }
+
+    fn audio_element() -> Value {
+        crate::jsdom::element_value(crate::dom::create_element("audio"))
+    }
+
+    #[test]
+    fn panner_spatializes_a_constant_to_the_right() {
+        let context = offline_context(2.0, 4.0, 8.0);
+        let source = context.call_method("createConstantSource", Vec::new());
+        let panner = context.call_method("createPanner", Vec::new());
+        panner
+            .get_property("positionX")
+            .set_property("value", Value::Number(1.0));
+        source.call_method("connect", vec![panner.clone()]);
+        panner.call_method("connect", vec![context.get_property("destination")]);
+        source.call_method("start", Vec::new());
+        let rendered = render(&context);
+        assert!(
+            channel(&rendered, 0)
+                .iter()
+                .all(|sample| sample.abs() < 1e-5)
+        );
+        assert!(
+            channel(&rendered, 1)
+                .iter()
+                .all(|sample| (sample - 1.0).abs() < 1e-4)
+        );
+    }
+
+    #[test]
+    fn script_processor_runs_the_callback_and_rejects_illegal_buffer_sizes() {
+        let context = offline_context(1.0, 256.0, 256.0);
+        let source = context.call_method("createConstantSource", Vec::new());
+        source
+            .get_property("offset")
+            .set_property("value", Value::Number(0.25));
+        let processor = context.call_method(
+            "createScriptProcessor",
+            vec![Value::Number(256.0), Value::Number(1.0), Value::Number(1.0)],
+        );
+        assert_eq!(processor.get_property("bufferSize").to_number(), 256.0);
+        processor.set_property(
+            "onaudioprocess",
+            Value::function(|_, args| {
+                let event = args.first().cloned().unwrap_or(Value::Undefined);
+                let input = event
+                    .get_property("inputBuffer")
+                    .call_method("getChannelData", vec![Value::Number(0.0)]);
+                let output = event
+                    .get_property("outputBuffer")
+                    .call_method("getChannelData", vec![Value::Number(0.0)]);
+                for index in 0..256 {
+                    let sample = input.get_property(&index.to_string()).to_number();
+                    output.set_property(&index.to_string(), Value::Number(sample * 2.0));
+                }
+                Value::Undefined
+            }),
+        );
+        source.call_method("connect", vec![processor.clone()]);
+        processor.call_method("connect", vec![context.get_property("destination")]);
+        source.call_method("start", Vec::new());
+        let samples = channel(&render(&context), 0);
+        assert!(
+            samples.iter().all(|sample| (sample - 0.5).abs() < 1e-4),
+            "{samples:?}"
+        );
+
+        let illegal = w3cos_core::catch_js(|| {
+            context.call_method("createScriptProcessor", vec![Value::Number(128.0)])
+        })
+        .expect_err("128 is not a legal ScriptProcessor buffer size");
+        assert_eq!(
+            illegal.get_property("name").to_js_string(),
+            "IndexSizeError"
+        );
+    }
+
+    #[test]
+    fn media_element_source_plays_decoded_pcm_and_warns_without_audio() {
+        let context = offline_context(1.0, 4.0, 8.0);
+        let buffer = context.call_method(
+            "createBuffer",
+            vec![Value::Number(1.0), Value::Number(4.0), Value::Number(8.0)],
+        );
+        let data = buffer.call_method("getChannelData", vec![Value::Number(0.0)]);
+        for (index, sample) in [0.25, -0.5, 0.125, -0.125].into_iter().enumerate() {
+            data.set_property(&index.to_string(), Value::Number(sample));
+        }
+        let audio = audio_element();
+        audio.set_property("__w3cos_decoded_audio", buffer);
+        let source = context.call_method("createMediaElementSource", vec![audio]);
+        source.call_method("connect", vec![context.get_property("destination")]);
+        assert_eq!(
+            channel(&render(&context), 0),
+            vec![0.25, -0.5, 0.125, -0.125]
+        );
+
+        let silent = offline_context(1.0, 4.0, 8.0);
+        let empty = silent.call_method("createMediaElementSource", vec![audio_element()]);
+        empty.call_method("connect", vec![silent.get_property("destination")]);
+        assert_eq!(channel(&render(&silent), 0), vec![0.0; 4]);
+
+        let missing = w3cos_core::catch_js(|| {
+            silent.call_method("createMediaElementSource", vec![Value::string("nope")])
+        })
+        .expect_err("non-element sources must throw");
+        assert_eq!(missing.get_property("name").to_js_string(), "TypeError");
+    }
+
+    #[cfg(feature = "web-media-advanced")]
+    #[test]
+    fn media_element_source_decodes_a_blob_src_and_rejects_empty_bytes() {
+        let encoded = crate::audio_decode::encode_wav_i16(8_000, 1, &[16384, -16384, 8192, -8192]);
+        let bytes = w3cos_core::binary::typed_array_value(
+            encoded
+                .iter()
+                .map(|byte| Value::Number(f64::from(*byte)))
+                .collect(),
+        );
+        let blob = w3cos_core::class::construct(
+            &w3cos_core::web::blob_class(),
+            vec![
+                Value::array(vec![bytes]),
+                Value::object(HashMap::from([("type".into(), Value::string("audio/wav"))])),
+            ],
+        );
+        let url = w3cos_core::web::url_class()
+            .call_method("createObjectURL", vec![blob])
+            .to_js_string();
+        let audio = audio_element();
+        audio.set_property("src", Value::string(&url));
+        let context = offline_context(1.0, 4.0, 8_000.0);
+        let source = context.call_method("createMediaElementSource", vec![audio]);
+        source.call_method("connect", vec![context.get_property("destination")]);
+        let samples = channel(&render(&context), 0);
+        assert!(samples[0] > 0.4, "{}", samples[0]);
+        assert!(samples[1] < -0.4, "{}", samples[1]);
+        assert!(samples.iter().any(|sample| sample.abs() > 0.1));
+
+        let empty = audio_element();
+        empty.set_property("src", Value::string("blob:w3cos/missing"));
+        let quiet = offline_context(1.0, 4.0, 8.0);
+        let missing = quiet.call_method("createMediaElementSource", vec![empty]);
+        missing.call_method("connect", vec![quiet.get_property("destination")]);
+        assert_eq!(channel(&render(&quiet), 0), vec![0.0; 4]);
+    }
+
+    #[test]
+    fn media_stream_destination_exposes_rendered_pcm_on_a_real_track() {
+        let context = offline_context(1.0, 4.0, 8.0);
+        let source = context.call_method("createConstantSource", Vec::new());
+        source
+            .get_property("offset")
+            .set_property("value", Value::Number(0.5));
+        let dest = context.call_method("createMediaStreamDestination", Vec::new());
+        let stream = dest.get_property("stream");
+        assert_eq!(
+            stream
+                .call_method("getAudioTracks", vec![])
+                .get_property("length")
+                .to_number(),
+            1.0
+        );
+        source.call_method("connect", vec![dest.clone()]);
+        let tap = context.call_method("createMediaStreamSource", vec![stream]);
+        tap.call_method("connect", vec![context.get_property("destination")]);
+        source.call_method("start", Vec::new());
+        assert_eq!(channel(&render(&context), 0), vec![0.5; 4]);
     }
 }

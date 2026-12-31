@@ -309,11 +309,14 @@ suite is red.
   mix AudioParam inputs with the intrinsic value, and process biquad/IIR,
   delay (including one-quantum feedback cycles), convolver, compressor,
   wave shaper, analyser time/frequency data, and channel splitter/merger.
-  `PannerNode`, script processor, media-element source and media-stream
-  destination still render silence. AudioWorklet processor execution still
-  rejects.
-- [ ] Render `PannerNode` (3D) and remaining media-element / media-stream
-  destination / script-processor nodes.
+- [x] Render `PannerNode` (equal-power azimuth, inverse/linear/exponential
+  distance and cone gain; `HRTF` uses the same gains, not measured IRs),
+  `ScriptProcessorNode` (`audioprocess` callbacks, including offline
+  two-pass capture then playback), `MediaElementAudioSourceNode` (decoded
+  element PCM from `srcObject`, a cached `AudioBuffer`, or blob: decode;
+  an element without audio stays silent with a warning), and
+  `MediaStreamAudioDestinationNode` (rendered PCM on a real audio track).
+- [ ] Execute AudioWorklet processors in an isolated real-time realm.
 - [x] `BaseAudioContext.decodeAudioData` decodes WAV/PCM, MP3, OGG/Vorbis and
   FLAC through `symphonia` into a real `AudioBuffer` (Promise plus optional
   legacy callbacks). Corrupt or unsupported bytes reject `EncodingError`.
@@ -544,6 +547,14 @@ precede ecosystem breadth or migration tooling.
   rejection for unknown permission names, and EventTarget-compatible status
   objects. Live operating-system policy change delivery remains pending with
   a warning.
+- [x] Deliver live desktop Permissions policy through `host-permissions`
+  (Linux GeoClue `geoclue.conf` and XDG PermissionStore, macOS
+  `AVAuthorizationStatus` / `CLAuthorizationStatus`, Windows `AppCapability`
+  / toast `NotificationSetting`). `PermissionStatus` updates and fires
+  `change` when the host state for a queried name actually changes. A missing
+  source keeps the conservative snapshot and warning. Never report `granted`
+  unless the host said so. Unit tests stay on host injection and fixtures
+  unless `W3COS_PERMISSIONS_DEVICE_TESTS=1`.
 - [x] Add standard illegal manager identities for `Permissions`,
   `MediaDevices`, `Bluetooth`, and `Scheduler`, including EventTarget
   inheritance where specified and warning-only capture-handle configuration.
