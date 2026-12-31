@@ -502,6 +502,11 @@ pub fn update_position(position: GeoPosition) {
 
 pub fn set_permission_denied(denied: bool) {
     PERMISSION_DENIED.with(|value| value.set(denied));
+    crate::permissions_web::host_decision_changed("geolocation");
+}
+
+pub(crate) fn permission_is_denied() -> bool {
+    PERMISSION_DENIED.with(Cell::get)
 }
 
 pub fn reset() {

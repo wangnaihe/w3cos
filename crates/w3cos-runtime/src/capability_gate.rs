@@ -28,6 +28,7 @@ pub fn set_decision(name: &str, state: &str) {
     DECISIONS.with(|decisions| {
         decisions.borrow_mut().insert(name.to_string(), state);
     });
+    crate::permissions_web::host_decision_changed(name);
 }
 
 pub fn grant(name: &str) {
@@ -40,6 +41,7 @@ pub fn deny(name: &str) {
 
 pub fn reset() {
     DECISIONS.with(|decisions| decisions.borrow_mut().clear());
+    crate::permissions_web::refresh_all_live();
 }
 
 pub fn not_allowed(name: &str) -> Value {
