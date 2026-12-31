@@ -129,6 +129,19 @@ impl PaintNode {
     }
 }
 
+#[inline(never)]
+pub(crate) fn paint_only_overlay_style(background: Color) -> Style {
+    let mut style = Style::default();
+    style.display = Display::Block;
+    style.position = Position::Relative;
+    style.background = background;
+    let mut properties = w3cos_std::style::CustomProperties::new();
+    properties.insert_shared("--w3cos-internal-media-controls-layer", "no-source");
+    properties.insert_shared("--w3cos-internal-z-index-specified", "1");
+    style.set_custom_properties(Some(properties));
+    style
+}
+
 pub(crate) struct AppliedTextDecoration<'a> {
     pub style: std::borrow::Cow<'a, Style>,
     pub baseline_shift: f32,
@@ -5921,7 +5934,7 @@ impl PaintArtifact {
                 );
                 run_feature_pass(
                     feature_mode,
-                    has_feature(FEATURE_VIDEO_CONTROLS),
+                    true,
                     &mut both,
                     |a, b| same_paint_nodes(&a.0, &b.0) && a.1 == b.1,
                     Clone::clone,

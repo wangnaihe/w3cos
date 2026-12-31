@@ -19,20 +19,10 @@ pub(super) fn append(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Option<LayoutRe
         // UA controls form a positioned paint-only subtree. Their box comes
         // from the replaced host, never from an author containing block.
         let style = {
-            let mut __style = Style::default();
-            __style.display = Display::Block;
-            __style.position = Position::Relative;
+            let mut __style = paint_only_overlay_style(Color::rgb(51, 51, 51));
             __style.width = w3cos_std::style::Dimension::Px(rect.width);
             __style.height = w3cos_std::style::Dimension::Px(rect.height);
             __style.set_visibility(node.style.visibility());
-            __style.background = Color::rgb(51, 51, 51);
-            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
-                (
-                    "--w3cos-internal-media-controls-layer".into(),
-                    "no-source".into(),
-                ),
-                ("--w3cos-internal-z-index-specified".into(), "1".into()),
-            ])));
             __style
         };
         nodes.push(PaintNode {
@@ -44,6 +34,7 @@ pub(super) fn append(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Option<LayoutRe
         });
         rects.push(Some(rect));
     }
+    crate::highlight_web::append_paint_nodes(nodes, rects);
 }
 
 #[cfg(test)]

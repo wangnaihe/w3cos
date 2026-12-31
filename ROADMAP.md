@@ -186,8 +186,8 @@ suite is red.
 - [x] Parse `#:~:text=` fragment directives (start, prefix, suffix and range
   forms), match visible document text, scroll the first hit into view, and
   register the ranges on `CSS.highlights` as `target-text`. Malformed
-  directives and misses warn and do not invent a match. Compositor
-  `::target-text` painting remains the CSS Custom Highlight paint gap.
+  directives and misses warn and do not invent a match. Matched ranges paint
+  through the CSS Custom Highlight compositor path (`::target-text`).
 - [x] Complete the Navigation event destination surface with the standard
   `NavigationDestination` identity, metadata and state accessor.
 - [x] Extend Performance Timeline with long-task records, task attribution,
@@ -869,8 +869,10 @@ APIs. Work is ordered by common npm usage, not by number of Rust modules.
   type nodes, including cloning/serialization, XML document factories and a
   working `DOMImplementation` surface.
 - [x] Implement CSS Custom Highlight `Highlight`/`HighlightRegistry` set/map
-  semantics, `CSS.highlights`, point queries and range identity. Registry
-  painting remains a compositor boundary and emits a one-time warning.
+  semantics, `CSS.highlights`, point queries and range identity.
+- [x] Paint registered `CSS.highlights` ranges as compositor overlay
+  decorations from `::highlight()` and `::target-text`. A range without
+  layout geometry keeps an explicit warning and does not invent decorations.
 - [x] Expose standard event subclasses: keyboard, pointer, input, clipboard,
   drag, touch, animation, transition, close, blob, submit/form-data, toggle,
   command, page-transition, promise-rejection, CSP violation, media track and
