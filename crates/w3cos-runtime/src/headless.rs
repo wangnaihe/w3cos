@@ -2366,68 +2366,68 @@ fn finish_headless_frame(
                 );
             }
         }
-    // What the layout splice of this frame touched (if it was one splice).
-    #[cfg(feature = "skia")]
-    if paint_layer_reuse_enabled() {
-        // Diff against the artifact the retained recordings were made from.
-        // Loaded fonts change glyphs without changing the artifact.
-        let same_fonts = HEADLESS_SKIA_FONTS.with(Cell::get)
-            == crate::font_face::FontRegistry::global().revision();
-        let dirty = (same_fonts && HEADLESS_SKIA_CURRENT.with(Cell::get))
-            .then(|| {
-                RETAINED_PAINT.with(|slot| {
-                    slot.borrow().as_ref().and_then(|retained| {
-                        let diff = crate::retained_layers::paint_diff_clients(
-                            &retained.artifact,
-                            &artifact,
-                        )?;
-                        if paint_changes_verify() {
-                            verify_paint_changes(
-                                changes.as_ref(),
-                                &diff,
+        // What the layout splice of this frame touched (if it was one splice).
+        #[cfg(feature = "skia")]
+        if paint_layer_reuse_enabled() {
+            // Diff against the artifact the retained recordings were made from.
+            // Loaded fonts change glyphs without changing the artifact.
+            let same_fonts = HEADLESS_SKIA_FONTS.with(Cell::get)
+                == crate::font_face::FontRegistry::global().revision();
+            let dirty = (same_fonts && HEADLESS_SKIA_CURRENT.with(Cell::get))
+                .then(|| {
+                    RETAINED_PAINT.with(|slot| {
+                        slot.borrow().as_ref().and_then(|retained| {
+                            let diff = crate::retained_layers::paint_diff_clients(
                                 &retained.artifact,
                                 &artifact,
-                            );
-                        }
-                        // The off-surface skip needs the damage even under a
-                        // full composite: only to see it is all off surface.
-                        // Skip only: the composite stays full, so the damage
-                        // is computed in `replay_frame` only once its first
-                        // client is known to lie off the surface.
-                        let skip_only = !crate::render_skia::paint_damage_enabled()
-                            && crate::render_skia::paint_offscreen_skip_mode() != 0;
-                        // The early-out measures the damage where the layers
-                        // place it, stopping once most of the frame is damaged.
-                        let early_out = crate::render_skia::paint_damage_early_out_active();
-                        let damage = (crate::render_skia::paint_damage_enabled() && !early_out)
-                            .then(|| {
-                                crate::retained_layers::paint_damage(
+                            )?;
+                            if paint_changes_verify() {
+                                verify_paint_changes(
+                                    changes.as_ref(),
+                                    &diff,
                                     &retained.artifact,
                                     &artifact,
-                                    &diff,
-                                )
-                            })
-                            .flatten();
-                        if damage.is_none()
-                            && crate::render_skia::paint_damage_enabled()
-                            && !early_out
-                        {
-                            crate::render_skia::note_unbounded_damage();
-                        }
-                        Some((diff, damage, skip_only || early_out))
+                                );
+                            }
+                            // The off-surface skip needs the damage even under a
+                            // full composite: only to see it is all off surface.
+                            // Skip only: the composite stays full, so the damage
+                            // is computed in `replay_frame` only once its first
+                            // client is known to lie off the surface.
+                            let skip_only = !crate::render_skia::paint_damage_enabled()
+                                && crate::render_skia::paint_offscreen_skip_mode() != 0;
+                            // The early-out measures the damage where the layers
+                            // place it, stopping once most of the frame is damaged.
+                            let early_out = crate::render_skia::paint_damage_early_out_active();
+                            let damage = (crate::render_skia::paint_damage_enabled() && !early_out)
+                                .then(|| {
+                                    crate::retained_layers::paint_damage(
+                                        &retained.artifact,
+                                        &artifact,
+                                        &diff,
+                                    )
+                                })
+                                .flatten();
+                            if damage.is_none()
+                                && crate::render_skia::paint_damage_enabled()
+                                && !early_out
+                            {
+                                crate::render_skia::note_unbounded_damage();
+                            }
+                            Some((diff, damage, skip_only || early_out))
+                        })
                     })
                 })
-            })
-            .flatten();
-        let (dirty, moved, damage, lazy) = dirty
-            .map_or((None, None, None, false), |(diff, damage, lazy)| {
-                (Some(diff.dirty), Some(diff.moved), damage, lazy)
-            });
-        crate::render_skia::set_pending_paint_invalidation(dirty);
-        crate::render_skia::set_pending_paint_moved(moved);
-        crate::render_skia::set_pending_paint_damage(damage);
-        crate::render_skia::set_pending_lazy_damage(lazy);
-    }
+                .flatten();
+            let (dirty, moved, damage, lazy) = dirty
+                .map_or((None, None, None, false), |(diff, damage, lazy)| {
+                    (Some(diff.dirty), Some(diff.moved), damage, lazy)
+                });
+            crate::render_skia::set_pending_paint_invalidation(dirty);
+            crate::render_skia::set_pending_paint_moved(moved);
+            crate::render_skia::set_pending_paint_damage(damage);
+            crate::render_skia::set_pending_lazy_damage(lazy);
+        }
         match early_render {
             Some(headless_stream::EarlyRender::Verify {
                 partial,
@@ -2554,68 +2554,68 @@ fn finish_headless_frame(
                 );
             }
         }
-    // What the layout splice of this frame touched (if it was one splice).
-    #[cfg(feature = "skia")]
-    if paint_layer_reuse_enabled() {
-        // Diff against the artifact the retained recordings were made from.
-        // Loaded fonts change glyphs without changing the artifact.
-        let same_fonts = HEADLESS_SKIA_FONTS.with(Cell::get)
-            == crate::font_face::FontRegistry::global().revision();
-        let dirty = (same_fonts && HEADLESS_SKIA_CURRENT.with(Cell::get))
-            .then(|| {
-                RETAINED_PAINT.with(|slot| {
-                    slot.borrow().as_ref().and_then(|retained| {
-                        let diff = crate::retained_layers::paint_diff_clients(
-                            &retained.artifact,
-                            &artifact,
-                        )?;
-                        if paint_changes_verify() {
-                            verify_paint_changes(
-                                changes.as_ref(),
-                                &diff,
+        // What the layout splice of this frame touched (if it was one splice).
+        #[cfg(feature = "skia")]
+        if paint_layer_reuse_enabled() {
+            // Diff against the artifact the retained recordings were made from.
+            // Loaded fonts change glyphs without changing the artifact.
+            let same_fonts = HEADLESS_SKIA_FONTS.with(Cell::get)
+                == crate::font_face::FontRegistry::global().revision();
+            let dirty = (same_fonts && HEADLESS_SKIA_CURRENT.with(Cell::get))
+                .then(|| {
+                    RETAINED_PAINT.with(|slot| {
+                        slot.borrow().as_ref().and_then(|retained| {
+                            let diff = crate::retained_layers::paint_diff_clients(
                                 &retained.artifact,
                                 &artifact,
-                            );
-                        }
-                        // The off-surface skip needs the damage even under a
-                        // full composite: only to see it is all off surface.
-                        // Skip only: the composite stays full, so the damage
-                        // is computed in `replay_frame` only once its first
-                        // client is known to lie off the surface.
-                        let skip_only = !crate::render_skia::paint_damage_enabled()
-                            && crate::render_skia::paint_offscreen_skip_mode() != 0;
-                        // The early-out measures the damage where the layers
-                        // place it, stopping once most of the frame is damaged.
-                        let early_out = crate::render_skia::paint_damage_early_out_active();
-                        let damage = (crate::render_skia::paint_damage_enabled() && !early_out)
-                            .then(|| {
-                                crate::retained_layers::paint_damage(
+                            )?;
+                            if paint_changes_verify() {
+                                verify_paint_changes(
+                                    changes.as_ref(),
+                                    &diff,
                                     &retained.artifact,
                                     &artifact,
-                                    &diff,
-                                )
-                            })
-                            .flatten();
-                        if damage.is_none()
-                            && crate::render_skia::paint_damage_enabled()
-                            && !early_out
-                        {
-                            crate::render_skia::note_unbounded_damage();
-                        }
-                        Some((diff, damage, skip_only || early_out))
+                                );
+                            }
+                            // The off-surface skip needs the damage even under a
+                            // full composite: only to see it is all off surface.
+                            // Skip only: the composite stays full, so the damage
+                            // is computed in `replay_frame` only once its first
+                            // client is known to lie off the surface.
+                            let skip_only = !crate::render_skia::paint_damage_enabled()
+                                && crate::render_skia::paint_offscreen_skip_mode() != 0;
+                            // The early-out measures the damage where the layers
+                            // place it, stopping once most of the frame is damaged.
+                            let early_out = crate::render_skia::paint_damage_early_out_active();
+                            let damage = (crate::render_skia::paint_damage_enabled() && !early_out)
+                                .then(|| {
+                                    crate::retained_layers::paint_damage(
+                                        &retained.artifact,
+                                        &artifact,
+                                        &diff,
+                                    )
+                                })
+                                .flatten();
+                            if damage.is_none()
+                                && crate::render_skia::paint_damage_enabled()
+                                && !early_out
+                            {
+                                crate::render_skia::note_unbounded_damage();
+                            }
+                            Some((diff, damage, skip_only || early_out))
+                        })
                     })
                 })
-            })
-            .flatten();
-        let (dirty, moved, damage, lazy) = dirty
-            .map_or((None, None, None, false), |(diff, damage, lazy)| {
-                (Some(diff.dirty), Some(diff.moved), damage, lazy)
-            });
-        crate::render_skia::set_pending_paint_invalidation(dirty);
-        crate::render_skia::set_pending_paint_moved(moved);
-        crate::render_skia::set_pending_paint_damage(damage);
-        crate::render_skia::set_pending_lazy_damage(lazy);
-    }
+                .flatten();
+            let (dirty, moved, damage, lazy) = dirty
+                .map_or((None, None, None, false), |(diff, damage, lazy)| {
+                    (Some(diff.dirty), Some(diff.moved), damage, lazy)
+                });
+            crate::render_skia::set_pending_paint_invalidation(dirty);
+            crate::render_skia::set_pending_paint_moved(moved);
+            crate::render_skia::set_pending_paint_damage(damage);
+            crate::render_skia::set_pending_lazy_damage(lazy);
+        }
         rasterize_prepared_frame(width, height, &nodes, &scroll_info, &artifact, force_cpu)?
     };
     let rect_independent = component_rect_independent(root);

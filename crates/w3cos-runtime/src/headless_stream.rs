@@ -306,8 +306,8 @@ fn node_visual_bounds(
     };
     for (piece, _) in artifact.text_fragments_of(idx) {
         let y0 = expanded.y.min(visual.y + (piece.y - rect.y) - pad);
-        let y1 = (expanded.y + expanded.height)
-            .max(visual.y + (piece.y - rect.y) + piece.height + pad);
+        let y1 =
+            (expanded.y + expanded.height).max(visual.y + (piece.y - rect.y) + piece.height + pad);
         expanded.y = y0;
         expanded.height = y1 - y0;
     }
@@ -583,8 +583,14 @@ fn try_render(
     layout_results: &layout::LayoutResults,
     changes: Option<&crate::incremental_layout::PaintChanges>,
 ) -> std::result::Result<(usize, usize), &'static str> {
-    let (top, bottom, delta) =
-        compute_damage_band(previous, state, scroll_info, artifact, layout_results, changes)?;
+    let (top, bottom, delta) = compute_damage_band(
+        previous,
+        state,
+        scroll_info,
+        artifact,
+        layout_results,
+        changes,
+    )?;
     let c = state.clip;
 
     // Cull nodes that cannot touch the damaged rows. Also reject effects that
@@ -625,7 +631,14 @@ fn try_render(
                 return Err("fixed, sticky or translucent scrolled content");
             }
             if !inside && on_screen && intersects(expanded, c) {
-                check_scroll_overlay_or_bg(kind, style, visual, after_scroller, scroller_opaque, c)?;
+                check_scroll_overlay_or_bg(
+                    kind,
+                    style,
+                    visual,
+                    after_scroller,
+                    scroller_opaque,
+                    c,
+                )?;
             }
         }
         if top < bottom && y0 < bottom as f32 && y1 > top as f32 && on_screen {
@@ -648,8 +661,14 @@ fn try_render_early_inner(
     layout_results: &layout::LayoutResults,
     changes: Option<&crate::incremental_layout::PaintChanges>,
 ) -> std::result::Result<(usize, usize), &'static str> {
-    let (top, bottom, delta) =
-        compute_damage_band(previous, state, scroll_info, artifact, layout_results, changes)?;
+    let (top, bottom, delta) = compute_damage_band(
+        previous,
+        state,
+        scroll_info,
+        artifact,
+        layout_results,
+        changes,
+    )?;
     if delta != 0.0 {
         check_decorated_scroller(state, artifact)?;
     }
@@ -699,7 +718,14 @@ fn try_render_early_inner(
                 let scroller_key = scroller_key.unwrap_or(&[]);
                 let after_scroller =
                     key > scroller_key || (key == scroller_key && idx > state.scroller);
-                check_scroll_overlay_or_bg(kind, style, visual, after_scroller, scroller_opaque, c)?;
+                check_scroll_overlay_or_bg(
+                    kind,
+                    style,
+                    visual,
+                    after_scroller,
+                    scroller_opaque,
+                    c,
+                )?;
             }
         }
         if top < bottom && y0 < bottom as f32 && y1 > top as f32 && on_screen {
@@ -1325,7 +1351,11 @@ mod tests {
                 crate::dom::set_style_property(
                     td,
                     "background",
-                    if (r + c) % 2 == 0 { "#f7f9ff" } else { "#e6eeff" },
+                    if (r + c) % 2 == 0 {
+                        "#f7f9ff"
+                    } else {
+                        "#e6eeff"
+                    },
                 );
                 crate::dom::append_child(
                     td,
@@ -1369,7 +1399,10 @@ mod tests {
         assert_eq!(verify_mism, 0);
         assert_eq!(legacy.len(), early.len());
         for (i, ((a, b), c)) in legacy.iter().zip(&early).zip(&verify).enumerate() {
-            assert!(a == b, "frame {i} differs between legacy and early prepared list");
+            assert!(
+                a == b,
+                "frame {i} differs between legacy and early prepared list"
+            );
             assert!(a == c, "frame {i} differs in prepared-list verify mode");
         }
     }
@@ -1433,7 +1466,10 @@ mod tests {
         let (legacy, _) = run(0);
         let (early, (early_hits, early_mism)) = run(1);
         let (verify, (verify_hits, verify_mism)) = run(2);
-        assert!(early_hits > 0, "collapsed table sequence must hit early reuse");
+        assert!(
+            early_hits > 0,
+            "collapsed table sequence must hit early reuse"
+        );
         assert!(verify_hits > 0, "verify must exercise early reuse");
         assert_eq!(early_mism, 0);
         assert_eq!(verify_mism, 0);
@@ -1480,12 +1516,18 @@ mod tests {
         let (legacy, _) = run(0);
         let (early, (early_hits, early_mism)) = run(1);
         let (verify, (verify_hits, verify_mism)) = run(2);
-        assert!(early_hits >= 2, "expected hits before and after fallbacks, got {early_hits}");
+        assert!(
+            early_hits >= 2,
+            "expected hits before and after fallbacks, got {early_hits}"
+        );
         assert!(verify_hits >= 2);
         assert_eq!(early_mism, 0);
         assert_eq!(verify_mism, 0);
         for (i, ((a, b), c)) in legacy.iter().zip(&early).zip(&verify).enumerate() {
-            assert!(a == b, "fallback frame {i} differs between legacy and early");
+            assert!(
+                a == b,
+                "fallback frame {i} differs between legacy and early"
+            );
             assert!(a == c, "fallback frame {i} differs in verify mode");
         }
     }
