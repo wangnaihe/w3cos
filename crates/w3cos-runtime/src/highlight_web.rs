@@ -25,7 +25,7 @@ thread_local! {
     static HIGHLIGHT_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
     static HIGHLIGHT_REGISTRY_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
     static HIGHLIGHT_REGISTRY: RefCell<Option<Value>> = const { RefCell::new(None) };
-    static ENTRIES: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
+    static ENTRIES: RefCell<Vec<(String, Value)>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -67,18 +67,19 @@ fn nearest_element(mut node: u32) -> Option<u32> {
 
 #[inline(never)]
 fn overlay_fill(name: &str, originating: u32) -> Option<Color> {
-    let owned;
+    let mut buf = [0u8; 96];
     let pseudo = if name == TARGET_TEXT {
         "::target-text"
     } else {
-        owned = {
-            let mut s = String::with_capacity(13 + name.len());
-            s.push_str("::highlight(");
-            s.push_str(name);
-            s.push(')');
-            s
-        };
-        owned.as_str()
+        let prefix = b"::highlight(";
+        let n = name.len();
+        if prefix.len() + n + 1 > buf.len() {
+            return None;
+        }
+        buf[..prefix.len()].copy_from_slice(prefix);
+        buf[prefix.len()..prefix.len() + n].copy_from_slice(name.as_bytes());
+        buf[prefix.len() + n] = b')';
+        std::str::from_utf8(&buf[..prefix.len() + n + 1]).ok()?
     };
     let background = crate::dom::with_document(|document| {
         document
@@ -145,29 +146,27 @@ fn paint_range(
     range: &Value,
     color: Color,
 ) -> bool {
-    let start_container = range.get_property("__sc").to_u32();
-    let start_offset = range.get_property("__so").to_u32();
-    let end_container = range.get_property("__ec").to_u32();
-    let end_offset = range.get_property("__eo").to_u32();
-    if start_container == 0 || end_container == 0 {
+    let start = range.get_property("__sc").to_u32();
+    let end = range.get_property("__ec").to_u32();
+    if start == 0 || end == 0 {
         return false;
     }
-    if start_container == end_container {
-        return if let Some(rect) = slice_node_rect(start_container, start_offset, end_offset) {
-            push_overlay(nodes, rects, color, rect);
-            true
-        } else {
-            false
-        };
-    }
+    let start_off = range.get_property("__so").to_u32();
+    let end_off = range.get_property("__eo").to_u32();
+    let parts = if start == end {
+        [(start, start_off, end_off), (0, 0, 0)]
+    } else {
+        [(start, start_off, u32::MAX), (end, 0, end_off)]
+    };
     let mut painted = false;
-    if let Some(rect) = slice_node_rect(start_container, start_offset, u32::MAX) {
-        push_overlay(nodes, rects, color, rect);
-        painted = true;
-    }
-    if let Some(rect) = slice_node_rect(end_container, 0, end_offset) {
-        push_overlay(nodes, rects, color, rect);
-        painted = true;
+    for (node, from, to) in parts {
+        if node == 0 {
+            continue;
+        }
+        if let Some(rect) = slice_node_rect(node, from, to) {
+            push_overlay(nodes, rects, color, rect);
+            painted = true;
+        }
     }
     painted
 }
@@ -393,7 +392,12 @@ pub fn highlight_registry_value() -> Value {
                     type_error("HighlightRegistry.set expects a Highlight");
                 }
                 ENTRIES.with(|entries| {
-                    entries.borrow_mut().insert(name, highlight);
+                    let mut entries = entries.borrow_mut();
+                    if let Some(slot) = entries.iter_mut().find(|(key, _)| *key == name) {
+                        slot.1 = highlight;
+                    } else {
+                        entries.push((name, highlight));
+                    }
                 });
                 invalidate_paint();
                 this
@@ -402,11 +406,13 @@ pub fn highlight_registry_value() -> Value {
         value.set_property(
             "get",
             realm_function(generation, move |_, args| {
+                let name = arg(&args, 0).to_js_string();
                 ENTRIES.with(|entries| {
                     entries
                         .borrow()
-                        .get(&arg(&args, 0).to_js_string())
-                        .cloned()
+                        .iter()
+                        .find(|(key, _)| *key == name)
+                        .map(|(_, highlight)| highlight.clone())
                         .unwrap_or(Value::Undefined)
                 })
             }),
@@ -414,18 +420,22 @@ pub fn highlight_registry_value() -> Value {
         value.set_property(
             "has",
             realm_function(generation, move |_, args| {
+                let name = arg(&args, 0).to_js_string();
                 ENTRIES.with(|entries| {
-                    Value::Bool(entries.borrow().contains_key(&arg(&args, 0).to_js_string()))
+                    Value::Bool(entries.borrow().iter().any(|(key, _)| *key == name))
                 })
             }),
         );
         value.set_property(
             "delete",
             realm_function(generation, move |_, args| {
+                let name = arg(&args, 0).to_js_string();
                 let removed = ENTRIES.with(|entries| {
+                    let mut entries = entries.borrow_mut();
                     entries
-                        .borrow_mut()
-                        .remove(&arg(&args, 0).to_js_string())
+                        .iter()
+                        .position(|(key, _)| *key == name)
+                        .map(|index| entries.remove(index))
                         .is_some()
                 });
                 if removed {
@@ -459,8 +469,8 @@ pub fn highlight_registry_value() -> Value {
                     Value::array(
                         entries
                             .borrow()
-                            .keys()
-                            .map(|name| Value::string(name))
+                            .iter()
+                            .map(|(name, _)| Value::string(name))
                             .collect(),
                     )
                 })
@@ -469,7 +479,15 @@ pub fn highlight_registry_value() -> Value {
         value.set_property(
             "values",
             realm_function(generation, move |_, _| {
-                ENTRIES.with(|entries| Value::array(entries.borrow().values().cloned().collect()))
+                ENTRIES.with(|entries| {
+                    Value::array(
+                        entries
+                            .borrow()
+                            .iter()
+                            .map(|(_, highlight)| highlight.clone())
+                            .collect(),
+                    )
+                })
             }),
         );
         value.set_property(
@@ -518,7 +536,7 @@ pub fn highlight_registry_value() -> Value {
                 ENTRIES.with(|entries| {
                     let mut hits = Vec::new();
                     let entries = entries.borrow();
-                    for highlight in entries.values() {
+                    for (_, highlight) in entries.iter() {
                         let ranges = highlight.call_method("values", vec![]);
                         let matching = ranges
                             .iter()

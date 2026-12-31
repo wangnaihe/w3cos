@@ -5934,14 +5934,13 @@ impl PaintArtifact {
                 );
                 run_feature_pass(
                     feature_mode,
-                    has_feature(FEATURE_VIDEO_CONTROLS),
+                    true,
                     &mut both,
                     |a, b| same_paint_nodes(&a.0, &b.0) && a.1 == b.1,
                     Clone::clone,
                     |(nodes, rects)| media_controls::append(nodes, rects),
                     "media-controls",
                 );
-                crate::highlight_web::append_paint_nodes(&mut both.0, &mut both.1);
                 (nodes, rect_by_index) = both;
             }
             let ordinal_scan = range_aligned
