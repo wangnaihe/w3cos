@@ -13,27 +13,25 @@ mod headless_stream;
 #[cfg(feature = "skia")]
 use crate::render_skia::SkiaRasterizer;
 
-/// Pixel checksum used to prove a headless frame was actually painted.
-///
-/// Equivalent to `len + Σ byte[i] * ((i % 251) + 1)` over every byte, with
+/// Weighted byte sum `Σ bytes[j] * (((start_index + j) % 251) + 1)` with
 /// wrapping arithmetic. The factor walks 1..=251 so the hot loop does not
 /// divide once per byte.
-pub(crate) fn frame_byte_checksum(rgba: &[u8]) -> u64 {
-    let mut checksum = rgba.len() as u64;
+pub(crate) fn weighted_byte_sum(bytes: &[u8], start_index: usize) -> u64 {
+    let mut sum = 0u64;
     let mut index = 0usize;
-    while index < rgba.len() {
-        // The weight is `(index % 251) + 1` and wraps to 1 after 251.
+    while index < bytes.len() {
+        // The weight is `((start_index + index) % 251) + 1` and wraps to 1 after 251.
         // Each run stays inside one cycle so the inner loop does not branch.
-        let factor0 = (index % 251) + 1;
-        let run = (252 - factor0).min(rgba.len() - index);
-        let slice = &rgba[index..index + run];
+        let factor0 = ((start_index + index) % 251) + 1;
+        let run = (252 - factor0).min(bytes.len() - index);
+        let slice = &bytes[index..index + run];
         let mut factor = factor0 as u64;
         let mut offset = 0usize;
         while offset + 4 <= slice.len() {
             let factor1 = factor + 1;
             let factor2 = factor + 2;
             let factor3 = factor + 3;
-            checksum = checksum
+            sum = sum
                 .wrapping_add(u64::from(slice[offset]).wrapping_mul(factor))
                 .wrapping_add(u64::from(slice[offset + 1]).wrapping_mul(factor1))
                 .wrapping_add(u64::from(slice[offset + 2]).wrapping_mul(factor2))
@@ -42,11 +40,195 @@ pub(crate) fn frame_byte_checksum(rgba: &[u8]) -> u64 {
             offset += 4;
         }
         while offset < slice.len() {
-            checksum = checksum.wrapping_add(u64::from(slice[offset]).wrapping_mul(factor));
+            sum = sum.wrapping_add(u64::from(slice[offset]).wrapping_mul(factor));
             factor += 1;
             offset += 1;
         }
         index += run;
+    }
+    sum
+}
+
+/// Pixel checksum used to prove a headless frame was actually painted.
+///
+/// Equivalent to `len + Σ byte[i] * ((i % 251) + 1)` over every byte, with
+/// wrapping arithmetic.
+pub(crate) fn frame_byte_checksum(rgba: &[u8]) -> u64 {
+    (rgba.len() as u64).wrapping_add(weighted_byte_sum(rgba, 0))
+}
+
+/// `W3COS_INCREMENTAL_CHECKSUM` (on by default, `=0` turns it off, `=verify`
+/// checks incremental per-row updates against a full `frame_byte_checksum`).
+pub(crate) fn incremental_checksum_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = INCREMENTAL_CHECKSUM_OVERRIDE.with(Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_INCREMENTAL_CHECKSUM").as_deref() {
+            Ok("0" | "false" | "no") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INCREMENTAL_CHECKSUM_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
+    /// (incremental row-update hits, verify mismatches).
+    pub(crate) static INCREMENTAL_CHECKSUM_STATS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// Per-row weighted byte sum cache for the retained CPU pixmap.
+///
+/// Each entry holds `weighted_byte_sum(row_y, y * stride)`, so the exact
+/// `frame_byte_checksum` is `(rgba.len() as u64).wrapping_add(total_sum)` and
+/// repainting rows `top..bottom` updates the checksum in O(damaged rows).
+#[derive(Default)]
+pub(crate) struct RowChecksumCache {
+    width: u32,
+    height: u32,
+    row_sums: Vec<u64>,
+    total_sum: u64,
+}
+
+impl RowChecksumCache {
+    pub(crate) fn clear(&mut self) {
+        self.width = 0;
+        self.height = 0;
+        self.row_sums.clear();
+        self.total_sum = 0;
+    }
+
+    pub(crate) fn rebuild(&mut self, width: u32, height: u32, rgba: &[u8]) -> u64 {
+        let stride = (width as usize).saturating_mul(4);
+        let expected_len = stride.saturating_mul(height as usize);
+        if rgba.len() != expected_len || width == 0 || height == 0 {
+            self.clear();
+            return frame_byte_checksum(rgba);
+        }
+        self.width = width;
+        self.height = height;
+        self.row_sums.clear();
+        self.row_sums.reserve(height as usize);
+        let mut total = 0u64;
+        for y in 0..height as usize {
+            let start = y * stride;
+            let row_sum = weighted_byte_sum(&rgba[start..start + stride], start);
+            self.row_sums.push(row_sum);
+            total = total.wrapping_add(row_sum);
+        }
+        self.total_sum = total;
+        (rgba.len() as u64).wrapping_add(total)
+    }
+
+    pub(crate) fn update_rows(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        dirty_rows: (usize, usize),
+    ) -> (u64, bool) {
+        let stride = (width as usize).saturating_mul(4);
+        let expected_len = stride.saturating_mul(height as usize);
+        if self.width != width
+            || self.height != height
+            || self.row_sums.len() != height as usize
+            || rgba.len() != expected_len
+        {
+            return (self.rebuild(width, height, rgba), false);
+        }
+        let top = dirty_rows.0.min(height as usize);
+        let bottom = dirty_rows.1.min(height as usize);
+        let mut total = self.total_sum;
+        for y in top..bottom {
+            let start = y * stride;
+            let new_row = weighted_byte_sum(&rgba[start..start + stride], start);
+            total = total.wrapping_sub(self.row_sums[y]).wrapping_add(new_row);
+            self.row_sums[y] = new_row;
+        }
+        self.total_sum = total;
+        ((rgba.len() as u64).wrapping_add(total), true)
+    }
+}
+
+thread_local! {
+    static CPU_PIXMAP_ROW_CHECKSUMS: RefCell<RowChecksumCache> =
+        RefCell::new(RowChecksumCache::default());
+}
+
+#[cfg(feature = "cpu-render")]
+pub(crate) fn compute_cpu_pixmap_checksum_full(width: u32, height: u32, rgba: &[u8]) -> u64 {
+    let mode = incremental_checksum_mode();
+    if mode == 0 {
+        CPU_PIXMAP_ROW_CHECKSUMS.with(|cache| cache.borrow_mut().clear());
+        return frame_byte_checksum(rgba);
+    }
+    let checksum =
+        CPU_PIXMAP_ROW_CHECKSUMS.with(|cache| cache.borrow_mut().rebuild(width, height, rgba));
+    if mode == 2 {
+        w3cos_dom::verify_hit!("W3COS_INCREMENTAL_CHECKSUM");
+        let fresh = frame_byte_checksum(rgba);
+        if fresh != checksum {
+            #[cfg(test)]
+            INCREMENTAL_CHECKSUM_STATS.with(|s| {
+                let (hits, bad) = s.get();
+                s.set((hits, bad + 1));
+            });
+            eprintln!(
+                "[incremental-checksum-verify] full mismatch: cached={checksum} fresh={fresh}"
+            );
+            return fresh;
+        }
+    }
+    checksum
+}
+
+#[cfg(feature = "cpu-render")]
+pub(crate) fn compute_cpu_pixmap_checksum_rows(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    dirty_rows: (usize, usize),
+) -> u64 {
+    let mode = incremental_checksum_mode();
+    if mode == 0 {
+        CPU_PIXMAP_ROW_CHECKSUMS.with(|cache| cache.borrow_mut().clear());
+        return frame_byte_checksum(rgba);
+    }
+    let (checksum, hit) = CPU_PIXMAP_ROW_CHECKSUMS.with(|cache| {
+        cache
+            .borrow_mut()
+            .update_rows(width, height, rgba, dirty_rows)
+    });
+    #[cfg(test)]
+    if hit {
+        INCREMENTAL_CHECKSUM_STATS.with(|s| {
+            let (hits, bad) = s.get();
+            s.set((hits + 1, bad));
+        });
+    }
+    #[cfg(not(test))]
+    let _ = hit;
+    if mode == 2 {
+        w3cos_dom::verify_hit!("W3COS_INCREMENTAL_CHECKSUM");
+        let fresh = frame_byte_checksum(rgba);
+        if fresh != checksum {
+            #[cfg(test)]
+            INCREMENTAL_CHECKSUM_STATS.with(|s| {
+                let (hits, bad) = s.get();
+                s.set((hits, bad + 1));
+            });
+            eprintln!(
+                "[incremental-checksum-verify] rows {dirty_rows:?} mismatch: cached={checksum} fresh={fresh}"
+            );
+            CPU_PIXMAP_ROW_CHECKSUMS.with(|cache| {
+                let _ = cache.borrow_mut().rebuild(width, height, rgba);
+            });
+            return fresh;
+        }
     }
     checksum
 }
@@ -1690,6 +1872,8 @@ thread_local! {
 pub(crate) fn invalidate_retained_frame() {
     RETAINED_PAINT.with(|slot| *slot.borrow_mut() = None);
     clear_offscreen_skip_state();
+    CPU_PIXMAP_ROW_CHECKSUMS.with(|cache| cache.borrow_mut().clear());
+    crate::window::clear_cached_scroll_info();
     crate::paint_artifact::clear_recycled_artifact();
     #[cfg(feature = "skia")]
     HEADLESS_SKIA_CURRENT.with(|current| current.set(false));
@@ -2266,15 +2450,17 @@ fn finish_headless_frame(
             })
         })
         .collect::<HashMap<_, _>>();
-    let scroll_info = crate::window::build_headless_scroll_info(
+    let (scroll_info, scroll_info_token) = crate::window::build_headless_scroll_info_incremental(
         &layout_results.scroll_ancestor,
         &layout_results.scrollable_nodes,
         &layout_results.clip_only_nodes,
         &scroll_offsets,
         layout_cache,
-        &flat,
+        flat,
         width as f32,
         height as f32,
+        changes.as_ref(),
+        crate::incremental_layout::paint_layout_generation(),
     );
     #[cfg(feature = "cpu-render")]
     let early_render = if headless_stream::mode() != 0
@@ -2618,6 +2804,7 @@ fn finish_headless_frame(
         }
         rasterize_prepared_frame(width, height, &nodes, &scroll_info, &artifact, force_cpu)?
     };
+    crate::window::recycle_headless_scroll_info(scroll_info, scroll_info_token);
     let rect_independent = component_rect_independent(root);
     let replaced = RETAINED_PAINT.with(|slot| {
         slot.borrow_mut().replace(RetainedPaint {
@@ -3546,7 +3733,13 @@ fn cpu_pixmap_bytes(
             None,
             &mut clips,
         );
-        LAST_FRAME_CHECKSUM.with(|cell| cell.set(frame_byte_checksum(pixmap.data())));
+        LAST_FRAME_CHECKSUM.with(|cell| {
+            cell.set(compute_cpu_pixmap_checksum_full(
+                width,
+                height,
+                pixmap.data(),
+            ))
+        });
         LAST_FRAME_CHECKSUM_FRESH.with(|cell| cell.set(true));
         Ok(())
     })?;
@@ -3674,7 +3867,7 @@ fn rasterize_prepared_frame(
 
 #[cfg(test)]
 mod checksum_tests {
-    use super::frame_byte_checksum;
+    use super::{RowChecksumCache, frame_byte_checksum, weighted_byte_sum};
 
     fn naive(rgba: &[u8]) -> u64 {
         let mut checksum = rgba.len() as u64;
@@ -3693,6 +3886,63 @@ mod checksum_tests {
                 .collect::<Vec<_>>();
             assert_eq!(frame_byte_checksum(&rgba), naive(&rgba), "len {len}");
         }
+    }
+
+    #[test]
+    fn incremental_row_checksum_matches_full_across_bands_and_sizes() {
+        let mut cache = RowChecksumCache::default();
+        for &(w, h) in &[(1u32, 1u32), (13, 19), (63, 25), (128, 64), (257, 33)] {
+            let stride = (w as usize) * 4;
+            let mut rgba = (0..stride * h as usize)
+                .map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8)
+                .collect::<Vec<_>>();
+            let initial = cache.rebuild(w, h, &rgba);
+            assert_eq!(initial, frame_byte_checksum(&rgba), "rebuild {w}x{h}");
+
+            // Empty damage band keeps exact checksum.
+            let (same, hit) = cache.update_rows(w, h, &rgba, (0, 0));
+            assert!(hit);
+            assert_eq!(same, frame_byte_checksum(&rgba));
+
+            // Mutate several different damage bands (top, middle, bottom, full).
+            let bands = [
+                (0usize, (1usize).min(h as usize)),
+                (
+                    (h as usize) / 3,
+                    ((h as usize) * 2 / 3).max(1).min(h as usize),
+                ),
+                ((h as usize).saturating_sub(5), h as usize),
+                (0usize, h as usize),
+            ];
+            for (step, &(top, bottom)) in bands.iter().enumerate() {
+                for y in top..bottom {
+                    let row_start = y * stride;
+                    for x in 0..stride {
+                        rgba[row_start + x] =
+                            rgba[row_start + x].wrapping_add(((step + 1) * 37 + x) as u8);
+                    }
+                }
+                let (updated, hit) = cache.update_rows(w, h, &rgba, (top, bottom));
+                assert!(hit, "expected hit on {w}x{h} band {top}..{bottom}");
+                assert_eq!(
+                    updated,
+                    frame_byte_checksum(&rgba),
+                    "mismatch on {w}x{h} band {top}..{bottom}"
+                );
+            }
+        }
+
+        // Size change triggers clean fallback rebuild without stale rows.
+        let w2 = 17u32;
+        let h2 = 11u32;
+        let rgba2 = vec![123u8; (w2 as usize) * (h2 as usize) * 4];
+        let (rebuilt, hit) = cache.update_rows(w2, h2, &rgba2, (2, 5));
+        assert!(!hit);
+        assert_eq!(rebuilt, frame_byte_checksum(&rgba2));
+        assert_eq!(
+            (rgba2.len() as u64).wrapping_add(weighted_byte_sum(&rgba2, 0)),
+            rebuilt
+        );
     }
 }
 

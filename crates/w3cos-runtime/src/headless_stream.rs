@@ -567,7 +567,26 @@ fn rasterize_stream_damage(
             );
             Ok::<(), &'static str>(())
         })?;
-        LAST_FRAME_CHECKSUM.with(|cell| cell.set(frame_byte_checksum(pixmap.data())));
+        let dirty_rows = if delta != 0.0 {
+            let clip_top = (c.y.floor().max(0.0) as usize).min(state.height as usize);
+            let clip_bottom =
+                ((c.y + c.height).ceil().max(0.0) as usize).min(state.height as usize);
+            if top < bottom {
+                (top.min(clip_top), bottom.max(clip_bottom))
+            } else {
+                (clip_top, clip_bottom)
+            }
+        } else {
+            (top, bottom)
+        };
+        LAST_FRAME_CHECKSUM.with(|cell| {
+            cell.set(compute_cpu_pixmap_checksum_rows(
+                state.width,
+                state.height,
+                pixmap.data(),
+                dirty_rows,
+            ))
+        });
         LAST_FRAME_CHECKSUM_FRESH.with(|cell| cell.set(true));
         Ok((top, bottom))
     })

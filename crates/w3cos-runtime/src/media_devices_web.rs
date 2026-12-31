@@ -14,18 +14,25 @@
 //! feeds `MediaStreamAudioSourceNode`. When the host has registered no
 //! `audiooutput`, speakers come from [`crate::audio_device`]: labels stay empty
 //! until `speaker-selection` or `microphone` is granted, and
-//! `AudioContext.setSinkId` uses the hashed ids. The facade remains
-//! standards-shaped when no adapter is present by rejecting `getUserMedia`
-//! with a named DOM-style error.
+//! `AudioContext.setSinkId` uses the hashed ids. `devicechange` fires when
+//! that host set actually changes. `<video>.srcObject` paints live camera
+//! frames from the capture path. The facade remains standards-shaped when no
+//! adapter is present by rejecting `getUserMedia` with a named DOM-style
+//! error.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
 
 use w3cos_core::Value;
 
-use crate::jsdom::realm_function;
+use crate::jsdom::{
+    WeakRealmObject, realm_function, register_weak_realm_object, upgrade_realm_object,
+};
+
+const DEVICECHANGE_INTERVAL: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaDevice {
@@ -52,6 +59,13 @@ struct CapturedFrame {
     png: Vec<u8>,
 }
 
+#[derive(Clone)]
+struct VideoPreview {
+    node: u32,
+    track_id: String,
+    last_timestamp: f64,
+}
+
 thread_local! {
     static CAPTURED_FRAMES: RefCell<HashMap<String, CapturedFrame>> = RefCell::new(HashMap::new());
     static DEVICES: RefCell<Vec<MediaDevice>> = const { RefCell::new(Vec::new()) };
@@ -68,6 +82,10 @@ thread_local! {
     static MEDIA_STATS_CLASSES: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
     static TRACK_GENERATORS: RefCell<HashMap<String, Rc<RefCell<TrackGeneratorState>>>> =
         RefCell::new(HashMap::new());
+    static MEDIA_DEVICE_TARGETS: RefCell<Vec<WeakRealmObject>> = const { RefCell::new(Vec::new()) };
+    static DEVICE_FINGERPRINT: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    static LAST_DEVICECHANGE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static VIDEO_PREVIEWS: RefCell<Vec<VideoPreview>> = const { RefCell::new(Vec::new()) };
 }
 
 fn realm_media_function(f: impl Fn(Value, Vec<Value>) -> Value + 'static) -> Value {
@@ -636,6 +654,252 @@ pub(crate) fn captured_frame(id: &str) -> Option<(u32, u32, Vec<u8>)> {
             .get(id)
             .map(|frame| (frame.width, frame.height, frame.png.clone()))
     })
+}
+
+pub(crate) fn latest_video_rgba(track_id: &str) -> Option<(u32, u32, Vec<u8>, f64)> {
+    if let Some(frame) = crate::camera::latest_frame(track_id) {
+        return Some((frame.width, frame.height, frame.rgba, frame.timestamp_us));
+    }
+    let (width, height, png) = captured_frame(track_id)?;
+    let image = image::load_from_memory(&png).ok()?;
+    let rgba = image.to_rgba8();
+    let (decoded_width, decoded_height) = rgba.dimensions();
+    Some((
+        if decoded_width == 0 {
+            width
+        } else {
+            decoded_width
+        },
+        if decoded_height == 0 {
+            height
+        } else {
+            decoded_height
+        },
+        rgba.into_raw(),
+        0.0,
+    ))
+}
+
+fn preview_src(node: u32) -> String {
+    format!("w3cos-camera-preview:{node}")
+}
+
+fn live_video_track_from_stream(stream: &Value) -> Option<Value> {
+    if !w3cos_core::class::instance_of(stream, &media_stream_class()) {
+        return None;
+    }
+    tracks_from(stream).into_iter().find(|track| {
+        track.get_property("kind").to_js_string() == "video"
+            && track.get_property("readyState").to_js_string() == "live"
+    })
+}
+
+pub(crate) fn live_camera_track_id(stream: &Value) -> Option<String> {
+    let track = live_video_track_from_stream(stream)?;
+    let id = track.get_property("id").to_js_string();
+    if crate::camera::has_track(&id) || captured_frame(&id).is_some() {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn forget_video_preview(node: u32) {
+    VIDEO_PREVIEWS.with(|previews| {
+        previews.borrow_mut().retain(|preview| preview.node != node);
+    });
+    let src = preview_src(node);
+    crate::image_loader::forget(&src);
+    crate::dom::set_image_render_source(node, None);
+}
+
+fn publish_preview_frame(node: u32, width: u32, height: u32, rgba: Vec<u8>) {
+    let src = preview_src(node);
+    crate::image_loader::install_rgba(&src, width, height, rgba);
+    crate::dom::set_image_render_source(node, Some(&src));
+}
+
+/// Attach or detach a `HTMLMediaElement.srcObject` MediaStream. A non-stream
+/// value is a TypeError. Missing camera frames leave the element empty.
+pub fn attach_element_stream(node: u32, value: &Value) -> Result<(), Value> {
+    forget_video_preview(node);
+    if value.is_null() || value.is_undefined() {
+        return Ok(());
+    }
+    if !w3cos_core::class::instance_of(value, &media_stream_class()) {
+        return Err(named_error(
+            "TypeError",
+            "HTMLMediaElement.srcObject must be a MediaStream or null",
+        ));
+    }
+    let Some(track_id) = live_camera_track_id(value) else {
+        return Ok(());
+    };
+    let (timestamp, had_frame) =
+        if let Some((width, height, rgba, timestamp)) = latest_video_rgba(&track_id) {
+            publish_preview_frame(node, width, height, rgba);
+            (timestamp, true)
+        } else {
+            (0.0, false)
+        };
+    if !had_frame && crate::camera::has_track(&track_id) {
+        crate::dom::set_image_render_source(node, Some(&preview_src(node)));
+    }
+    VIDEO_PREVIEWS.with(|previews| {
+        previews.borrow_mut().push(VideoPreview {
+            node,
+            track_id,
+            last_timestamp: timestamp,
+        });
+    });
+    Ok(())
+}
+
+pub fn element_video_size(node: u32) -> (u32, u32) {
+    VIDEO_PREVIEWS.with(|previews| {
+        previews
+            .borrow()
+            .iter()
+            .find(|preview| preview.node == node)
+            .and_then(|preview| {
+                latest_video_rgba(&preview.track_id)
+                    .map(|(width, height, _, _)| (width, height))
+                    .or_else(|| {
+                        crate::camera::track_camera(&preview.track_id)
+                            .map(|camera| (camera.width, camera.height))
+                    })
+            })
+            .unwrap_or((0, 0))
+    })
+}
+
+pub fn element_has_live_preview(node: u32) -> bool {
+    VIDEO_PREVIEWS.with(|previews| previews.borrow().iter().any(|preview| preview.node == node))
+}
+
+fn host_has_kind(kind: &str) -> bool {
+    DEVICES.with(|devices| devices.borrow().iter().any(|device| device.kind == kind))
+}
+
+fn device_fingerprint() -> Vec<String> {
+    let mut keys = DEVICES.with(|devices| {
+        devices
+            .borrow()
+            .iter()
+            .map(|device| format!("{}:{}", device.kind, device.device_id))
+            .collect::<Vec<_>>()
+    });
+    if !host_has_kind("videoinput") {
+        keys.extend(
+            crate::camera::list_devices()
+                .into_iter()
+                .map(|camera| format!("videoinput:{}", camera.device_key)),
+        );
+    }
+    if !host_has_kind("audioinput") {
+        keys.extend(
+            crate::audio_input::list_microphones()
+                .into_iter()
+                .map(|mic| format!("audioinput:{}", mic.device_key)),
+        );
+    }
+    if !host_has_kind("audiooutput") {
+        keys.extend(
+            crate::audio_device::list_outputs()
+                .into_iter()
+                .map(|speaker| format!("audiooutput:{}", speaker.device_key)),
+        );
+    }
+    keys.sort();
+    keys
+}
+
+fn devicechange_due() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    LAST_DEVICECHANGE.with(|last| {
+        last.get()
+            .map(|instant| instant.elapsed() >= DEVICECHANGE_INTERVAL)
+            .unwrap_or(true)
+    })
+}
+
+fn dispatch_devicechange() -> usize {
+    let event = w3cos_core::class::construct(
+        &crate::web_events::event_class(),
+        vec![Value::string("devicechange")],
+    );
+    event.set_property("isTrusted", Value::Bool(true));
+    let mut delivered = 0;
+    MEDIA_DEVICE_TARGETS.with(|targets| {
+        let mut targets = targets.borrow_mut();
+        targets.retain(|target| target.strong_count() != 0);
+        for target in targets.iter() {
+            if let Some(media) = upgrade_realm_object(target) {
+                media.call_method("dispatchEvent", vec![event.clone()]);
+                delivered += 1;
+            }
+        }
+    });
+    delivered
+}
+
+fn poll_video_previews() -> usize {
+    let mut updated = 0;
+    let snapshots = VIDEO_PREVIEWS.with(|previews| previews.borrow().clone());
+    for (index, preview) in snapshots.iter().enumerate() {
+        let Some((width, height, rgba, timestamp)) = latest_video_rgba(&preview.track_id) else {
+            continue;
+        };
+        if timestamp == preview.last_timestamp && timestamp != 0.0 {
+            continue;
+        }
+        publish_preview_frame(preview.node, width, height, rgba);
+        VIDEO_PREVIEWS.with(|previews| {
+            if let Some(slot) = previews.borrow_mut().get_mut(index) {
+                slot.last_timestamp = timestamp;
+            }
+        });
+        updated += 1;
+    }
+    updated
+}
+
+fn take_device_snapshot() {
+    DEVICE_FINGERPRINT.with(|slot| {
+        *slot.borrow_mut() = Some(device_fingerprint());
+    });
+}
+
+/// Poll host cameras, microphones, and speakers and fire `devicechange` when
+/// the set actually changes. Also refreshes live `<video>` camera previews.
+pub fn poll_media_devices() -> usize {
+    let previewed = poll_video_previews();
+    if !devicechange_due() {
+        return previewed;
+    }
+    LAST_DEVICECHANGE.with(|last| last.set(Some(Instant::now())));
+    let next = device_fingerprint();
+    let changed = DEVICE_FINGERPRINT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.as_ref() {
+            Some(previous) if previous == &next => false,
+            Some(_) => {
+                *slot = Some(next);
+                true
+            }
+            None => {
+                *slot = Some(next);
+                false
+            }
+        }
+    });
+    if changed {
+        previewed + dispatch_devicechange()
+    } else {
+        previewed
+    }
 }
 
 fn video_frame_from_camera(frame: &crate::camera::DeliveredFrame) -> Value {
@@ -1785,6 +2049,10 @@ fn supported_constraints() -> Value {
 pub fn media_devices_value() -> Value {
     let value = Value::object(HashMap::from([("ondevicechange".to_string(), Value::Null)]));
     crate::web_events::event_target_class().call(value.clone(), vec![]);
+    register_weak_realm_object(&MEDIA_DEVICE_TARGETS, &value);
+    if DEVICE_FINGERPRINT.with(|slot| slot.borrow().is_none()) {
+        take_device_snapshot();
+    }
     value.set_property(
         "enumerateDevices",
         realm_media_function(|_, _| {
@@ -1934,6 +2202,19 @@ pub fn reset() {
     PERMISSION_DENIED.with(|permission| permission.set(false));
     CAPTURED_FRAMES.with(|frames| frames.borrow_mut().clear());
     NEXT_TRACK_ID.with(|next| next.set(1));
+    let preview_nodes = VIDEO_PREVIEWS.with(|previews| {
+        previews
+            .borrow()
+            .iter()
+            .map(|preview| preview.node)
+            .collect::<Vec<_>>()
+    });
+    for node in preview_nodes {
+        forget_video_preview(node);
+    }
+    MEDIA_DEVICE_TARGETS.with(|targets| targets.borrow_mut().clear());
+    DEVICE_FINGERPRINT.with(|slot| *slot.borrow_mut() = None);
+    LAST_DEVICECHANGE.with(|last| last.set(None));
     for slot in [
         &MEDIA_STREAM_CLASS,
         &MEDIA_STREAM_TRACK_CLASS,
@@ -1954,7 +2235,7 @@ pub fn reset() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     fn devices() -> Vec<MediaDevice> {
@@ -2912,6 +3193,132 @@ mod tests {
             Some("media-test:speakers")
         );
 
+        crate::capability_gate::reset();
+        reset();
+    }
+
+    #[test]
+    fn devicechange_fires_only_when_the_host_device_set_changes() {
+        reset();
+        crate::capability_gate::reset();
+        let media = media_devices_value();
+        let fired = Rc::new(Cell::new(0usize));
+        let fired_for_listener = Rc::clone(&fired);
+        media.call_method(
+            "addEventListener",
+            vec![
+                Value::string("devicechange"),
+                Value::function(move |_, _| {
+                    fired_for_listener.set(fired_for_listener.get() + 1);
+                    Value::Undefined
+                }),
+            ],
+        );
+        assert_eq!(poll_media_devices(), 0);
+        crate::camera::set_devices(Some(vec![mock_camera(
+            "Front Camera",
+            "mock:front",
+            crate::camera::Facing::User,
+            vec![crate::camera::VideoMode::discrete(320, 240, 15.0)],
+        )]));
+        assert!(poll_media_devices() >= 1);
+        assert_eq!(fired.get(), 1);
+        assert_eq!(poll_media_devices(), 0);
+        assert_eq!(fired.get(), 1);
+        crate::camera::set_devices(Some(vec![
+            mock_camera(
+                "Front Camera",
+                "mock:front",
+                crate::camera::Facing::User,
+                vec![crate::camera::VideoMode::discrete(320, 240, 15.0)],
+            ),
+            mock_camera(
+                "Back Camera",
+                "mock:back",
+                crate::camera::Facing::Environment,
+                vec![crate::camera::VideoMode::discrete(640, 480, 30.0)],
+            ),
+        ]));
+        assert!(poll_media_devices() >= 1);
+        assert_eq!(fired.get(), 2);
+        crate::camera::set_devices(Some(Vec::new()));
+        assert!(poll_media_devices() >= 1);
+        assert_eq!(fired.get(), 3);
+        reset();
+    }
+
+    #[test]
+    fn video_src_object_paints_real_camera_frames_and_rejects_a_non_stream() {
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        reset();
+        crate::capability_gate::grant("camera");
+        let camera = mock_camera(
+            "Front Camera",
+            "mock:preview",
+            crate::camera::Facing::User,
+            vec![crate::camera::VideoMode::discrete(2, 2, 30.0)],
+        );
+        crate::camera::set_devices(Some(vec![camera]));
+        crate::camera::push_frame(
+            "mock:preview",
+            2,
+            2,
+            vec![
+                10, 20, 30, 255, 11, 21, 31, 255, 12, 22, 32, 255, 13, 23, 33, 255,
+            ],
+        );
+        let media = media_devices_value();
+        let (ok, stream) =
+            settle(media.call_method("getUserMedia", vec![video(Value::Bool(true))]));
+        assert!(ok, "{}", stream.get_property("message").to_js_string());
+        let video_el = crate::jsdom::document_value()
+            .call_method("createElement", vec![Value::string("video")]);
+        video_el.set_property("srcObject", stream.clone());
+        assert_eq!(video_el.get_property("videoWidth").to_u32(), 2);
+        assert_eq!(video_el.get_property("videoHeight").to_u32(), 2);
+        assert_eq!(video_el.get_property("readyState").to_u32(), 4);
+        let (played, _) = settle(video_el.call_method("play", vec![]));
+        assert!(played);
+        assert!(!video_el.get_property("paused").to_bool());
+        let node = crate::jsdom::node_id_of(&video_el).expect("video node");
+        let decoded = crate::image_loader::get_or_load(&format!("w3cos-camera-preview:{node}"))
+            .expect("preview pixels");
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        assert_eq!(&decoded.data[..4], &[10, 20, 30, 255]);
+        crate::camera::push_frame(
+            "mock:preview",
+            2,
+            2,
+            vec![1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255],
+        );
+        assert!(poll_media_devices() >= 1);
+        let decoded = crate::image_loader::get_or_load(&format!("w3cos-camera-preview:{node}"))
+            .expect("updated preview");
+        assert_eq!(&decoded.data[..4], &[1, 2, 3, 255]);
+        video_el.set_property("srcObject", Value::Null);
+        assert_eq!(video_el.get_property("videoWidth").to_u32(), 0);
+        let (played, play_error) = settle(video_el.call_method("play", vec![]));
+        assert!(!played);
+        assert_eq!(
+            play_error.get_property("name").to_js_string(),
+            "NotSupportedError"
+        );
+        assert!(
+            crate::image_loader::get_or_load(&format!("w3cos-camera-preview:{node}")).is_none()
+        );
+        let thrown = w3cos_core::catch_js(|| {
+            video_el.set_property("srcObject", Value::string("not a stream"));
+            Value::Undefined
+        });
+        assert_eq!(
+            thrown.unwrap_err().get_property("name").to_js_string(),
+            "TypeError"
+        );
+        stream
+            .call_method("getVideoTracks", vec![])
+            .get_property("0")
+            .call_method("stop", vec![]);
         crate::capability_gate::reset();
         reset();
     }

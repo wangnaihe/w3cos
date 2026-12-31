@@ -10315,6 +10315,7 @@ impl Document {
                     .any(|(name, value)| name.as_str() == "src" && !value.trim().is_empty())
             };
             let source_pending = has_source(node)
+                || self.image_render_sources.contains_key(&id)
                 || self.child_ids(id).any(|child| {
                     let source = self.get_node(child);
                     source.tag.as_static() == "source" && has_source(source)
@@ -13892,6 +13893,15 @@ impl Document {
                             .and_then(|(_, v)| v.parse::<u32>().ok())
                             .unwrap_or(150);
                         w3cos_std::Component::canvas_shared(width, height, style)
+                    }
+                    "video" => {
+                        if let Some(src) = self.image_render_sources.get(&id) {
+                            w3cos_std::Component::image_shared(src.clone(), style)
+                        } else if is_row {
+                            w3cos_std::Component::row_shared(style, children)
+                        } else {
+                            w3cos_std::Component::column_shared(style, children)
+                        }
                     }
                     _ => {
                         if tag == "fieldset" {

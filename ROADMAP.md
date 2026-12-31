@@ -765,8 +765,8 @@ precede ecosystem breadth or migration tooling.
   `W3COS_CAMERA_TESTS=1` (one-shot) and `W3COS_CAMERA_DEVICE_TESTS=1` (live).
 - [x] Continuous camera frames reach `MediaStreamTrackProcessor` / `VideoFrame`
   on Linux, macOS, and Windows desktop.
-- [ ] `<video>` preview, camera `MediaRecorder` encoding, and `devicechange`
-  hot-plug events.
+- [x] `<video>` preview, camera `MediaRecorder` encoding (uncompressed AVI,
+  not WebM/MP4), and `devicechange` hot-plug events.
 - [x] Desktop microphone adapter (cpal, `audio_input.rs`, macOS / Windows /
   Linux desktop, gated by `web-media-advanced`): `enumerateDevices()` lists
   input devices (one anonymous `audioinput` until the `microphone` capability
@@ -787,9 +787,9 @@ precede ecosystem breadth or migration tooling.
   must include `NSCameraUsageDescription` or the system will not grant the
   camera. Linux keeps the ioctl adapter and does not compile or link nokhwa.
 - [ ] Android (Camera2) and iOS camera adapters.
-- [ ] Connect camera frames to `<video>` preview and `MediaRecorder`. Microphone
-  PCM reaches `MediaStreamAudioSourceNode` but not `MediaStreamTrackProcessor`
-  or an `<audio>` element.
+- [ ] `MediaStreamTrackProcessor` audio and `<audio>` element playback of
+  microphone PCM. Camera frames already reach `<video>` preview and
+  uncompressed AVI `MediaRecorder`.
 - [ ] Add photo/evidence capture without product-specific native modules.
 - [ ] Validate camera/microphone denial and interruption on physical devices.
 
