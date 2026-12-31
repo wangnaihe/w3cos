@@ -1,10 +1,9 @@
 //! View Transitions API lifecycle with old/new snapshot compositing.
 //!
-//! `document.startViewTransition` captures layout-backed snapshots of the
-//! document root and any `view-transition-name` participants, then paints
-//! `::view-transition-old` / `::view-transition-new` overlay boxes from those
-//! snapshots. A missing layout box or paint fill keeps an explicit warning
-//! and does not invent frames.
+//! `document.startViewTransition` captures layout-backed snapshots of inline
+//! `view-transition-name` participants, then paints `::view-transition-old` /
+//! `::view-transition-new` overlay boxes from those snapshots. A missing layout
+//! box or paint fill keeps an explicit warning and does not invent frames.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -14,6 +13,7 @@ use crate::layout::LayoutRect;
 use crate::paint_artifact::PaintNode;
 use w3cos_core::Value;
 use w3cos_std::Color;
+#[cfg(test)]
 use w3cos_std::component::ComponentKind;
 #[cfg(test)]
 use w3cos_std::style::Style;
@@ -30,7 +30,8 @@ struct Snap {
 thread_local! {
     static CLASSES: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
     static ACTIVE: RefCell<Option<Value>> = const { RefCell::new(None) };
-    static VISUAL: RefCell<Option<(Vec<Snap>, Vec<Snap>)>> = const { RefCell::new(None) };
+    static STASH: RefCell<Vec<Snap>> = const { RefCell::new(Vec::new()) };
+    static VISUAL: RefCell<Vec<Snap>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -47,93 +48,79 @@ fn warn_unpaintable() {
     eprintln!("[w3cos] warning: {UNPAINTABLE}");
 }
 
-fn authored_name(node: u32) -> Option<String> {
-    crate::dom::with_document(|document| {
-        document
-            .get_style(w3cos_dom::NodeId::from_u32(node))
-            .inline_declarations
-            .iter()
-            .rev()
-            .find(|(property, _)| property.eq_ignore_ascii_case("view-transition-name"))
-            .map(|(_, value)| value.clone())
-    })
+fn clear_visual() {
+    VISUAL.with(|slot| slot.borrow_mut().clear());
 }
 
-fn snap_of(node: u32) -> Option<Snap> {
-    let rect = crate::dom::bounding_rect(node);
-    if rect.is_empty() {
-        return None;
-    }
-    let color = crate::dom::with_document(|document| {
-        document
-            .computed_style_shared_for(w3cos_dom::NodeId::from_u32(node))
-            .background
-    });
-    (color.a > 0).then_some(Snap {
-        rect: LayoutRect {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-        },
-        color,
-    })
+fn clear_stash() {
+    STASH.with(|slot| slot.borrow_mut().clear());
 }
 
 #[cold]
 #[inline(never)]
 fn capture_snapshots() -> Vec<Snap> {
-    let _ = crate::incremental_layout::flush();
-    let body = crate::dom::body_id();
-    let root = crate::dom::parent_node(body).unwrap_or(body);
-    let mut named = Vec::new();
-    let mut saw_root = false;
-    fn walk(node: u32, named: &mut Vec<u32>, saw_root: &mut bool) {
-        if crate::dom::node_type(node) == 1
-            && let Some(raw) = authored_name(node)
-        {
-            let raw = raw.trim();
-            if !raw.is_empty() && !raw.eq_ignore_ascii_case("none") {
-                *saw_root |= raw.eq_ignore_ascii_case("root");
-                named.push(node);
+    let flush: fn() -> bool = crate::incremental_layout::flush;
+    let bounds: fn(u32) -> w3cos_dom::DOMRect = crate::dom::bounding_rect;
+    let _ = flush();
+    let named: Vec<(u32, Color)> = crate::dom::with_document(|document| {
+        use w3cos_dom::node::{NodeId, NodeType};
+        let mut named = Vec::new();
+        let mut stack: Vec<NodeId> = document.child_ids(document.body().id).collect();
+        while let Some(id) = stack.pop() {
+            stack.extend(document.child_ids(id));
+            if document.get_node(id).node_type != NodeType::Element {
+                continue;
             }
+            let style = document.get_style(id);
+            let Some((_, raw)) = style
+                .inline_declarations
+                .iter()
+                .rev()
+                .find(|(property, _)| property.eq_ignore_ascii_case("view-transition-name"))
+            else {
+                continue;
+            };
+            let raw = raw.trim();
+            if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+                continue;
+            }
+            named.push((id.as_u32(), style.inner.background));
         }
-        for child in crate::dom::children(node) {
-            walk(child, named, saw_root);
-        }
-    }
-    walk(root, &mut named, &mut saw_root);
-    if !saw_root
-        && !authored_name(root).is_some_and(|value| value.trim().eq_ignore_ascii_case("none"))
-    {
-        named.insert(0, root);
-    }
+        named
+    });
     let mut snaps = Vec::new();
-    for node in named {
-        match snap_of(node) {
-            Some(snap) => snaps.push(snap),
-            None => warn_unpaintable(),
+    for (node, color) in named {
+        let rect = bounds(node);
+        if rect.is_empty() || color.a == 0 {
+            warn_unpaintable();
+            continue;
         }
+        snaps.push(Snap {
+            rect: LayoutRect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            },
+            color,
+        });
     }
     snaps
 }
 
-fn clear_visual() {
-    VISUAL.with(|slot| {
-        slot.borrow_mut().take();
-    });
-}
-
 #[cold]
 #[inline(never)]
-fn store_visual(old: Vec<Snap>, new: Vec<Snap>) {
+fn store_visual(old: &[Snap], new: &[Snap]) {
     if old.is_empty() || new.is_empty() {
         clear_visual();
         warn_unpaintable();
         return;
     }
     VISUAL.with(|slot| {
-        *slot.borrow_mut() = Some((old, new));
+        let mut visual = slot.borrow_mut();
+        visual.clear();
+        visual.extend_from_slice(old);
+        visual.extend_from_slice(new);
     });
     crate::incremental_layout::invalidate();
 }
@@ -144,22 +131,15 @@ fn store_visual(old: Vec<Snap>, new: Vec<Snap>) {
 pub(crate) fn append_paint_nodes(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Option<LayoutRect>>) {
     VISUAL.with(|slot| {
         let visual = slot.borrow();
-        let Some(visual) = visual.as_ref() else {
+        if visual.is_empty() {
             return;
-        };
+        }
         if nodes.is_empty() {
             warn_unpaintable();
             return;
         }
-        for snap in visual.0.iter().chain(visual.1.iter()) {
-            nodes.push(PaintNode {
-                kind: ComponentKind::Box,
-                style: crate::paint_artifact::paint_only_overlay_style(snap.color).into(),
-                parent: Some(0),
-                sticky_counter_signal: None,
-                source_run: None,
-            });
-            rects.push(Some(snap.rect));
+        for snap in visual.iter() {
+            crate::highlight_web::push_overlay(nodes, rects, snap.color, snap.rect);
         }
     });
     if ACTIVE.with(|active| active.borrow().is_none()) {
@@ -428,7 +408,7 @@ fn type_set(initial: Vec<String>) -> Value {
 }
 
 fn start(args: Vec<Value>) -> Value {
-    let old = capture_snapshots();
+    STASH.with(|slot| *slot.borrow_mut() = capture_snapshots());
     let options = args.first().cloned().unwrap_or(Value::Undefined);
     let update = if options.is_function() {
         options.clone()
@@ -463,6 +443,7 @@ fn start(args: Vec<Value>) -> Value {
             transition_for_skip.set_property("__w3cos_skipped", Value::Bool(true));
             finished_resolve_for_skip.call(Value::Undefined, vec![Value::Undefined]);
             ACTIVE.with(|active| *active.borrow_mut() = None);
+            clear_stash();
             clear_visual();
             Value::Undefined
         }),
@@ -507,11 +488,16 @@ fn start(args: Vec<Value>) -> Value {
         };
         match result {
             Ok(value) => {
-                store_visual(old.clone(), capture_snapshots());
+                let new = capture_snapshots();
+                STASH.with(|slot| {
+                    store_visual(&slot.borrow(), &new);
+                    slot.borrow_mut().clear();
+                });
                 ready_resolve.call(Value::Undefined, vec![Value::Undefined]);
                 updated_resolve.call(Value::Undefined, vec![value]);
             }
             Err(error) => {
+                clear_stash();
                 clear_visual();
                 ready_reject.call(Value::Undefined, vec![error.clone()]);
                 updated_reject.call(Value::Undefined, vec![error.clone()]);
@@ -574,6 +560,7 @@ pub fn reset_realm() {
     ACTIVE.with(|active| {
         active.borrow_mut().take();
     });
+    clear_stash();
     clear_visual();
     #[cfg(test)]
     LAST_WARNING.with(|slot| {
