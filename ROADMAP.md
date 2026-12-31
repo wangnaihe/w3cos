@@ -1005,8 +1005,13 @@ APIs. Work is ordered by common npm usage, not by number of Rust modules.
   strokes for linear, radial, and conic gradients (with color stops) and the
   recorded `repeat` / `repeat-x` / `repeat-y` / `no-repeat` pattern modes,
   including optional 2D pattern transforms. Missing or unsupported pattern
-  sources warn and leave pixels unchanged. Decoded image/video `drawImage`
-  sources and encoded capture delivery remain pending.
+  sources warn and leave pixels unchanged.
+- [x] Implement Canvas 2D `drawImage()` for decoded image and video sources
+  (`HTMLImageElement`, `HTMLVideoElement` when a decoded frame is available,
+  and RGBA `VideoFrame`), including the existing crop/scale/global-alpha
+  path. Undecoded or unsupported sources emit a one-time warning and leave
+  pixels unchanged. Encoded capture delivery (`toBlob`/`toDataURL`/
+  `convertToBlob`) remains pending.
 - [x] Make `requestIdleCallback()` deliver an `IdleDeadline` with live
   `timeRemaining()`/`didTimeout`, support cancellation, and expose both APIs
   as bare ESM globals.

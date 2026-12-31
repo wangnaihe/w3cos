@@ -17743,6 +17743,68 @@ fn canvas_source_rgba(source: &Value) -> Option<(u32, u32, Vec<u8>)> {
     Some((width, height, vec![0u8; len]))
 }
 
+fn decoded_image_rgba(src: &str) -> Option<(u32, u32, Vec<u8>)> {
+    if src.is_empty() {
+        return None;
+    }
+    let image = crate::image_loader::get_or_load(src)?;
+    let needed = (image.width as usize)
+        .saturating_mul(image.height as usize)
+        .saturating_mul(4);
+    if image.width == 0 || image.height == 0 || image.data.len() < needed {
+        return None;
+    }
+    Some((image.width, image.height, image.data.as_ref().clone()))
+}
+
+fn decoded_media_source_rgba(source: &Value) -> Option<(u32, u32, Vec<u8>)> {
+    let node = node_id_of(source)?;
+    let mut keys = Vec::new();
+    if let Some(current) = get_expando(node, "__w3cos_image_current_src") {
+        let src = current.to_js_string();
+        if !src.is_empty() {
+            keys.push(src);
+        }
+    }
+    if let Some(src) = dom::get_attribute(node, "src")
+        && !src.is_empty()
+        && !keys.iter().any(|key| key == &src)
+    {
+        keys.push(src);
+    }
+    let js_src = source.get_property("src").to_js_string();
+    if !js_src.is_empty() && !keys.iter().any(|key| key == &js_src) {
+        keys.push(js_src);
+    }
+    if dom::tag_is(node, "video") {
+        keys.push(format!("w3cos-camera-preview:{node}"));
+    }
+    keys.into_iter().find_map(|src| decoded_image_rgba(&src))
+}
+
+fn draw_image_source_rgba(source: &Value) -> Option<(u32, u32, Vec<u8>)> {
+    if let Some(pixels) = crate::webcodecs_web::rgba_from_video_frame(source) {
+        return Some(pixels);
+    }
+    canvas_source_rgba(source).or_else(|| decoded_media_source_rgba(source))
+}
+
+fn warn_draw_image_source() {
+    DRAW_IMAGE_SOURCE_WARNED.with(|warned| {
+        if !warned.replace(true) {
+            eprintln!(
+                "[w3cos] warning: CanvasRenderingContext2D.drawImage skipped because the image \
+                 or video source is not decoded or is unsupported; pixels are left unchanged"
+            );
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn take_draw_image_source_warning() -> bool {
+    DRAW_IMAGE_SOURCE_WARNED.with(|warned| warned.replace(false))
+}
+
 fn pattern_transform_from_js(value: &Value) -> [f32; 6] {
     if !value.is_object() {
         return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -18174,28 +18236,11 @@ fn canvas_ctx_get(
             let target = ctx.clone();
             func(move |_, args| {
                 let source = arg(&args, 0);
-                let source_node = node_id_of(&source).or_else(|| {
-                    let backing = source.get_property("__w3cos_canvas");
-                    node_id_of(&backing)
-                });
-                let source_context = source_node.and_then(|node| {
-                    CANVAS_CONTEXTS.with(|contexts| contexts.borrow().get(&node).cloned())
-                });
-                let Some(source_context) = source_context else {
-                    DRAW_IMAGE_SOURCE_WARNED.with(|warned| {
-                        if !warned.replace(true) {
-                            eprintln!(
-                                "[w3cos] warning: CanvasRenderingContext2D.drawImage currently \
-                                 supports canvas-backed sources; undecoded image/video sources \
-                                 are ignored"
-                            );
-                        }
-                    });
+                let Some((source_width, source_height, source_pixels)) =
+                    draw_image_source_rgba(&source)
+                else {
+                    warn_draw_image_source();
                     return Value::Undefined;
-                };
-                let (source_width, source_height, source_pixels) = {
-                    let source = source_context.borrow();
-                    (source.width, source.height, source.pixels().to_vec())
                 };
                 let (sx, sy, sw, sh, dx, dy, dw, dh) = match args.len() {
                     3 => (
@@ -35956,6 +36001,147 @@ try {
             crate::canvas2d::take_unpaintable_paint_warning(),
             "unsupported pattern sources must warn and leave pixels unchanged"
         );
+    }
+
+    #[test]
+    fn canvas_2d_draw_image_paints_decoded_image_and_video_pixels() {
+        setup();
+        let _ = take_draw_image_source_warning();
+        crate::image_loader::clear_cache();
+        let doc = document_value();
+        let canvas = doc.call_method("createElement", vec![Value::string("canvas")]);
+        canvas.set_property("width", Value::Number(8.0));
+        canvas.set_property("height", Value::Number(4.0));
+        let ctx = canvas.call_method("getContext", vec![Value::string("2d")]);
+
+        let png = crate::frame_cache::encode_rgba_png(
+            2,
+            2,
+            &[
+                255, 0, 0, 255, 0, 255, 0, 255, //
+                0, 0, 255, 255, 255, 255, 0, 128,
+            ],
+        )
+        .expect("png");
+        crate::image_loader::decode_and_install("draw-image-fixture.png", &png)
+            .expect("decoded fixture");
+        let img = doc.call_method("createElement", vec![Value::string("img")]);
+        img.set_property("src", Value::string("draw-image-fixture.png"));
+        ctx.call_method(
+            "drawImage",
+            vec![
+                img.clone(),
+                Value::Number(0.0),
+                Value::Number(0.0),
+                Value::Number(1.0),
+                Value::Number(2.0),
+                Value::Number(0.0),
+                Value::Number(0.0),
+                Value::Number(2.0),
+                Value::Number(2.0),
+            ],
+        );
+        assert_eq!(canvas_rgba(&ctx, 0.0, 0.0), vec![255, 0, 0, 255]);
+        assert_eq!(canvas_rgba(&ctx, 1.0, 1.0), vec![0, 0, 255, 255]);
+
+        ctx.set_property("globalAlpha", Value::Number(0.5));
+        ctx.call_method(
+            "drawImage",
+            vec![
+                img,
+                Value::Number(1.0),
+                Value::Number(0.0),
+                Value::Number(1.0),
+                Value::Number(1.0),
+                Value::Number(2.0),
+                Value::Number(0.0),
+                Value::Number(2.0),
+                Value::Number(2.0),
+            ],
+        );
+        let green = canvas_rgba(&ctx, 2.0, 0.0);
+        assert_eq!(&green[..3], &[0, 255, 0]);
+        assert!(
+            (126..=128).contains(&green[3]),
+            "globalAlpha, got {green:?}"
+        );
+        ctx.set_property("globalAlpha", Value::Number(1.0));
+
+        let video = doc.call_method("createElement", vec![Value::string("video")]);
+        let video_node = node_id_of(&video).expect("video node");
+        crate::image_loader::install_rgba(
+            &format!("w3cos-camera-preview:{video_node}"),
+            1,
+            1,
+            vec![10, 20, 30, 255],
+        );
+        ctx.call_method(
+            "drawImage",
+            vec![video, Value::Number(4.0), Value::Number(0.0)],
+        );
+        assert_eq!(canvas_rgba(&ctx, 4.0, 0.0), vec![10, 20, 30, 255]);
+
+        let frame = w3cos_core::class::construct(
+            &crate::webcodecs_web::class_for("VideoFrame"),
+            vec![
+                w3cos_core::binary::typed_array_value(vec![
+                    Value::Number(40.0),
+                    Value::Number(50.0),
+                    Value::Number(60.0),
+                    Value::Number(255.0),
+                ]),
+                Value::object(HashMap::from([
+                    ("codedHeight".into(), Value::Number(1.0)),
+                    ("codedWidth".into(), Value::Number(1.0)),
+                    ("format".into(), Value::string("RGBA")),
+                    ("timestamp".into(), Value::Number(0.0)),
+                ])),
+            ],
+        );
+        ctx.call_method(
+            "drawImage",
+            vec![frame.clone(), Value::Number(5.0), Value::Number(0.0)],
+        );
+        assert_eq!(canvas_rgba(&ctx, 5.0, 0.0), vec![40, 50, 60, 255]);
+        assert!(
+            !take_draw_image_source_warning(),
+            "decoded image/video sources must paint without the unsupported-source warning"
+        );
+        frame.call_method("close", vec![]);
+
+        ctx.set_property("fillStyle", Value::string("#00ff00"));
+        ctx.call_method(
+            "fillRect",
+            vec![
+                Value::Number(6.0),
+                Value::Number(0.0),
+                Value::Number(2.0),
+                Value::Number(1.0),
+            ],
+        );
+        let missing = doc.call_method("createElement", vec![Value::string("img")]);
+        ctx.call_method(
+            "drawImage",
+            vec![missing, Value::Number(6.0), Value::Number(0.0)],
+        );
+        assert_eq!(canvas_rgba(&ctx, 6.0, 0.0), vec![0, 255, 0, 255]);
+        assert!(
+            take_draw_image_source_warning(),
+            "undecoded image sources must warn and leave pixels unchanged"
+        );
+
+        let empty_video = doc.call_method("createElement", vec![Value::string("video")]);
+        ctx.call_method(
+            "drawImage",
+            vec![empty_video, Value::Number(7.0), Value::Number(0.0)],
+        );
+        assert_eq!(canvas_rgba(&ctx, 7.0, 0.0), vec![0, 255, 0, 255]);
+        ctx.call_method(
+            "drawImage",
+            vec![frame, Value::Number(7.0), Value::Number(0.0)],
+        );
+        assert_eq!(canvas_rgba(&ctx, 7.0, 0.0), vec![0, 255, 0, 255]);
+        crate::image_loader::clear_cache();
     }
 
     #[test]
