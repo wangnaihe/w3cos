@@ -6840,6 +6840,16 @@ impl Document {
         self.with_computed_style_shared_for(id, std::sync::Arc::clone)
     }
 
+    /// Epoch used by CSSOM computed-style caches. Any cascade, stylesheet, or
+    /// inline-style write moves one of these clocks.
+    pub fn computed_style_query_epoch(&self) -> (u64, u64, u64) {
+        (
+            self.style_revision_clock,
+            stylesheet::generation(),
+            self.style_write_epoch,
+        )
+    }
+
     /// The flow-relevant fields of [`Self::computed_style_for`], read in
     /// place from the per-epoch memo (no `Style` copy).
     pub(crate) fn computed_flow_style(&self, id: NodeId) -> FlowStyle {

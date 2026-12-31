@@ -667,17 +667,21 @@ pub fn get_element_by_id(id: &str) -> Option<u32> {
     with_document(|doc| doc.get_element_by_id(id).map(|el| el.id.as_u32()))
 }
 
+pub fn computed_style_query_epoch() -> (u64, u64, u64) {
+    with_document(|doc| doc.computed_style_query_epoch())
+}
+
 pub fn computed_style_property(node: u32, property: &str) -> String {
     with_document(|doc| {
-        let element = w3cos_dom::Element::new(NodeId::from_u32(node));
-        element.get_computed_style(doc).get_property(property)
+        let style = doc.computed_style_shared_for(NodeId::from_u32(node));
+        w3cos_dom::css_style::get_property_from_style(&style, property)
     })
 }
 
 pub fn computed_pseudo_style_property(node: u32, pseudo: &str, property: &str) -> String {
     with_document(|doc| {
         let style = doc.computed_pseudo_style_for(NodeId::from_u32(node), pseudo);
-        w3cos_dom::css_style::CSSStyleDeclaration::from_style(style).get_property(property)
+        w3cos_dom::css_style::get_property_from_style(&style, property)
     })
 }
 

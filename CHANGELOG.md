@@ -64,6 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ISO build instructions in README
 
 ### Changed
+- Computed-style property reads serialize from the shared cached `Style` instead of cloning it into a declaration, reuse serialized values while the style epoch is unchanged, skip idle motion/transition scans, parse computed `#rrggbb` colors without the allocating CSS color parser, and read `getComputedStyle` declarations without cloning the proxy target.
 - AOT string-scan entries keep numeric companion parameters unboxed, unboxed `>>>` uses `ToUint32`, integral `%` skips `fmod` on the common range, and ASCII `charCodeAt` reuses the cached UTF-16 length so computed-style string reads and scanners do less work per character.
 - `w3cos-runtime` no longer treats `tungstenite` as feature-gated; it is now a base dependency shared between the WebSocket client and the DevTools server.
 - `w3cos-ai-bridge::server::start` retained for backwards compatibility; new `start_with_provider(port, Arc<dyn ScreenshotProvider>)` lets hosts plug in custom screenshot capture (the runtime supplies a `FrameCacheScreenshot` provider automatically when the `ai-bridge` feature is enabled).
