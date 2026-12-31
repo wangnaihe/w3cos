@@ -117,8 +117,10 @@ impl PaintNode {
     /// UA paint children are appended after all DOM/layout source nodes.
     pub(crate) fn is_paint_only(&self) -> bool {
         self.style.custom_properties().as_ref().is_some_and(|p| {
-            const KEY: &str = "--w3cos-internal-media-controls-layer";
-            p.may_contain(KEY) && p.contains_key(KEY)
+            const MEDIA: &str = "--w3cos-internal-media-controls-layer";
+            const HIGHLIGHT: &str = crate::highlight_web::LAYER_PROPERTY;
+            (p.may_contain(MEDIA) && p.contains_key(MEDIA))
+                || (p.may_contain(HIGHLIGHT) && p.contains_key(HIGHLIGHT))
         })
     }
 
@@ -5928,6 +5930,7 @@ impl PaintArtifact {
                     |(nodes, rects)| media_controls::append(nodes, rects),
                     "media-controls",
                 );
+                crate::highlight_web::append_paint_nodes(&mut both.0, &mut both.1);
                 (nodes, rect_by_index) = both;
             }
             let ordinal_scan = range_aligned

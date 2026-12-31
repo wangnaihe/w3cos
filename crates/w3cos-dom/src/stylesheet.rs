@@ -918,16 +918,58 @@ fn strip_trailing_pseudo_element_classes(lower: &str) -> (&str, &str) {
     (lower, "")
 }
 
+fn strip_terminal_highlight_pseudo(selector: &str, base: &str) -> Option<(String, String)> {
+    let close = base.rfind(')')?;
+    if close + 1 != base.len() {
+        return None;
+    }
+    let open = base.rfind("::highlight(").or_else(|| {
+        base.rfind(":highlight(")
+            .filter(|&index| index == 0 || !base[..index].ends_with(':'))
+    })?;
+    let prefix_len = if base[open..].starts_with("::") {
+        12
+    } else {
+        11
+    };
+    let name = selector.get(open + prefix_len..selector.len() - (base.len() - close))?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let subject = &selector[..selector.len() - (base.len() - open)];
+    let implicit_subject = subject.chars().last().is_some_and(|character| {
+        character.is_ascii_whitespace() || matches!(character, '>' | '+' | '~')
+    });
+    Some((
+        if subject.trim().is_empty() {
+            "*".to_string()
+        } else if implicit_subject {
+            format!("{subject}*")
+        } else {
+            subject.to_string()
+        },
+        format!("::highlight({name})"),
+    ))
+}
+
 fn strip_terminal_pseudo_element(selector: &str) -> (String, Option<String>) {
     let selector = selector.trim_end();
     let lower = selector.to_ascii_lowercase();
     let (base, classes) = strip_trailing_pseudo_element_classes(&lower);
+    if classes.is_empty()
+        && let Some(stripped) = strip_terminal_highlight_pseudo(selector, base)
+    {
+        return (stripped.0, Some(stripped.1));
+    }
     // Longer authored forms first so ::column::scroll-marker wins over
     // ::scroll-marker or ::column.
     for (authored, canonical) in [
         ("::column::scroll-marker", "::column::scroll-marker"),
         ("::scroll-marker-group", "::scroll-marker-group"),
         ("::scroll-marker", "::scroll-marker"),
+        ("::target-text", "::target-text"),
+        (":target-text", "::target-text"),
         ("::column", "::column"),
         ("::first-letter", "::first-letter"),
         ("::first-line", "::first-line"),
@@ -3829,6 +3871,41 @@ mod tests {
         assert_eq!(
             pseudo.as_deref(),
             Some("::column::scroll-marker:target-current")
+        );
+    }
+
+    #[test]
+    fn highlight_and_target_text_pseudos_are_stripped_from_the_subject() {
+        let (subject, pseudo) = strip_terminal_pseudo_element("::highlight(search-result)");
+        assert_eq!(subject, "*");
+        assert_eq!(pseudo.as_deref(), Some("::highlight(search-result)"));
+        let (subject, pseudo) = strip_terminal_pseudo_element("p::highlight(Search-Result)");
+        assert_eq!(subject, "p");
+        assert_eq!(pseudo.as_deref(), Some("::highlight(Search-Result)"));
+        let (subject, pseudo) = strip_terminal_pseudo_element("::target-text");
+        assert_eq!(subject, "*");
+        assert_eq!(pseudo.as_deref(), Some("::target-text"));
+        let (subject, pseudo) = strip_terminal_pseudo_element("span:target-text");
+        assert_eq!(subject, "span");
+        assert_eq!(pseudo.as_deref(), Some("::target-text"));
+        setup();
+        register_rule("::highlight(search-result)", &[("background-color", "red")]);
+        register_rule("::target-text", &[("background-color", "yellow")]);
+        let mut document = Document::new();
+        let paragraph = document.create_element("p");
+        document.body().append_child(&mut document, paragraph);
+        assert_eq!(
+            matching_pseudo_declarations_for_node(
+                &document,
+                paragraph.id,
+                "::highlight(search-result)"
+            )[0]
+            .1,
+            "red"
+        );
+        assert_eq!(
+            matching_pseudo_declarations_for_node(&document, paragraph.id, "::target-text")[0].1,
+            "yellow"
         );
     }
 

@@ -2,8 +2,9 @@
 //!
 //! Parses WICG text directives from the existing Location/URL hash, matches
 //! them against visible document text, scrolls the first hit into view, and
-//! registers the ranges on `CSS.highlights` as `target-text`. Malformed
-//! directives and misses keep an explicit warning and never invent a match.
+//! registers the ranges on `CSS.highlights` as `target-text` so compositor
+//! `::target-text` painting can draw them. Malformed directives and misses
+//! keep an explicit warning and never invent a match.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
