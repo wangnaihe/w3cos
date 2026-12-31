@@ -687,6 +687,7 @@ impl FontRegistry {
     /// With font scopes on (the default) it is the calling document's: it moves for
     /// faces every document sees and for this document's own, not for
     /// another document's web fonts.
+    #[inline]
     pub fn revision(&self) -> u64 {
         let global = self.revision.load(Ordering::Acquire);
         if !font_scopes_enabled() {
