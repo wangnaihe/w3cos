@@ -544,6 +544,14 @@ precede ecosystem breadth or migration tooling.
   rejection for unknown permission names, and EventTarget-compatible status
   objects. Live operating-system policy change delivery remains pending with
   a warning.
+- [x] Deliver live desktop Permissions policy through `host-permissions`
+  (Linux GeoClue `geoclue.conf` and XDG PermissionStore, macOS
+  `AVAuthorizationStatus` / `CLAuthorizationStatus`, Windows `AppCapability`
+  / toast `NotificationSetting`). `PermissionStatus` updates and fires
+  `change` when the host state for a queried name actually changes. A missing
+  source keeps the conservative snapshot and warning. Never report `granted`
+  unless the host said so. Unit tests stay on host injection and fixtures
+  unless `W3COS_PERMISSIONS_DEVICE_TESTS=1`.
 - [x] Add standard illegal manager identities for `Permissions`,
   `MediaDevices`, `Bluetooth`, and `Scheduler`, including EventTarget
   inheritance where specified and warning-only capture-handle configuration.

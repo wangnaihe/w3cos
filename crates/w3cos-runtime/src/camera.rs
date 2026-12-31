@@ -485,6 +485,17 @@ pub fn set_platform_authorization(auth: Option<PlatformAuth>) {
         PlatformAuth::NotDetermined => AuthOverride::NotDetermined,
     });
     AUTH.with(|slot| slot.set(mapped));
+    crate::permissions_web::host_decision_changed("camera");
+}
+
+/// Host-injected platform camera authorization, if one is installed.
+pub fn platform_authorization() -> Option<PlatformAuth> {
+    AUTH.with(std::cell::Cell::get).map(|auth| match auth {
+        AuthOverride::Authorized => PlatformAuth::Authorized,
+        AuthOverride::Denied => PlatformAuth::Denied,
+        AuthOverride::Restricted => PlatformAuth::Restricted,
+        AuthOverride::NotDetermined => PlatformAuth::NotDetermined,
+    })
 }
 
 /// Appends an RGBA frame for a mock camera. Frames pushed before the device
@@ -524,6 +535,7 @@ pub fn reset_overrides() {
     FRAME.with(|slot| *slot.borrow_mut() = None);
     PENDING.with(|pending| pending.borrow_mut().clear());
     AUTH.with(|slot| slot.set(None));
+    crate::permissions_web::host_decision_changed("camera");
 }
 
 pub fn reset_tracks() {
