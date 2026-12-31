@@ -228,7 +228,11 @@ mod rect_fast {
         let src = source_color(color);
         let opaque = color.a == 255;
         let stride = pixmap.width() as usize;
-        let mask_data = clip_mask.map(|m| m.data());
+        let mask_data = if super::DAMAGE_CLIP_BOUNDS.with(|r| r.get()).is_some() {
+            None
+        } else {
+            clip_mask.map(|m| m.data())
+        };
         let data = pixmap.data_mut();
 
         if use_path {
@@ -236,13 +240,19 @@ mod rect_fast {
             if sr <= sl || sb <= st {
                 return true;
             }
-            let x0 = (sl >> 2).max(0);
-            let x1 = ((sr + 3) >> 2).min(w);
+            let mut x0 = (sl >> 2).max(0);
+            let mut x1 = ((sr + 3) >> 2).min(w);
             let mut y0 = (st >> 2).max(0);
             let mut y1 = ((sb + 3) >> 2).min(h);
             if let Some((band_top, band_bottom)) = super::STREAM_DAMAGE_ROWS.with(|r| r.get()) {
                 y0 = y0.max(band_top);
                 y1 = y1.min(band_bottom);
+            }
+            if let Some((dx0, dy0, dx1, dy1)) = super::DAMAGE_CLIP_BOUNDS.with(|r| r.get()) {
+                x0 = x0.max(dx0);
+                x1 = x1.min(dx1);
+                y0 = y0.max(dy0);
+                y1 = y1.min(dy1);
             }
             if x1 <= x0 || y1 <= y0 {
                 return true;
@@ -322,13 +332,17 @@ mod rect_fast {
         let one_col = (l >> 8) == ((r - 1) >> 8);
         let xl = l >> 8;
         let xr = r >> 8;
-        let x0 = xl.max(0);
-        let x1 = (if one_col {
+        let mut x0 = xl.max(0);
+        let mut x1 = (if one_col {
             xl + 1
         } else {
             xr + i32::from(r & 0xFF != 0)
         })
         .min(w);
+        if let Some((dx0, _, dx1, _)) = super::DAMAGE_CLIP_BOUNDS.with(|r| r.get()) {
+            x0 = x0.max(dx0);
+            x1 = x1.min(dx1);
+        }
         if x1 <= x0 {
             return true;
         }
@@ -370,6 +384,10 @@ mod rect_fast {
         if let Some((band_top, band_bottom)) = super::STREAM_DAMAGE_ROWS.with(|r| r.get()) {
             y_start = y_start.max(band_top);
             y_end = y_end.min(band_bottom);
+        }
+        if let Some((_, dy0, _, dy1)) = super::DAMAGE_CLIP_BOUNDS.with(|r| r.get()) {
+            y_start = y_start.max(dy0);
+            y_end = y_end.min(dy1);
         }
         for y in y_start..y_end {
             let (row_alpha, middle) = if single_row {
@@ -620,6 +638,9 @@ thread_local! {
     /// Rows being repainted by render_stream_damage; None for normal paints.
     static STREAM_DAMAGE_ROWS: std::cell::Cell<Option<(i32, i32)>> =
         const { std::cell::Cell::new(None) };
+    /// Pixel bounds (x0, y0, x1, y1) being repainted by render_headless_scroll_shift.
+    static DAMAGE_CLIP_BOUNDS: std::cell::Cell<Option<(i32, i32, i32, i32)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Shift one scroll container and repaint a band with the original clip masks.
@@ -673,6 +694,244 @@ pub(crate) fn render_stream_damage(
         );
     }
     pixmap.data_mut()[range.clone()].copy_from_slice(&scratch.data()[range]);
+}
+
+/// fontdue glyph origins are rounded with Rust's round(), which rounds halves
+/// away from zero. Shifting the previous raster by an integer delta_y moves a
+/// glyph to round(v) - delta_y, while repainting it at the new scroll offset
+/// puts it at round(v - delta_y). The two differ by one pixel when the
+/// unrounded origin v is exactly k + 0.5 and the shift carries it across zero
+/// (for example round(-8.5) == -9, but round(111.5) - 120 == -8). Noto Sans at
+/// 14px hits this for rows whose baseline lands on .5; PingFang SC does not,
+/// which is why the pixel-equality test only failed on Linux.
+fn glyph_rounding_shift_unstable(cursor_y: f32, metrics: &fontdue::Metrics, delta_y: f32) -> bool {
+    if metrics.width == 0 || metrics.height == 0 {
+        return false;
+    }
+    let v = cursor_y - metrics.height as f32 - metrics.ymin as f32;
+    (v.round() - delta_y) != (v - delta_y).round()
+}
+
+fn text_line_rounding_shift_unstable(
+    y: f32,
+    text: &str,
+    font_size: f32,
+    font: &fontdue::Font,
+    style: &Style,
+    delta_y: f32,
+) -> bool {
+    let cursor_y = y + font_size;
+    let registry = crate::font_face::FontRegistry::global();
+    let render_text = text_layout::font_render_text_for_style(text, style);
+    render_text.chars().any(|ch| {
+        let registered = registry
+            .resolve_style_for_character(style, ch)
+            .and_then(|font| font.parsed());
+        let system = if registered
+            .as_ref()
+            .is_some_and(|font| font.chars().contains_key(&ch))
+            || font.chars().contains_key(&ch)
+        {
+            None
+        } else {
+            crate::font_face::parsed_fallback(ch)
+        };
+        let glyph_font = registered.as_deref().or(system.as_deref()).unwrap_or(font);
+        let metrics = glyph_font.metrics(ch, font_size);
+        glyph_rounding_shift_unstable(cursor_y, &metrics, delta_y)
+    })
+}
+
+/// Mirrors the vertical placement of draw_text_in_rect.
+fn text_node_rounding_shift_unstable(
+    rect: LayoutRect,
+    text: &str,
+    style: &Style,
+    font: &fontdue::Font,
+    delta_y: f32,
+) -> bool {
+    let content = text_paint_box(rect, style);
+    let continuation_content = text_layout::inline_text_continuation_box(content, style);
+    let indent = style.resolved_text_indent(content.width, 0.0, 0.0);
+    let first_line_content = LayoutRect {
+        width: (content.width - indent).max(1.0),
+        ..content
+    };
+    let line_h = style.font_size * style.line_height;
+    let registry = crate::font_face::FontRegistry::global();
+    let layout = text_layout::retained_text_paint_layout_with_first_line_in(
+        text,
+        continuation_content.width,
+        first_line_content.width,
+        style.font_size,
+        style.white_space(),
+        crate::line_break::BreakMode::of(style),
+        registry.cascade_cache_key(style, text) ^ 0x4350_5554_4558_5401,
+        |character| registry.style_char_advance(style, character, style.font_size, font),
+        |line| registry.measure_style_ink_bounds(style, line, style.font_size, font),
+    );
+    let lines = &layout.lines;
+    if lines.len() == 1 {
+        let y = if style.display == w3cos_std::style::Display::Inline && font_is_ahem(style) {
+            first_line_content.y
+        } else {
+            let ink = registry.measure_style_ink_bounds(style, &lines[0], style.font_size, font);
+            if ink.width <= 0.0 && ink.height <= 0.0 {
+                first_line_content.y
+            } else {
+                first_line_content.y + (first_line_content.height - ink.height) * 0.5 - ink.top
+            }
+        };
+        return text_line_rounding_shift_unstable(
+            y,
+            &lines[0],
+            style.font_size,
+            font,
+            style,
+            delta_y,
+        );
+    }
+    let block_h = lines.len() as f32 * line_h;
+    let block_top = content.y + (content.height - block_h).max(0.0) * 0.5;
+    lines.iter().enumerate().any(|(i, line)| {
+        let y = block_top + i as f32 * line_h;
+        text_line_rounding_shift_unstable(y, line, style.font_size, font, style, delta_y)
+    })
+}
+
+/// Returns true when repainting the scrolled content at its new offset would
+/// rasterize some glyph one pixel away from where the integer pixel shift puts
+/// it, so the shift path must fall back to a full raster for this frame.
+pub(crate) fn scroll_shift_glyph_rounding_unstable(
+    nodes: &[(usize, LayoutRect, &ComponentKind, &Style)],
+    font: &fontdue::Font,
+    scroll_info: &[Option<(f32, f32, LayoutRect)>],
+    scroll_ancestor: &[Option<usize>],
+    scroll_idx: usize,
+    delta_y: f32,
+) -> bool {
+    for &(idx, rect, kind, style) in nodes {
+        if idx != scroll_idx && !is_within_scroll_container(idx, scroll_idx, scroll_ancestor) {
+            continue;
+        }
+        let offset_rect = match scroll_info.get(idx) {
+            Some(Some((sx, sy, _))) => LayoutRect {
+                x: rect.x - sx,
+                y: rect.y - sy,
+                ..rect
+            },
+            _ => rect,
+        };
+        if !style.text_shadows().is_empty()
+            && matches!(
+                kind,
+                ComponentKind::Text { .. } | ComponentKind::Button { .. }
+            )
+        {
+            // Shadow stamps are offset and blurred copies of the same glyph
+            // origins; do not try to predict them.
+            return true;
+        }
+        let unstable = match kind {
+            ComponentKind::Text { content } => {
+                text_node_rounding_shift_unstable(offset_rect, content, style, font, delta_y)
+            }
+            ComponentKind::Button { label } => {
+                let ink = crate::font_face::FontRegistry::global().measure_style_ink_bounds(
+                    style,
+                    label,
+                    style.font_size,
+                    font,
+                );
+                let box_rect = text_paint_box(offset_rect, style);
+                let y = if ink.width <= 0.0 && ink.height <= 0.0 {
+                    box_rect.y
+                } else {
+                    box_rect.y + (box_rect.height - ink.height) * 0.5 - ink.top
+                };
+                text_line_rounding_shift_unstable(y, label, style.font_size, font, style, delta_y)
+            }
+            ComponentKind::Image { src } => {
+                crate::image_loader::get_or_load(src).is_none() && {
+                    let label = format!("[Image: {}]", src);
+                    text_line_rounding_shift_unstable(
+                        offset_rect.y + 8.0,
+                        &label,
+                        style.font_size,
+                        font,
+                        style,
+                        delta_y,
+                    )
+                }
+            }
+            _ => false,
+        };
+        if unstable {
+            return true;
+        }
+    }
+    false
+}
+
+/// Shift pixels inside clip_rect by delta_y and repaint only the newly
+/// exposed strip (including page_bg and any ancestors behind the scroller),
+/// leaving pixels outside clip_rect untouched.
+/// Returns the integer pixel bounds (x0, y0, x1, y1) of the modified scroller
+/// region, or None if the shift could not be performed.
+pub(crate) fn render_headless_scroll_shift(
+    pixmap: &mut Pixmap,
+    nodes: &[(usize, LayoutRect, &ComponentKind, &Style)],
+    font: &fontdue::Font,
+    scroll_info: &[Option<(f32, f32, LayoutRect)>],
+    clip_rect: LayoutRect,
+    delta_y: f32,
+    clip_masks: &mut ClipMaskCache,
+) -> Option<(usize, usize, usize, usize)> {
+    let strip = exposed_scroll_strip(clip_rect, delta_y)?;
+    let width = pixmap.width() as i32;
+    let height = pixmap.height() as i32;
+    let x0 = (clip_rect.x.floor() as i32).clamp(0, width) as usize;
+    let x1 = ((clip_rect.x + clip_rect.width).ceil() as i32).clamp(0, width) as usize;
+    let y0 = (clip_rect.y.floor() as i32).clamp(0, height) as usize;
+    let y1 = ((clip_rect.y + clip_rect.height).ceil() as i32).clamp(0, height) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    shift_scroll_raster(pixmap, clip_rect, delta_y)?;
+    let sx0 = (strip.x.floor() as i32).clamp(0, width) as usize;
+    let sx1 = ((strip.x + strip.width).ceil() as i32).clamp(0, width) as usize;
+    let sy0 = (strip.y.floor() as i32).clamp(0, height) as usize;
+    let sy1 = ((strip.y + strip.height).ceil() as i32).clamp(0, height) as usize;
+    let stride = pixmap.width() as usize * 4;
+    let bg = [11u8, 18, 32, 255];
+    let data = pixmap.data_mut();
+    for y in sy0..sy1 {
+        let row = &mut data[y * stride + sx0 * 4..y * stride + sx1 * 4];
+        for px in row.chunks_exact_mut(4) {
+            px.copy_from_slice(&bg);
+        }
+    }
+    struct ResetDamageBounds;
+    impl Drop for ResetDamageBounds {
+        fn drop(&mut self) {
+            DAMAGE_CLIP_BOUNDS.with(|b| b.set(None));
+        }
+    }
+    DAMAGE_CLIP_BOUNDS.with(|b| b.set(Some((sx0 as i32, sy0 as i32, sx1 as i32, sy1 as i32))));
+    let _reset = ResetDamageBounds;
+    paint_nodes(
+        pixmap,
+        nodes,
+        font,
+        scroll_info,
+        &HashMap::new(),
+        None,
+        None,
+        None,
+        Some(strip),
+        clip_masks,
+    );
+    Some((x0, y0, x1, y1))
 }
 
 /// Chromium-style scroll damage: move the retained raster and repaint only the
@@ -1026,7 +1285,7 @@ fn scroll_raster_copy_safe(style: &Style) -> bool {
         && (style.transform().scale_y - 1.0).abs() <= 0.001
 }
 
-fn exposed_scroll_strip(rect: LayoutRect, delta_y: f32) -> Option<LayoutRect> {
+pub(crate) fn exposed_scroll_strip(rect: LayoutRect, delta_y: f32) -> Option<LayoutRect> {
     let dy = delta_y.round();
     if dy == 0.0 || dy.abs() >= rect.height.floor() {
         return None;
@@ -1124,7 +1383,7 @@ fn union_rect(a: LayoutRect, b: LayoutRect) -> LayoutRect {
     }
 }
 
-fn rects_intersect(a: LayoutRect, b: LayoutRect) -> bool {
+pub(crate) fn rects_intersect(a: LayoutRect, b: LayoutRect) -> bool {
     intersect_rect(a, b).is_some()
 }
 
@@ -1138,12 +1397,12 @@ fn expand_rect(rect: LayoutRect, amount: f32) -> LayoutRect {
 }
 
 /// Transform, filter, and backdrop blur can paint outside the border box.
-fn paint_escapes_clip(style: &Style) -> bool {
+pub(crate) fn paint_escapes_clip(style: &Style) -> bool {
     !style.transform().is_identity() || style.filter().is_some() || style.backdrop_blur().is_some()
 }
 
 /// Bounds that can change pixels, including shadows and overflowing text.
-fn paint_influence_bounds(rect: LayoutRect, style: &Style) -> LayoutRect {
+pub(crate) fn paint_influence_bounds(rect: LayoutRect, style: &Style) -> LayoutRect {
     let mut bounds = chrome_bounds(rect, style);
     let mut pad = style.outline_width().max(0.0);
     for shadow in style.text_shadows() {
@@ -1224,7 +1483,10 @@ fn paint_nodes(
             continue;
         }
         let effective_clip = match (clip, damage_rect) {
-            (Some(clip), Some(damage)) => intersect_rect(clip, damage),
+            (Some(clip), Some(damage)) => match intersect_rect(clip, damage) {
+                Some(rect) => Some(rect),
+                None => continue,
+            },
             (Some(clip), None) => Some(clip),
             (None, Some(damage)) => Some(damage),
             (None, None) => None,
