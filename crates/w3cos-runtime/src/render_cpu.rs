@@ -696,6 +696,183 @@ pub(crate) fn render_stream_damage(
     pixmap.data_mut()[range.clone()].copy_from_slice(&scratch.data()[range]);
 }
 
+/// fontdue glyph origins are rounded with Rust's round(), which rounds halves
+/// away from zero. Shifting the previous raster by an integer delta_y moves a
+/// glyph to round(v) - delta_y, while repainting it at the new scroll offset
+/// puts it at round(v - delta_y). The two differ by one pixel when the
+/// unrounded origin v is exactly k + 0.5 and the shift carries it across zero
+/// (for example round(-8.5) == -9, but round(111.5) - 120 == -8). Noto Sans at
+/// 14px hits this for rows whose baseline lands on .5; PingFang SC does not,
+/// which is why the pixel-equality test only failed on Linux.
+fn glyph_rounding_shift_unstable(cursor_y: f32, metrics: &fontdue::Metrics, delta_y: f32) -> bool {
+    if metrics.width == 0 || metrics.height == 0 {
+        return false;
+    }
+    let v = cursor_y - metrics.height as f32 - metrics.ymin as f32;
+    (v.round() - delta_y) != (v - delta_y).round()
+}
+
+fn text_line_rounding_shift_unstable(
+    y: f32,
+    text: &str,
+    font_size: f32,
+    font: &fontdue::Font,
+    style: &Style,
+    delta_y: f32,
+) -> bool {
+    let cursor_y = y + font_size;
+    let registry = crate::font_face::FontRegistry::global();
+    let render_text = text_layout::font_render_text_for_style(text, style);
+    render_text.chars().any(|ch| {
+        let registered = registry
+            .resolve_style_for_character(style, ch)
+            .and_then(|font| font.parsed());
+        let system = if registered
+            .as_ref()
+            .is_some_and(|font| font.chars().contains_key(&ch))
+            || font.chars().contains_key(&ch)
+        {
+            None
+        } else {
+            crate::font_face::parsed_fallback(ch)
+        };
+        let glyph_font = registered.as_deref().or(system.as_deref()).unwrap_or(font);
+        let metrics = glyph_font.metrics(ch, font_size);
+        glyph_rounding_shift_unstable(cursor_y, &metrics, delta_y)
+    })
+}
+
+/// Mirrors the vertical placement of draw_text_in_rect.
+fn text_node_rounding_shift_unstable(
+    rect: LayoutRect,
+    text: &str,
+    style: &Style,
+    font: &fontdue::Font,
+    delta_y: f32,
+) -> bool {
+    let content = text_paint_box(rect, style);
+    let continuation_content = text_layout::inline_text_continuation_box(content, style);
+    let indent = style.resolved_text_indent(content.width, 0.0, 0.0);
+    let first_line_content = LayoutRect {
+        width: (content.width - indent).max(1.0),
+        ..content
+    };
+    let line_h = style.font_size * style.line_height;
+    let registry = crate::font_face::FontRegistry::global();
+    let layout = text_layout::retained_text_paint_layout_with_first_line_in(
+        text,
+        continuation_content.width,
+        first_line_content.width,
+        style.font_size,
+        style.white_space(),
+        crate::line_break::BreakMode::of(style),
+        registry.cascade_cache_key(style, text) ^ 0x4350_5554_4558_5401,
+        |character| registry.style_char_advance(style, character, style.font_size, font),
+        |line| registry.measure_style_ink_bounds(style, line, style.font_size, font),
+    );
+    let lines = &layout.lines;
+    if lines.len() == 1 {
+        let y = if style.display == w3cos_std::style::Display::Inline && font_is_ahem(style) {
+            first_line_content.y
+        } else {
+            let ink = registry.measure_style_ink_bounds(style, &lines[0], style.font_size, font);
+            if ink.width <= 0.0 && ink.height <= 0.0 {
+                first_line_content.y
+            } else {
+                first_line_content.y + (first_line_content.height - ink.height) * 0.5 - ink.top
+            }
+        };
+        return text_line_rounding_shift_unstable(
+            y,
+            &lines[0],
+            style.font_size,
+            font,
+            style,
+            delta_y,
+        );
+    }
+    let block_h = lines.len() as f32 * line_h;
+    let block_top = content.y + (content.height - block_h).max(0.0) * 0.5;
+    lines.iter().enumerate().any(|(i, line)| {
+        let y = block_top + i as f32 * line_h;
+        text_line_rounding_shift_unstable(y, line, style.font_size, font, style, delta_y)
+    })
+}
+
+/// Returns true when repainting the scrolled content at its new offset would
+/// rasterize some glyph one pixel away from where the integer pixel shift puts
+/// it, so the shift path must fall back to a full raster for this frame.
+pub(crate) fn scroll_shift_glyph_rounding_unstable(
+    nodes: &[(usize, LayoutRect, &ComponentKind, &Style)],
+    font: &fontdue::Font,
+    scroll_info: &[Option<(f32, f32, LayoutRect)>],
+    scroll_ancestor: &[Option<usize>],
+    scroll_idx: usize,
+    delta_y: f32,
+) -> bool {
+    for &(idx, rect, kind, style) in nodes {
+        if idx != scroll_idx && !is_within_scroll_container(idx, scroll_idx, scroll_ancestor) {
+            continue;
+        }
+        let offset_rect = match scroll_info.get(idx) {
+            Some(Some((sx, sy, _))) => LayoutRect {
+                x: rect.x - sx,
+                y: rect.y - sy,
+                ..rect
+            },
+            _ => rect,
+        };
+        if !style.text_shadows().is_empty()
+            && matches!(
+                kind,
+                ComponentKind::Text { .. } | ComponentKind::Button { .. }
+            )
+        {
+            // Shadow stamps are offset and blurred copies of the same glyph
+            // origins; do not try to predict them.
+            return true;
+        }
+        let unstable = match kind {
+            ComponentKind::Text { content } => {
+                text_node_rounding_shift_unstable(offset_rect, content, style, font, delta_y)
+            }
+            ComponentKind::Button { label } => {
+                let ink = crate::font_face::FontRegistry::global().measure_style_ink_bounds(
+                    style,
+                    label,
+                    style.font_size,
+                    font,
+                );
+                let box_rect = text_paint_box(offset_rect, style);
+                let y = if ink.width <= 0.0 && ink.height <= 0.0 {
+                    box_rect.y
+                } else {
+                    box_rect.y + (box_rect.height - ink.height) * 0.5 - ink.top
+                };
+                text_line_rounding_shift_unstable(y, label, style.font_size, font, style, delta_y)
+            }
+            ComponentKind::Image { src } => {
+                crate::image_loader::get_or_load(src).is_none() && {
+                    let label = format!("[Image: {}]", src);
+                    text_line_rounding_shift_unstable(
+                        offset_rect.y + 8.0,
+                        &label,
+                        style.font_size,
+                        font,
+                        style,
+                        delta_y,
+                    )
+                }
+            }
+            _ => false,
+        };
+        if unstable {
+            return true;
+        }
+    }
+    false
+}
+
 /// Shift pixels inside clip_rect by delta_y and repaint only the newly
 /// exposed strip (including page_bg and any ancestors behind the scroller),
 /// leaving pixels outside clip_rect untouched.

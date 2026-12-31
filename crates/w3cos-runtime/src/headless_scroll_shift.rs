@@ -19,7 +19,7 @@ use w3cos_std::style::{Position, Style};
 use crate::layout::{self, LayoutRect};
 use crate::paint_artifact::PaintArtifact;
 use crate::render_cpu::{
-    ClipMaskCache, exposed_scroll_strip, paint_escapes_clip, paint_influence_bounds,
+    self, ClipMaskCache, exposed_scroll_strip, paint_escapes_clip, paint_influence_bounds,
     rects_intersect, render_frame, render_headless_scroll_shift,
 };
 
@@ -587,7 +587,7 @@ pub(super) fn try_render(
         Ok((scroll_idx, delta_y, valid_clip))
     });
 
-    let (_scroll_idx, delta_y, clip_rect) = match candidate {
+    let (scroll_idx, delta_y, clip_rect) = match candidate {
         Ok(c) => c,
         Err(reason) => {
             if run_mode == 2 {
@@ -607,6 +607,29 @@ pub(super) fn try_render(
             .is_some_and(|p| p.width() == width && p.height() == height)
     });
     if !has_valid_pixmap {
+        SHIFT_STATS.with(|s| {
+            let (hits, fallbacks) = s.get();
+            s.set((hits, fallbacks + 1));
+        });
+        return Ok(None);
+    }
+
+    // Glyph origins are round()ed with halves away from zero, so an integer
+    // pixel shift and a repaint at the new offset can disagree by one pixel
+    // when a glyph origin of k + 0.5 is carried across zero. Repaint fully.
+    if render_cpu::scroll_shift_glyph_rounding_unstable(
+        nodes,
+        layout::layout_font(),
+        scroll_info,
+        &layout_results.scroll_ancestor,
+        scroll_idx,
+        delta_y,
+    ) {
+        if run_mode == 2 {
+            eprintln!(
+                "[headless-scroll-shift-verify] fallback reason=glyph rounding not shift-invariant"
+            );
+        }
         SHIFT_STATS.with(|s| {
             let (hits, fallbacks) = s.get();
             s.set((hits, fallbacks + 1));
@@ -834,8 +857,46 @@ mod tests {
             &mut shift_clips,
         );
 
-        for &(new_sy, dy) in &[(120.0f32, 120.0f32), (240.0, 120.0), (120.0, -120.0)] {
+        // Rows are descendants of the scroller (index 1).
+        let mut scroll_ancestor = vec![None; kinds.len()];
+        for slot in scroll_ancestor.iter_mut().skip(2) {
+            *slot = Some(1);
+        }
+        let mut shifted_steps = 0;
+
+        for &(new_sy, dy) in &[
+            (120.0f32, 120.0f32),
+            (240.0, 120.0),
+            (120.0, -120.0),
+            (146.0, 26.0),
+            (120.0, -26.0),
+            (124.0, 4.0),
+            (120.0, -4.0),
+            (121.0, 1.0),
+        ] {
             let si = make_scroll_info(new_sy);
+            if render_cpu::scroll_shift_glyph_rounding_unstable(
+                &nodes,
+                font,
+                &si,
+                &scroll_ancestor,
+                1,
+                dy,
+            ) {
+                // try_render falls back to a full raster on this frame because
+                // glyph rounding is not shift-invariant here.
+                render_frame(
+                    &mut shifted,
+                    &nodes,
+                    font,
+                    &si,
+                    &HashMap::new(),
+                    None,
+                    &mut shift_clips,
+                );
+                continue;
+            }
+            shifted_steps += 1;
             let region = render_headless_scroll_shift(
                 &mut shifted,
                 &nodes,
@@ -868,6 +929,8 @@ mod tests {
                 "shifted raster must match full render_frame at scrollTop={new_sy} (dy={dy})"
             );
         }
+        // Frames the shift path handles must still be exercised.
+        assert!(shifted_steps > 0, "no step took the shift path");
     }
 
     #[test]
