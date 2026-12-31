@@ -9799,6 +9799,13 @@ impl ApplicationHandler for App {
                     .unwrap_or(network_deadline),
             );
         }
+        if let Some(permission_deadline) = crate::permissions_web::next_sample_deadline() {
+            timer_deadline = Some(
+                timer_deadline
+                    .map(|deadline| deadline.min(permission_deadline))
+                    .unwrap_or(permission_deadline),
+            );
+        }
         if let Some(speech_deadline) = crate::speech::next_deadline() {
             timer_deadline = Some(
                 timer_deadline

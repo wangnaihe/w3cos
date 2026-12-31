@@ -24041,6 +24041,7 @@ pub fn drain_microtasks() -> usize {
         ran += crate::sensors_web::poll_platform_samples();
         ran += crate::pressure_web::poll_platform_samples();
         ran += crate::network_information_web::poll_platform_samples();
+        ran += crate::permissions_web::poll_platform_samples();
         ran += crate::geolocation_web::poll_platform_events();
         ran += crate::bluetooth_web::poll_platform_events();
         ran += deliver_pending_events();

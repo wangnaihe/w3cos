@@ -314,6 +314,7 @@ pub fn motion_events_allowed() -> bool {
 pub fn set_permission_granted(granted: bool) {
     PERMISSION_GRANTED.with(|permission| permission.set(granted));
     publish_motion_sampling();
+    crate::permissions_web::refresh_named(&["accelerometer", "gyroscope", "magnetometer"]);
 }
 
 /// Track window listeners so the sampler starts only while a page is listening.
