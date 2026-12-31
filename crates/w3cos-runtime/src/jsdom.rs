@@ -687,7 +687,6 @@ thread_local! {
     static CLIPBOARD_FALLBACK: RefCell<String> = RefCell::new(String::new());
     static LOCATION_RELOAD_WARNED: Cell<bool> = const { Cell::new(false) };
     static DRAW_IMAGE_SOURCE_WARNED: Cell<bool> = const { Cell::new(false) };
-    static CANVAS_PAINT_STYLE_WARNED: Cell<bool> = const { Cell::new(false) };
     static SMOOTH_SCROLL_WARNED: Cell<bool> = const { Cell::new(false) };
     static XML_PARSER_WARNING_EMITTED: Cell<bool> = const { Cell::new(false) };
     /// Shadow host node → detached DocumentFragment used as its shadow tree.
@@ -17677,15 +17676,13 @@ fn canvas_context_value(node: u32) -> Value {
             }
             match key {
                 "fillStyle" | "strokeStyle" if value.is_object() => {
-                    CANVAS_PAINT_STYLE_WARNED.with(|warned| {
-                        if !warned.replace(true) {
-                            eprintln!(
-                                "[w3cos] warning: CanvasGradient and CanvasPattern values retain \
-                                 browser identity and stops/transforms; gradient and pattern raster \
-                                 paint requires renderer integration"
-                            );
+                    if let Some(style) = canvas_paint_from_js(&value) {
+                        if key == "fillStyle" {
+                            ctx.borrow_mut().set_fill_paint(style);
+                        } else {
+                            ctx.borrow_mut().set_stroke_paint(style);
                         }
-                    });
+                    }
                 }
                 "fillStyle" => ctx.borrow_mut().set_fill_style(&value.to_js_string()),
                 "strokeStyle" => ctx.borrow_mut().set_stroke_style(&value.to_js_string()),
@@ -17722,6 +17719,117 @@ fn canvas_context_value(node: u32) -> Value {
     value
 }
 
+fn canvas_source_rgba(source: &Value) -> Option<(u32, u32, Vec<u8>)> {
+    let node = node_id_of(source).or_else(|| {
+        let backing = source.get_property("__w3cos_canvas");
+        node_id_of(&backing)
+    })?;
+    if !dom::tag_is(node, "canvas") {
+        return None;
+    }
+    if let Some(ctx) = CANVAS_CONTEXTS.with(|contexts| contexts.borrow().get(&node).cloned()) {
+        let ctx = ctx.borrow();
+        return Some((ctx.width, ctx.height, ctx.pixels().to_vec()));
+    }
+    let width = dom::get_attribute(node, "width")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(300);
+    let height = dom::get_attribute(node, "height")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(150);
+    let len = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    Some((width, height, vec![0u8; len]))
+}
+
+fn pattern_transform_from_js(value: &Value) -> [f32; 6] {
+    if !value.is_object() {
+        return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    }
+    let number = |key: &str| value.get_property(key).to_number() as f32;
+    let matrix = [
+        number("a"),
+        number("b"),
+        number("c"),
+        number("d"),
+        number("e"),
+        number("f"),
+    ];
+    if matrix.iter().all(|component| component.is_finite()) {
+        matrix
+    } else {
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    }
+}
+
+fn canvas_paint_from_js(value: &Value) -> Option<crate::canvas2d::CanvasStyle> {
+    use crate::canvas2d::{
+        CanvasColorStop, CanvasGradientPaint, CanvasPatternPaint, CanvasStyle, PatternRepetition,
+    };
+    let kind = value.get_property("__w3cos_gradient_kind");
+    if !kind.is_undefined() {
+        let args: Vec<f32> = value
+            .get_property("__w3cos_gradient_arguments")
+            .iter()
+            .map(|argument| argument.to_number() as f32)
+            .collect();
+        let stops = value
+            .get_property("__w3cos_stops")
+            .iter()
+            .map(|stop| {
+                let color = CanvasStyle::from_str(&stop.get_property("color").to_js_string());
+                CanvasColorStop {
+                    offset: (stop.get_property("offset").to_number() as f32).clamp(0.0, 1.0),
+                    color: color.to_rgba(),
+                }
+            })
+            .collect();
+        let n = |index: usize| args.get(index).copied().unwrap_or(0.0);
+        return Some(CanvasStyle::Gradient(match kind.to_js_string().as_str() {
+            "radial" => CanvasGradientPaint::radial(n(0), n(1), n(2), n(3), n(4), n(5), stops),
+            "conic" => CanvasGradientPaint::conic(n(0), n(1), n(2), stops),
+            _ => CanvasGradientPaint::linear(n(0), n(1), n(2), n(3), stops),
+        }));
+    }
+    if value.get_property("__w3cos_source").is_object() {
+        let repetition =
+            PatternRepetition::parse(&value.get_property("__w3cos_repetition").to_js_string())
+                .unwrap_or(PatternRepetition::Repeat);
+        let transform = pattern_transform_from_js(&value.get_property("__w3cos_transform"));
+        return Some(
+            match canvas_source_rgba(&value.get_property("__w3cos_source")) {
+                Some((width, height, pixels)) => CanvasStyle::Pattern(
+                    CanvasPatternPaint::new(pixels, width, height, repetition)
+                        .with_transform(transform),
+                ),
+                None => CanvasStyle::UnsupportedPaint,
+            },
+        );
+    }
+    None
+}
+
+fn refresh_object_paint_styles(
+    node: u32,
+    ctx: &Rc<RefCell<crate::canvas2d::CanvasRenderingContext2D>>,
+) {
+    if let Some(value) = get_expando(node, "ctx:fillStyle") {
+        if value.is_object() {
+            if let Some(style) = canvas_paint_from_js(&value) {
+                ctx.borrow_mut().set_fill_paint(style);
+            }
+        }
+    }
+    if let Some(value) = get_expando(node, "ctx:strokeStyle") {
+        if value.is_object() {
+            if let Some(style) = canvas_paint_from_js(&value) {
+                ctx.borrow_mut().set_stroke_paint(style);
+            }
+        }
+    }
+}
+
 fn canvas_ctx_get(
     node: u32,
     ctx: &Rc<RefCell<crate::canvas2d::CanvasRenderingContext2D>>,
@@ -17733,6 +17841,7 @@ fn canvas_ctx_get(
         "fillRect" => {
             let ctx = ctx.clone();
             func(move |_, args| {
+                refresh_object_paint_styles(node, &ctx);
                 ctx.borrow_mut().fill_rect(
                     farg(&args, 0),
                     farg(&args, 1),
@@ -17757,6 +17866,7 @@ fn canvas_ctx_get(
         "strokeRect" => {
             let ctx = ctx.clone();
             func(move |_, args| {
+                refresh_object_paint_styles(node, &ctx);
                 ctx.borrow_mut().stroke_rect(
                     farg(&args, 0),
                     farg(&args, 1),
@@ -17769,6 +17879,7 @@ fn canvas_ctx_get(
         "fillText" => {
             let ctx = ctx.clone();
             func(move |_, args| {
+                refresh_object_paint_styles(node, &ctx);
                 ctx.borrow_mut().fill_text(
                     &arg(&args, 0).to_js_string(),
                     farg(&args, 1),
@@ -17781,6 +17892,7 @@ fn canvas_ctx_get(
         "strokeText" => {
             let ctx = ctx.clone();
             func(move |_, args| {
+                refresh_object_paint_styles(node, &ctx);
                 ctx.borrow_mut().stroke_text(
                     &arg(&args, 0).to_js_string(),
                     farg(&args, 1),
@@ -17928,6 +18040,7 @@ fn canvas_ctx_get(
         "fill" => {
             let ctx = ctx.clone();
             func(move |_, args| {
+                refresh_object_paint_styles(node, &ctx);
                 if let Some(ops) = args.first().and_then(crate::canvas_web::path_ops) {
                     apply_path_ops(&mut ctx.borrow_mut(), &ops);
                 }
@@ -17938,6 +18051,7 @@ fn canvas_ctx_get(
         "stroke" => {
             let ctx = ctx.clone();
             func(move |_, args| {
+                refresh_object_paint_styles(node, &ctx);
                 if let Some(ops) = args.first().and_then(crate::canvas_web::path_ops) {
                     apply_path_ops(&mut ctx.borrow_mut(), &ops);
                 }
@@ -35612,6 +35726,236 @@ try {
             &webgl,
             &crate::webgl_web::class_for("WebGLRenderingContext")
         ));
+    }
+
+    fn canvas_rgba(ctx: &Value, x: f64, y: f64) -> Vec<u32> {
+        ctx.call_method(
+            "getImageData",
+            vec![
+                Value::Number(x),
+                Value::Number(y),
+                Value::Number(1.0),
+                Value::Number(1.0),
+            ],
+        )
+        .get_property("data")
+        .iter()
+        .map(|value| value.to_u32())
+        .collect()
+    }
+
+    #[test]
+    fn canvas_2d_gradient_and_pattern_paint_pixels() {
+        setup();
+        let _ = crate::canvas2d::take_unpaintable_paint_warning();
+        let doc = document_value();
+        let canvas = doc.call_method("createElement", vec![Value::string("canvas")]);
+        canvas.set_property("width", Value::Number(8.0));
+        canvas.set_property("height", Value::Number(4.0));
+        let ctx = canvas.call_method("getContext", vec![Value::string("2d")]);
+
+        let linear = ctx.call_method(
+            "createLinearGradient",
+            vec![
+                Value::Number(0.0),
+                Value::Number(0.0),
+                Value::Number(8.0),
+                Value::Number(0.0),
+            ],
+        );
+        linear.call_method(
+            "addColorStop",
+            vec![Value::Number(0.0), Value::string("#ff0000")],
+        );
+        linear.call_method(
+            "addColorStop",
+            vec![Value::Number(1.0), Value::string("#0000ff")],
+        );
+        ctx.set_property("fillStyle", linear);
+        ctx.call_method(
+            "fillRect",
+            vec![
+                Value::Number(0.0),
+                Value::Number(0.0),
+                Value::Number(8.0),
+                Value::Number(1.0),
+            ],
+        );
+        let left = canvas_rgba(&ctx, 0.0, 0.0);
+        let right = canvas_rgba(&ctx, 7.0, 0.0);
+        assert!(
+            left[0] > 200 && left[2] < 80,
+            "linear fill start is red, got {left:?}"
+        );
+        assert!(
+            right[2] > 200 && right[0] < 80,
+            "linear fill end is blue, got {right:?}"
+        );
+
+        let radial = ctx.call_method(
+            "createRadialGradient",
+            vec![
+                Value::Number(2.5),
+                Value::Number(2.5),
+                Value::Number(0.0),
+                Value::Number(2.5),
+                Value::Number(2.5),
+                Value::Number(2.0),
+            ],
+        );
+        radial.call_method(
+            "addColorStop",
+            vec![Value::Number(0.0), Value::string("#00ff00")],
+        );
+        radial.call_method(
+            "addColorStop",
+            vec![Value::Number(1.0), Value::string("#000000")],
+        );
+        ctx.set_property("fillStyle", radial);
+        ctx.call_method(
+            "fillRect",
+            vec![
+                Value::Number(0.0),
+                Value::Number(1.0),
+                Value::Number(4.0),
+                Value::Number(3.0),
+            ],
+        );
+        let radial_center = canvas_rgba(&ctx, 2.0, 2.0);
+        assert!(
+            radial_center[1] > 200 && radial_center[0] < 40,
+            "radial center is green, got {radial_center:?}"
+        );
+
+        let conic = ctx.call_method(
+            "createConicGradient",
+            vec![Value::Number(0.0), Value::Number(6.0), Value::Number(2.0)],
+        );
+        conic.call_method(
+            "addColorStop",
+            vec![Value::Number(0.0), Value::string("#ffff00")],
+        );
+        conic.call_method(
+            "addColorStop",
+            vec![Value::Number(1.0), Value::string("#ff00ff")],
+        );
+        ctx.set_property("strokeStyle", conic);
+        ctx.set_property("lineWidth", Value::Number(1.0));
+        ctx.call_method(
+            "strokeRect",
+            vec![
+                Value::Number(4.0),
+                Value::Number(1.0),
+                Value::Number(4.0),
+                Value::Number(2.0),
+            ],
+        );
+        let conic_pixel = canvas_rgba(&ctx, 7.0, 1.0);
+        assert!(
+            conic_pixel[3] > 0,
+            "conic stroke paints pixels, got {conic_pixel:?}"
+        );
+
+        let tile = doc.call_method("createElement", vec![Value::string("canvas")]);
+        tile.set_property("width", Value::Number(2.0));
+        tile.set_property("height", Value::Number(1.0));
+        let tile_ctx = tile.call_method("getContext", vec![Value::string("2d")]);
+        tile_ctx.set_property("fillStyle", Value::string("#ff0000"));
+        tile_ctx.call_method(
+            "fillRect",
+            vec![
+                Value::Number(0.0),
+                Value::Number(0.0),
+                Value::Number(1.0),
+                Value::Number(1.0),
+            ],
+        );
+        tile_ctx.set_property("fillStyle", Value::string("#0000ff"));
+        tile_ctx.call_method(
+            "fillRect",
+            vec![
+                Value::Number(1.0),
+                Value::Number(0.0),
+                Value::Number(1.0),
+                Value::Number(1.0),
+            ],
+        );
+        let pattern = ctx.call_method("createPattern", vec![tile.clone(), Value::string("repeat")]);
+        ctx.set_property("fillStyle", pattern.clone());
+        ctx.call_method(
+            "fillRect",
+            vec![
+                Value::Number(0.0),
+                Value::Number(3.0),
+                Value::Number(4.0),
+                Value::Number(1.0),
+            ],
+        );
+        assert_eq!(canvas_rgba(&ctx, 0.0, 3.0), vec![255, 0, 0, 255]);
+        assert_eq!(canvas_rgba(&ctx, 1.0, 3.0), vec![0, 0, 255, 255]);
+        assert_eq!(canvas_rgba(&ctx, 2.0, 3.0), vec![255, 0, 0, 255]);
+
+        let matrix = w3cos_core::class::construct(
+            &window_value().get_property("DOMMatrix"),
+            vec![js_array(vec![
+                Value::Number(2.0),
+                Value::Number(0.0),
+                Value::Number(0.0),
+                Value::Number(1.0),
+                Value::Number(0.0),
+                Value::Number(0.0),
+            ])],
+        );
+        pattern.call_method("setTransform", vec![matrix]);
+        ctx.set_property("fillStyle", pattern);
+        ctx.call_method(
+            "clearRect",
+            vec![
+                Value::Number(0.0),
+                Value::Number(3.0),
+                Value::Number(4.0),
+                Value::Number(1.0),
+            ],
+        );
+        ctx.call_method(
+            "fillRect",
+            vec![
+                Value::Number(0.0),
+                Value::Number(3.0),
+                Value::Number(4.0),
+                Value::Number(1.0),
+            ],
+        );
+        assert_eq!(canvas_rgba(&ctx, 0.0, 3.0), vec![255, 0, 0, 255]);
+        assert_eq!(canvas_rgba(&ctx, 1.0, 3.0), vec![255, 0, 0, 255]);
+
+        let img = doc.call_method("createElement", vec![Value::string("img")]);
+        let missing = ctx.call_method("createPattern", vec![img, Value::string("repeat")]);
+        ctx.set_property("fillStyle", Value::string("#00ff00"));
+        ctx.call_method(
+            "fillRect",
+            vec![
+                Value::Number(4.0),
+                Value::Number(3.0),
+                Value::Number(4.0),
+                Value::Number(1.0),
+            ],
+        );
+        ctx.set_property("fillStyle", missing);
+        ctx.call_method(
+            "fillRect",
+            vec![
+                Value::Number(4.0),
+                Value::Number(3.0),
+                Value::Number(4.0),
+                Value::Number(1.0),
+            ],
+        );
+        assert_eq!(canvas_rgba(&ctx, 4.0, 3.0), vec![0, 255, 0, 255]);
+        assert!(
+            crate::canvas2d::take_unpaintable_paint_warning(),
+            "unsupported pattern sources must warn and leave pixels unchanged"
+        );
     }
 
     #[test]

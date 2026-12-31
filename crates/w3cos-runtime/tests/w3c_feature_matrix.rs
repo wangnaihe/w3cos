@@ -190,6 +190,30 @@ fn canvas2d_path_and_stroke() {
     ctx.stroke();
     let px = ctx.get_image_data(16, 16, 1, 1);
     assert!(px.data[1] > 200, "green channel along stroke");
+
+    ctx.set_fill_paint(w3cos_runtime::canvas2d::CanvasStyle::Gradient(
+        w3cos_runtime::canvas2d::CanvasGradientPaint::linear(
+            0.0,
+            0.0,
+            64.0,
+            0.0,
+            vec![
+                w3cos_runtime::canvas2d::CanvasColorStop {
+                    offset: 0.0,
+                    color: (255, 0, 0, 255),
+                },
+                w3cos_runtime::canvas2d::CanvasColorStop {
+                    offset: 1.0,
+                    color: (0, 0, 255, 255),
+                },
+            ],
+        ),
+    ));
+    ctx.fill_rect(0.0, 40.0, 64.0, 4.0);
+    let left = ctx.get_image_data(0, 41, 1, 1);
+    let right = ctx.get_image_data(63, 41, 1, 1);
+    assert!(left.data[0] > 200, "linear gradient start is red");
+    assert!(right.data[2] > 200, "linear gradient end is blue");
 }
 
 #[test]

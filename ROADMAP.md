@@ -1001,6 +1001,12 @@ APIs. Work is ordered by common npm usage, not by number of Rust modules.
   including 3/5/9 argument forms, source cropping, destination scaling,
   translation, and global-alpha composition. Undecoded image/video sources
   emit a one-time compatibility warning instead of silently succeeding.
+- [x] Implement Canvas 2D `CanvasGradient` / `CanvasPattern` raster fills and
+  strokes for linear, radial, and conic gradients (with color stops) and the
+  recorded `repeat` / `repeat-x` / `repeat-y` / `no-repeat` pattern modes,
+  including optional 2D pattern transforms. Missing or unsupported pattern
+  sources warn and leave pixels unchanged. Decoded image/video `drawImage`
+  sources and encoded capture delivery remain pending.
 - [x] Make `requestIdleCallback()` deliver an `IdleDeadline` with live
   `timeRemaining()`/`didTimeout`, support cancellation, and expose both APIs
   as bare ESM globals.
