@@ -1,18 +1,206 @@
-//! View Transitions API lifecycle without renderer snapshot compositing.
+//! View Transitions API lifecycle with old/new snapshot compositing.
+//!
+//! `document.startViewTransition` captures layout-backed snapshots of the
+//! document root and any `view-transition-name` participants, then paints
+//! `::view-transition-old` / `::view-transition-new` overlay boxes from those
+//! snapshots. A missing layout box or paint fill keeps an explicit warning
+//! and does not invent frames.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Once;
 
+use crate::layout::LayoutRect;
+use crate::paint_artifact::PaintNode;
 use w3cos_core::Value;
+use w3cos_std::Color;
+use w3cos_std::component::ComponentKind;
+#[cfg(test)]
+use w3cos_std::style::Style;
+
+const UNPAINTABLE: &str =
+    "View transition snapshot could not be captured or composited; no frame was invented";
+
+#[derive(Clone, Copy)]
+struct Snap {
+    rect: LayoutRect,
+    color: Color,
+}
+
+#[derive(Clone)]
+struct Visual {
+    old: Vec<Snap>,
+    new: Vec<Snap>,
+}
 
 thread_local! {
     static CLASSES: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
     static ACTIVE: RefCell<Option<Value>> = const { RefCell::new(None) };
+    static VISUAL: RefCell<Option<Visual>> = const { RefCell::new(None) };
 }
 
-static VISUAL_WARNING: Once = Once::new();
+#[cfg(test)]
+thread_local! {
+    static LAST_WARNING: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn warn_unpaintable() {
+    #[cfg(test)]
+    LAST_WARNING.with(|slot| {
+        *slot.borrow_mut() = Some(UNPAINTABLE.to_string());
+    });
+    eprintln!("[w3cos] warning: {UNPAINTABLE}");
+}
+
+fn ident_name(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    match value.to_ascii_lowercase().as_str() {
+        "none" | "auto" | "unset" | "initial" | "inherit" | "revert" => None,
+        _ => Some(value.to_string()),
+    }
+}
+
+fn authored_name(node: u32) -> Option<String> {
+    crate::dom::with_document(|document| {
+        w3cos_dom::stylesheet::authored_view_transition_name(
+            document,
+            w3cos_dom::NodeId::from_u32(node),
+        )
+    })
+}
+
+fn view_transition_name(node: u32) -> Option<String> {
+    authored_name(node).and_then(|value| ident_name(&value))
+}
+
+fn root_suppressed(node: u32) -> bool {
+    authored_name(node).is_some_and(|value| value.trim().eq_ignore_ascii_case("none"))
+}
+
+fn push_elements(node: u32, out: &mut Vec<u32>) {
+    if crate::dom::node_type(node) == 1 {
+        out.push(node);
+    }
+    for child in crate::dom::children(node) {
+        push_elements(child, out);
+    }
+}
+
+fn fill_of(node: u32) -> Option<Color> {
+    let background = crate::dom::with_document(|document| {
+        document
+            .computed_style_shared_for(w3cos_dom::NodeId::from_u32(node))
+            .background
+    });
+    (background.a > 0).then_some(background)
+}
+
+fn rect_of(node: u32) -> Option<LayoutRect> {
+    let rect = crate::dom::bounding_rect(node);
+    if rect.is_empty() {
+        return None;
+    }
+    Some(LayoutRect {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+    })
+}
+
+fn participants() -> Vec<(String, u32)> {
+    let body = crate::dom::body_id();
+    let root = crate::dom::parent_node(body).unwrap_or(body);
+    let mut nodes = Vec::new();
+    push_elements(root, &mut nodes);
+    let mut named = Vec::new();
+    for node in nodes {
+        if let Some(name) = view_transition_name(node) {
+            named.push((name, node));
+        }
+    }
+    if !named.iter().any(|(name, _)| name == "root") && !root_suppressed(root) {
+        named.insert(0, ("root".into(), root));
+    }
+    named
+}
+
+fn snap_of(node: u32) -> Option<Snap> {
+    let rect = rect_of(node)?;
+    let color = fill_of(node)?;
+    Some(Snap { rect, color })
+}
+
+#[inline(never)]
+fn capture_snapshots(force_layout: bool) -> Vec<Snap> {
+    let named = participants();
+    if force_layout || named.iter().any(|(_, node)| rect_of(*node).is_none()) {
+        let _ = crate::incremental_layout::flush();
+    }
+    let mut snaps = Vec::new();
+    for (_, node) in named {
+        match snap_of(node) {
+            Some(snap) => snaps.push(snap),
+            None => warn_unpaintable(),
+        }
+    }
+    snaps
+}
+
+fn clear_visual() {
+    VISUAL.with(|slot| {
+        slot.borrow_mut().take();
+    });
+}
+
+fn store_visual(old: Vec<Snap>, new: Vec<Snap>) {
+    if old.is_empty() || new.is_empty() {
+        clear_visual();
+        warn_unpaintable();
+        return;
+    }
+    VISUAL.with(|slot| {
+        *slot.borrow_mut() = Some(Visual { old, new });
+    });
+    crate::incremental_layout::invalidate();
+}
+
+fn push_overlay(
+    nodes: &mut Vec<PaintNode>,
+    rects: &mut Vec<Option<LayoutRect>>,
+    color: Color,
+    rect: LayoutRect,
+) {
+    nodes.push(PaintNode {
+        kind: ComponentKind::Box,
+        style: crate::paint_artifact::paint_only_overlay_style(color).into(),
+        parent: Some(0),
+        sticky_counter_signal: None,
+        source_run: None,
+    });
+    rects.push(Some(rect));
+}
+
+/// Paint-only `::view-transition-old` / `::view-transition-new` overlay boxes.
+#[inline(never)]
+pub(crate) fn append_paint_nodes(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Option<LayoutRect>>) {
+    let Some(visual) = VISUAL.with(|slot| slot.borrow().clone()) else {
+        return;
+    };
+    if nodes.is_empty() {
+        warn_unpaintable();
+        return;
+    }
+    for snap in visual.old.iter().chain(visual.new.iter()) {
+        push_overlay(nodes, rects, snap.color, snap.rect);
+    }
+    if ACTIVE.with(|active| active.borrow().is_none()) {
+        clear_visual();
+    }
+}
 
 fn illegal_class(name: &'static str) -> Value {
     CLASSES.with(|classes| {
@@ -275,12 +463,7 @@ fn type_set(initial: Vec<String>) -> Value {
 }
 
 fn start(args: Vec<Value>) -> Value {
-    VISUAL_WARNING.call_once(|| {
-        eprintln!(
-            "[w3cos] warning: View Transition callback and Promise lifecycle are active, but \
-             renderer old/new snapshot capture and pseudo-element compositing are pending"
-        );
-    });
+    let old = capture_snapshots(false);
     let options = args.first().cloned().unwrap_or(Value::Undefined);
     let update = if options.is_function() {
         options.clone()
@@ -315,6 +498,7 @@ fn start(args: Vec<Value>) -> Value {
             transition_for_skip.set_property("__w3cos_skipped", Value::Bool(true));
             finished_resolve_for_skip.call(Value::Undefined, vec![Value::Undefined]);
             ACTIVE.with(|active| *active.borrow_mut() = None);
+            clear_visual();
             Value::Undefined
         }),
     );
@@ -348,7 +532,6 @@ fn start(args: Vec<Value>) -> Value {
 
     let transition_for_job = transition.clone();
     crate::jsdom::queue_microtask_value(Value::function(move |_, _| {
-        ready_resolve.call(Value::Undefined, vec![Value::Undefined]);
         let result = if update.is_function() {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 update.call(Value::Undefined, vec![])
@@ -358,8 +541,13 @@ fn start(args: Vec<Value>) -> Value {
             Ok(Value::Undefined)
         };
         match result {
-            Ok(value) => updated_resolve.call(Value::Undefined, vec![value]),
+            Ok(value) => {
+                store_visual(old.clone(), capture_snapshots(true));
+                ready_resolve.call(Value::Undefined, vec![Value::Undefined]);
+                updated_resolve.call(Value::Undefined, vec![value]);
+            }
             Err(error) => {
+                clear_visual();
                 ready_reject.call(Value::Undefined, vec![error.clone()]);
                 updated_reject.call(Value::Undefined, vec![error.clone()]);
                 finished_reject.call(Value::Undefined, vec![error]);
@@ -421,6 +609,11 @@ pub fn reset_realm() {
     ACTIVE.with(|active| {
         active.borrow_mut().take();
     });
+    clear_visual();
+    #[cfg(test)]
+    LAST_WARNING.with(|slot| {
+        slot.borrow_mut().take();
+    });
 }
 
 #[cfg(test)]
@@ -428,6 +621,59 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    fn last_warning() -> Option<String> {
+        LAST_WARNING.with(|slot| slot.borrow().clone())
+    }
+
+    fn setup_paint_document() {
+        reset_realm();
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::incremental_layout::invalidate();
+        crate::jsdom::set_viewport(320.0, 120.0);
+        w3cos_dom::stylesheet::clear_rules();
+        LAST_WARNING.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+
+    fn style_set(element: &Value, property: &str, value: &str) {
+        element.get_property("style").call_method(
+            "setProperty",
+            vec![Value::string(property), Value::string(value)],
+        );
+    }
+
+    fn dummy_root() -> (Vec<PaintNode>, Vec<Option<LayoutRect>>) {
+        let nodes = vec![PaintNode {
+            kind: ComponentKind::Root,
+            style: Style::default().into(),
+            parent: None,
+            sticky_counter_signal: None,
+            source_run: None,
+        }];
+        let rects = vec![Some(LayoutRect {
+            x: 0.0,
+            y: 0.0,
+            width: 320.0,
+            height: 120.0,
+        })];
+        (nodes, rects)
+    }
+
+    fn suppress_root(document: &Value) {
+        style_set(
+            &document.get_property("documentElement"),
+            "view-transition-name",
+            "none",
+        );
+        style_set(
+            &document.get_property("body"),
+            "view-transition-name",
+            "none",
+        );
+    }
 
     #[test]
     fn callback_and_waited_promises_settle_asynchronously() {
@@ -450,5 +696,160 @@ mod tests {
         crate::jsdom::drain_microtasks();
         assert!(called.get());
         assert!(document.get_property("activeViewTransition").is_null());
+    }
+
+    #[test]
+    fn named_element_captures_old_and_new_overlay_boxes() {
+        setup_paint_document();
+        let document = crate::jsdom::document_value();
+        install_document(&document);
+        suppress_root(&document);
+        let box_el = document.call_method("createElement", vec![Value::string("div")]);
+        style_set(&box_el, "view-transition-name", "hero");
+        style_set(&box_el, "background-color", "rgb(255, 0, 0)");
+        style_set(&box_el, "width", "80px");
+        style_set(&box_el, "height", "40px");
+        document
+            .get_property("body")
+            .call_method("appendChild", vec![box_el.clone()]);
+        let box_for_update = box_el.clone();
+        document.call_method(
+            "startViewTransition",
+            vec![Value::function(move |_, _| {
+                style_set(&box_for_update, "background-color", "rgb(0, 0, 255)");
+                style_set(&box_for_update, "margin-left", "160px");
+                Value::Undefined
+            })],
+        );
+        crate::jsdom::drain_microtasks();
+        let (mut nodes, mut rects) = dummy_root();
+        append_paint_nodes(&mut nodes, &mut rects);
+        assert_eq!(nodes.len(), 3, "old and new snapshot overlay boxes");
+        assert_eq!(nodes[1].style.background, Color::rgb(255, 0, 0));
+        assert_eq!(nodes[2].style.background, Color::rgb(0, 0, 255));
+        let old_rect = rects[1].expect("old snapshot rect");
+        let new_rect = rects[2].expect("new snapshot rect");
+        assert!(old_rect.width > 0.0 && old_rect.height > 0.0);
+        assert!(new_rect.width > 0.0 && new_rect.height > 0.0);
+        assert!(
+            (new_rect.x - old_rect.x).abs() > 1.0,
+            "new snapshot should use the updated position, old={old_rect:?} new={new_rect:?}"
+        );
+        assert!(last_warning().is_none());
+    }
+
+    #[test]
+    fn unpaintable_named_element_warns_and_does_not_invent_a_frame() {
+        setup_paint_document();
+        let document = crate::jsdom::document_value();
+        install_document(&document);
+        suppress_root(&document);
+        let box_el = document.call_method("createElement", vec![Value::string("div")]);
+        style_set(&box_el, "view-transition-name", "hero");
+        style_set(&box_el, "background-color", "rgb(255, 0, 0)");
+        document
+            .get_property("body")
+            .call_method("appendChild", vec![box_el]);
+        document.call_method(
+            "startViewTransition",
+            vec![Value::function(|_, _| Value::Undefined)],
+        );
+        crate::jsdom::drain_microtasks();
+        let (mut nodes, mut rects) = dummy_root();
+        append_paint_nodes(&mut nodes, &mut rects);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(rects.len(), 1);
+        assert!(
+            last_warning()
+                .as_deref()
+                .is_some_and(|message| message.contains("could not be captured or composited"))
+        );
+    }
+
+    #[cfg(any(feature = "skia", feature = "cpu-render"))]
+    fn count_rgb(frame: &crate::headless::HeadlessFrame, rgb: [u8; 3]) -> usize {
+        frame
+            .rgba
+            .chunks_exact(4)
+            .filter(|pixel| pixel[0] == rgb[0] && pixel[1] == rgb[1] && pixel[2] == rgb[2])
+            .count()
+    }
+
+    #[cfg(any(feature = "skia", feature = "cpu-render"))]
+    #[test]
+    fn old_and_new_snapshots_paint_captured_fills() {
+        setup_paint_document();
+        w3cos_dom::stylesheet::register_rule("body", &[("margin", "0"), ("background", "white")]);
+        w3cos_dom::stylesheet::register_rule(
+            "div",
+            &[("margin", "0"), ("width", "80px"), ("height", "40px")],
+        );
+        let document = crate::jsdom::document_value();
+        install_document(&document);
+        suppress_root(&document);
+        let box_el = document.call_method("createElement", vec![Value::string("div")]);
+        style_set(&box_el, "view-transition-name", "hero");
+        style_set(&box_el, "background-color", "rgb(255, 0, 0)");
+        document
+            .get_property("body")
+            .call_method("appendChild", vec![box_el.clone()]);
+        let _ = crate::headless::render_document_rgba(320, 120).expect("layout");
+        LAST_WARNING.with(|slot| {
+            slot.borrow_mut().take();
+        });
+        let box_for_update = box_el.clone();
+        document.call_method(
+            "startViewTransition",
+            vec![Value::function(move |_, _| {
+                style_set(&box_for_update, "background-color", "rgb(0, 0, 255)");
+                style_set(&box_for_update, "margin-left", "160px");
+                Value::Undefined
+            })],
+        );
+        crate::jsdom::drain_microtasks();
+        let frame = crate::headless::render_document_rgba(320, 120).expect("transition frame");
+        let red = count_rgb(&frame, [255, 0, 0]);
+        let blue = count_rgb(&frame, [0, 0, 255]);
+        assert!(
+            red > 100 && blue > 100,
+            "old and new snapshots must both paint, red={red} blue={blue}"
+        );
+        assert!(last_warning().is_none());
+    }
+
+    #[cfg(any(feature = "skia", feature = "cpu-render"))]
+    #[test]
+    fn unpaintable_snapshot_does_not_invent_pixels() {
+        setup_paint_document();
+        w3cos_dom::stylesheet::register_rule("body", &[("margin", "0"), ("background", "white")]);
+        let document = crate::jsdom::document_value();
+        install_document(&document);
+        suppress_root(&document);
+        let box_el = document.call_method("createElement", vec![Value::string("div")]);
+        style_set(&box_el, "view-transition-name", "hero");
+        style_set(&box_el, "background-color", "rgb(255, 0, 0)");
+        document
+            .get_property("body")
+            .call_method("appendChild", vec![box_el]);
+        let baseline = crate::headless::render_document_rgba(320, 120).expect("baseline");
+        LAST_WARNING.with(|slot| {
+            slot.borrow_mut().take();
+        });
+        document.call_method(
+            "startViewTransition",
+            vec![Value::function(|_, _| Value::Undefined)],
+        );
+        crate::jsdom::drain_microtasks();
+        let painted = crate::headless::render_document_rgba(320, 120).expect("unpaintable");
+        assert_eq!(
+            painted.rgba, baseline.rgba,
+            "failed snapshots must not invent transition pixels"
+        );
+        assert_eq!(count_rgb(&painted, [255, 0, 0]), 0);
+        assert!(
+            last_warning()
+                .as_deref()
+                .is_some_and(|message| message.contains("could not be captured or composited"))
+        );
     }
 }
