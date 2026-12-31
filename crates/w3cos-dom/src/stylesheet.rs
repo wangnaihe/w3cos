@@ -918,18 +918,14 @@ fn strip_trailing_pseudo_element_classes(lower: &str) -> (&str, &str) {
     (lower, "")
 }
 
-fn strip_terminal_functional_pseudo(
-    selector: &str,
-    base: &str,
-    prefix: &str,
-) -> Option<(String, String)> {
+fn strip_terminal_highlight_pseudo(selector: &str, base: &str) -> Option<(String, String)> {
     let close = base.rfind(')')?;
     if close + 1 != base.len() {
         return None;
     }
-    let open = base.rfind(prefix)?;
+    let open = base.rfind("::highlight(")?;
     let name = selector
-        .get(open + prefix.len()..selector.len() - (base.len() - close))?
+        .get(open + 12..selector.len() - (base.len() - close))?
         .trim();
     if name.is_empty() {
         return None;
@@ -949,18 +945,10 @@ fn strip_terminal_pseudo_element(selector: &str) -> (String, Option<String>) {
     let selector = selector.trim_end();
     let lower = selector.to_ascii_lowercase();
     let (base, classes) = strip_trailing_pseudo_element_classes(&lower);
-    if classes.is_empty() {
-        for prefix in [
-            "::view-transition-image-pair(",
-            "::view-transition-group(",
-            "::view-transition-old(",
-            "::view-transition-new(",
-            "::highlight(",
-        ] {
-            if let Some(stripped) = strip_terminal_functional_pseudo(selector, base, prefix) {
-                return (stripped.0, Some(stripped.1));
-            }
-        }
+    if classes.is_empty()
+        && let Some(stripped) = strip_terminal_highlight_pseudo(selector, base)
+    {
+        return (stripped.0, Some(stripped.1));
     }
     // Longer authored forms first so ::column::scroll-marker wins over
     // ::scroll-marker or ::column.
@@ -968,7 +956,6 @@ fn strip_terminal_pseudo_element(selector: &str) -> (String, Option<String>) {
         ("::column::scroll-marker", "::column::scroll-marker"),
         ("::scroll-marker-group", "::scroll-marker-group"),
         ("::scroll-marker", "::scroll-marker"),
-        ("::view-transition", "::view-transition"),
         ("::target-text", "::target-text"),
         (":target-text", "::target-text"),
         ("::column", "::column"),
@@ -1435,6 +1422,7 @@ pub(crate) fn matching_cascade_declarations_for_node(
 }
 
 /// Last authored `view-transition-name` for `node`, including `none`.
+#[inline(never)]
 pub fn authored_view_transition_name(document: &Document, node: NodeId) -> Option<String> {
     let mut raw = None;
     for declaration in matching_cascade_declarations_for_node(document, node) {
@@ -3908,15 +3896,6 @@ mod tests {
         let (subject, pseudo) = strip_terminal_pseudo_element("span:target-text");
         assert_eq!(subject, "span");
         assert_eq!(pseudo.as_deref(), Some("::target-text"));
-        let (subject, pseudo) = strip_terminal_pseudo_element("::view-transition-old(hero)");
-        assert_eq!(subject, "*");
-        assert_eq!(pseudo.as_deref(), Some("::view-transition-old(hero)"));
-        let (subject, pseudo) = strip_terminal_pseudo_element("div::view-transition-new(Hero)");
-        assert_eq!(subject, "div");
-        assert_eq!(pseudo.as_deref(), Some("::view-transition-new(Hero)"));
-        let (subject, pseudo) = strip_terminal_pseudo_element("::view-transition");
-        assert_eq!(subject, "*");
-        assert_eq!(pseudo.as_deref(), Some("::view-transition"));
         setup();
         register_rule("::highlight(search-result)", &[("background-color", "red")]);
         register_rule("::target-text", &[("background-color", "yellow")]);

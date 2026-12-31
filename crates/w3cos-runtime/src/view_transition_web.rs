@@ -27,16 +27,10 @@ struct Snap {
     color: Color,
 }
 
-#[derive(Clone)]
-struct Visual {
-    old: Vec<Snap>,
-    new: Vec<Snap>,
-}
-
 thread_local! {
     static CLASSES: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
     static ACTIVE: RefCell<Option<Value>> = const { RefCell::new(None) };
-    static VISUAL: RefCell<Option<Visual>> = const { RefCell::new(None) };
+    static VISUAL: RefCell<Option<(Vec<Snap>, Vec<Snap>)>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -44,6 +38,7 @@ thread_local! {
     static LAST_WARNING: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+#[cold]
 fn warn_unpaintable() {
     #[cfg(test)]
     LAST_WARNING.with(|slot| {
@@ -52,15 +47,15 @@ fn warn_unpaintable() {
     eprintln!("[w3cos] warning: {UNPAINTABLE}");
 }
 
-fn ident_name(value: &str) -> Option<String> {
+fn ident_name(value: &str) -> bool {
     let value = value.trim();
-    if value.is_empty() {
-        return None;
-    }
-    match value.to_ascii_lowercase().as_str() {
-        "none" | "auto" | "unset" | "initial" | "inherit" | "revert" => None,
-        _ => Some(value.to_string()),
-    }
+    !value.is_empty()
+        && !value.eq_ignore_ascii_case("none")
+        && !value.eq_ignore_ascii_case("auto")
+        && !value.eq_ignore_ascii_case("unset")
+        && !value.eq_ignore_ascii_case("initial")
+        && !value.eq_ignore_ascii_case("inherit")
+        && !value.eq_ignore_ascii_case("revert")
 }
 
 fn authored_name(node: u32) -> Option<String> {
@@ -72,76 +67,61 @@ fn authored_name(node: u32) -> Option<String> {
     })
 }
 
-fn view_transition_name(node: u32) -> Option<String> {
-    authored_name(node).and_then(|value| ident_name(&value))
-}
-
-fn root_suppressed(node: u32) -> bool {
-    authored_name(node).is_some_and(|value| value.trim().eq_ignore_ascii_case("none"))
-}
-
-fn push_elements(node: u32, out: &mut Vec<u32>) {
-    if crate::dom::node_type(node) == 1 {
-        out.push(node);
-    }
-    for child in crate::dom::children(node) {
-        push_elements(child, out);
-    }
-}
-
-fn fill_of(node: u32) -> Option<Color> {
-    let background = crate::dom::with_document(|document| {
-        document
-            .computed_style_shared_for(w3cos_dom::NodeId::from_u32(node))
-            .background
-    });
-    (background.a > 0).then_some(background)
-}
-
-fn rect_of(node: u32) -> Option<LayoutRect> {
+fn snap_of(node: u32) -> Option<Snap> {
     let rect = crate::dom::bounding_rect(node);
     if rect.is_empty() {
         return None;
     }
-    Some(LayoutRect {
-        x: rect.x,
-        y: rect.y,
-        width: rect.width,
-        height: rect.height,
+    let color = crate::dom::with_document(|document| {
+        document
+            .computed_style_shared_for(w3cos_dom::NodeId::from_u32(node))
+            .background
+    });
+    (color.a > 0).then_some(Snap {
+        rect: LayoutRect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        },
+        color,
     })
 }
 
-fn participants() -> Vec<(String, u32)> {
-    let body = crate::dom::body_id();
-    let root = crate::dom::parent_node(body).unwrap_or(body);
-    let mut nodes = Vec::new();
-    push_elements(root, &mut nodes);
-    let mut named = Vec::new();
-    for node in nodes {
-        if let Some(name) = view_transition_name(node) {
-            named.push((name, node));
-        }
-    }
-    if !named.iter().any(|(name, _)| name == "root") && !root_suppressed(root) {
-        named.insert(0, ("root".into(), root));
-    }
-    named
-}
-
-fn snap_of(node: u32) -> Option<Snap> {
-    let rect = rect_of(node)?;
-    let color = fill_of(node)?;
-    Some(Snap { rect, color })
-}
-
+#[cold]
 #[inline(never)]
 fn capture_snapshots(force_layout: bool) -> Vec<Snap> {
-    let named = participants();
-    if force_layout || named.iter().any(|(_, node)| rect_of(*node).is_none()) {
+    let body = crate::dom::body_id();
+    let root = crate::dom::parent_node(body).unwrap_or(body);
+    let mut named = Vec::new();
+    let mut saw_root = false;
+    fn walk(node: u32, named: &mut Vec<u32>, saw_root: &mut bool) {
+        if crate::dom::node_type(node) == 1
+            && let Some(raw) = authored_name(node)
+            && ident_name(&raw)
+        {
+            *saw_root |= raw.trim().eq_ignore_ascii_case("root");
+            named.push(node);
+        }
+        for child in crate::dom::children(node) {
+            walk(child, named, saw_root);
+        }
+    }
+    walk(root, &mut named, &mut saw_root);
+    if !saw_root
+        && !authored_name(root).is_some_and(|value| value.trim().eq_ignore_ascii_case("none"))
+    {
+        named.insert(0, root);
+    }
+    if force_layout
+        || named
+            .iter()
+            .any(|node| crate::dom::bounding_rect(*node).is_empty())
+    {
         let _ = crate::incremental_layout::flush();
     }
     let mut snaps = Vec::new();
-    for (_, node) in named {
+    for node in named {
         match snap_of(node) {
             Some(snap) => snaps.push(snap),
             None => warn_unpaintable(),
@@ -156,6 +136,8 @@ fn clear_visual() {
     });
 }
 
+#[cold]
+#[inline(never)]
 fn store_visual(old: Vec<Snap>, new: Vec<Snap>) {
     if old.is_empty() || new.is_empty() {
         clear_visual();
@@ -163,40 +145,28 @@ fn store_visual(old: Vec<Snap>, new: Vec<Snap>) {
         return;
     }
     VISUAL.with(|slot| {
-        *slot.borrow_mut() = Some(Visual { old, new });
+        *slot.borrow_mut() = Some((old, new));
     });
     crate::incremental_layout::invalidate();
 }
 
-fn push_overlay(
-    nodes: &mut Vec<PaintNode>,
-    rects: &mut Vec<Option<LayoutRect>>,
-    color: Color,
-    rect: LayoutRect,
-) {
-    nodes.push(PaintNode {
-        kind: ComponentKind::Box,
-        style: crate::paint_artifact::paint_only_overlay_style(color).into(),
-        parent: Some(0),
-        sticky_counter_signal: None,
-        source_run: None,
-    });
-    rects.push(Some(rect));
-}
-
 /// Paint-only `::view-transition-old` / `::view-transition-new` overlay boxes.
+#[cold]
 #[inline(never)]
 pub(crate) fn append_paint_nodes(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Option<LayoutRect>>) {
-    let Some(visual) = VISUAL.with(|slot| slot.borrow().clone()) else {
-        return;
-    };
-    if nodes.is_empty() {
-        warn_unpaintable();
-        return;
-    }
-    for snap in visual.old.iter().chain(visual.new.iter()) {
-        push_overlay(nodes, rects, snap.color, snap.rect);
-    }
+    VISUAL.with(|slot| {
+        let visual = slot.borrow();
+        let Some(visual) = visual.as_ref() else {
+            return;
+        };
+        if nodes.is_empty() {
+            warn_unpaintable();
+            return;
+        }
+        for snap in visual.0.iter().chain(visual.1.iter()) {
+            crate::highlight_web::push_overlay(nodes, rects, snap.color, snap.rect);
+        }
+    });
     if ACTIVE.with(|active| active.borrow().is_none()) {
         clear_visual();
     }
