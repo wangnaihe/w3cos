@@ -276,12 +276,11 @@ fn current_root() -> Option<PathBuf> {
 }
 
 fn interval() -> Duration {
-    let min = if root_override().is_some() {
-        FIXTURE_MIN_INTERVAL_MS
+    if root_override().is_some() {
+        Duration::from_millis(FIXTURE_MIN_INTERVAL_MS)
     } else {
-        MIN_INTERVAL_MS
-    };
-    Duration::from_millis(DEFAULT_INTERVAL_MS.max(min))
+        Duration::from_millis(DEFAULT_INTERVAL_MS.max(MIN_INTERVAL_MS))
+    }
 }
 
 fn with_local(f: impl FnOnce(&mut Local)) {

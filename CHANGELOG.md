@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **AOT Fetch in-flight abort** — without a page document URL, `fetch` with an AbortSignal runs native I/O on a worker and pumps timers/microtasks, so `Promise.then` / timer abort returns AbortError without waiting for the transport deadline. Background ureq I/O may still finish.
 
 ### Fixed
+- **Permissions fixture sampler interval** — `set_policy_root` tests poll at 10 ms instead of `DEFAULT_INTERVAL_MS.max(10)` collapsing back to 1 s, so policy-file changes reach `PermissionStatus` inside `pump_until`.
 - **Main compiler CI** — `cargo test -p w3cos-compiler --lib --tests` now matches current ESM lowering (unbound names through the window intrinsic, `GetValue` via `get_property_checked`) and `for-in` skips non-enumerable `Object.prototype` methods. These suites were unreachable on `main` until #40 unblocked `cargo check`.
 - **Runtime CI** — script-fetch cancel no longer races a 1 MiB kernel write burst; inline-block/flex shrink-wrap tests compare against the host font instead of assuming CJK em metrics.
 - **ReadableStream BYOB filling** — `ReadableStreamBYOBReader.read(view)` now copies queued bytes into the supplied ArrayBufferView and returns a same-buffer prefix view. Byte-stream controllers expose a live `byobRequest`; `respond()` / `respondWithNewView()` complete in-flight BYOB reads. Leftover queued bytes stay available for the next read.
