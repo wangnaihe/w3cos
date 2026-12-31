@@ -33,6 +33,37 @@ pub(super) fn reuse_stats() -> (u64, u64) {
     REUSE_STATS.with(Cell::get)
 }
 
+
+/// `W3COS_STREAM_DAMAGE_RELAX` (`=0|1|verify`, default `0`): Plan B on top
+/// of stream retained reuse.
+/// - When a scroll shift would fail for a nonuniform backdrop behind the
+///   scroller, keep pixels outside the scroller clip untouched and repaint
+///   the full scroller clip without shifting (safe when the backdrop is not
+///   guaranteed uniform).
+/// - When a journaled box's container style or parent changed locally inside
+///   the scroller, expand the damage band with old+new ranges instead of
+///   falling back to a full raster.
+/// `=verify` keeps the pixel compare path of retained reuse.
+pub(super) fn stream_damage_relax_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = DAMAGE_RELAX_OVERRIDE.with(Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_STREAM_DAMAGE_RELAX").as_deref() {
+            Ok("1" | "true" | "yes") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static DAMAGE_RELAX_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
 pub(super) fn prepared_list_reuse_mode() -> u8 {
     #[cfg(test)]
     if let Some(mode) = PREPARED_LIST_MODE_OVERRIDE.with(Cell::get) {
@@ -466,7 +497,29 @@ fn compute_damage_band(
                 if a.parent != b.parent
                     || (!same_style && !matches!(b.kind, ComponentKind::Text { .. }))
                 {
-                    return Err("container style or parent changed");
+                    // Plan B: a local container change inside the scroller
+                    // expands the damage band (old+new ranges below) instead
+                    // of forcing a full raster. Transparent / overlay /
+                    // outside-scroller cases still fall back.
+                    let relax = stream_damage_relax_mode() != 0;
+                    let inside = |idx: usize| {
+                        layout_results
+                            .scroll_ancestor
+                            .get(idx)
+                            .copied()
+                            .flatten()
+                            == Some(state.scroller)
+                            || idx == state.scroller
+                    };
+                    let local = inside(i)
+                        && a.parent.is_none_or(|p| inside(p) || p == state.scroller)
+                        && b.parent.is_none_or(|p| inside(p) || p == state.scroller);
+                    if !(relax && local) {
+                        return Err("container style or parent changed");
+                    }
+                    if stream_damage_relax_mode() == 2 {
+                        w3cos_dom::verify_hit!("W3COS_STREAM_DAMAGE_RELAX");
+                    }
                 }
             }
             // Root, html/body and the scroller itself are often journaled as
@@ -680,7 +733,7 @@ fn try_render_early_inner(
     layout_results: &layout::LayoutResults,
     changes: Option<&crate::incremental_layout::PaintChanges>,
 ) -> std::result::Result<(usize, usize), &'static str> {
-    let (top, bottom, delta) = compute_damage_band(
+    let (mut top, mut bottom, mut delta) = compute_damage_band(
         previous,
         state,
         scroll_info,
@@ -696,67 +749,100 @@ fn try_render_early_inner(
         .nodes
         .get(state.scroller)
         .is_some_and(|n| n.style.as_style().background.a == 255);
-    let scroller_key = (delta != 0.0).then(|| artifact.paint_order_key(state.scroller));
+    let mut shift_delta = delta;
+    let mut soft_nonuniform = false;
+    let scroller_key = (shift_delta != 0.0).then(|| artifact.paint_order_key(state.scroller));
 
     let mut band_candidates: Vec<Node<'_>> = Vec::new();
     let mut touched_tables: Vec<usize> = Vec::new();
-
-    for (idx, rect) in artifact.rect_by_index.iter().enumerate() {
-        let Some(rect) = *rect else {
-            continue;
-        };
-        let Some(node) = artifact.nodes.get(idx) else {
-            continue;
-        };
-        let kind = &node.kind;
-        let style = node.style.as_style();
-        if !plain(kind) {
-            return Err("dynamic or replaced paint content");
-        }
-        let (visual, expanded, y0, y1, on_screen) =
-            node_visual_bounds(idx, rect, style, state, scroll_info, artifact);
-        if on_screen && !simple(style) {
-            return Err("visible paint effect");
-        }
-        if delta != 0.0 && idx != state.scroller {
-            let inside =
-                layout_results.scroll_ancestor.get(idx).copied().flatten() == Some(state.scroller);
-            if inside
-                && (matches!(style.position, Position::Fixed | Position::Sticky)
-                    || style.opacity < 0.999)
-            {
-                return Err("fixed, sticky or translucent scrolled content");
+    // Plan B: if a nonuniform backdrop blocks shifting, keep pixels outside
+    // the scroller clip and repaint the whole clip without a shift.
+    let mut pass = 0;
+    loop {
+        band_candidates.clear();
+        touched_tables.clear();
+        soft_nonuniform = false;
+        for (idx, rect) in artifact.rect_by_index.iter().enumerate() {
+            let Some(rect) = *rect else {
+                continue;
+            };
+            let Some(node) = artifact.nodes.get(idx) else {
+                continue;
+            };
+            let kind = &node.kind;
+            let style = node.style.as_style();
+            if !plain(kind) {
+                return Err("dynamic or replaced paint content");
             }
-            if !inside && on_screen && intersects(expanded, c) {
-                if style.border_collapse()
-                    && crate::table_paint::owner(artifact, idx, style).is_some()
+            let (visual, expanded, y0, y1, on_screen) =
+                node_visual_bounds(idx, rect, style, state, scroll_info, artifact);
+            if on_screen && !simple(style) {
+                return Err("visible paint effect");
+            }
+            if shift_delta != 0.0 && idx != state.scroller {
+                let inside = layout_results.scroll_ancestor.get(idx).copied().flatten()
+                    == Some(state.scroller);
+                if inside
+                    && (matches!(style.position, Position::Fixed | Position::Sticky)
+                        || style.opacity < 0.999)
                 {
-                    return Err("collapsed table outside scroller");
+                    return Err("fixed, sticky or translucent scrolled content");
                 }
-                let key = artifact.paint_order_key(idx);
-                let scroller_key = scroller_key.unwrap_or(&[]);
-                let after_scroller =
-                    key > scroller_key || (key == scroller_key && idx > state.scroller);
-                check_scroll_overlay_or_bg(
-                    kind,
-                    style,
-                    visual,
-                    after_scroller,
-                    scroller_opaque,
-                    c,
-                )?;
+                if !inside && on_screen && intersects(expanded, c) {
+                    if style.border_collapse()
+                        && crate::table_paint::owner(artifact, idx, style).is_some()
+                    {
+                        return Err("collapsed table outside scroller");
+                    }
+                    let key = artifact.paint_order_key(idx);
+                    let scroller_key = scroller_key.unwrap_or(&[]);
+                    let after_scroller =
+                        key > scroller_key || (key == scroller_key && idx > state.scroller);
+                    if let Err(reason) = check_scroll_overlay_or_bg(
+                        kind,
+                        style,
+                        visual,
+                        after_scroller,
+                        scroller_opaque,
+                        c,
+                    ) {
+                        if reason == "nonuniform background behind scroller"
+                            && stream_damage_relax_mode() != 0
+                            && pass == 0
+                        {
+                            soft_nonuniform = true;
+                            break;
+                        }
+                        return Err(reason);
+                    }
+                }
             }
-        }
-        if top < bottom && y0 < bottom as f32 && y1 > top as f32 && on_screen {
-            band_candidates.push((idx, rect, kind, style));
-            if style.border_collapse() {
-                if let Some(owner) = crate::table_paint::owner(artifact, idx, style) {
-                    if !touched_tables.contains(&owner) {
-                        touched_tables.push(owner);
+            if top < bottom && y0 < bottom as f32 && y1 > top as f32 && on_screen {
+                band_candidates.push((idx, rect, kind, style));
+                if style.border_collapse() {
+                    if let Some(owner) = crate::table_paint::owner(artifact, idx, style) {
+                        if !touched_tables.contains(&owner) {
+                            touched_tables.push(owner);
+                        }
                     }
                 }
             }
         }
+        if soft_nonuniform {
+            shift_delta = 0.0;
+            delta = 0.0;
+            let clip_top = (c.y.floor().max(0.0) as usize).min(state.height as usize);
+            let clip_bottom =
+                ((c.y + c.height).ceil().max(0.0) as usize).min(state.height as usize);
+            top = clip_top;
+            bottom = clip_bottom;
+            if stream_damage_relax_mode() == 2 {
+                w3cos_dom::verify_hit!("W3COS_STREAM_DAMAGE_RELAX");
+            }
+            pass = 1;
+            continue;
+        }
+        break;
     }
 
     if top >= bottom || band_candidates.is_empty() {
