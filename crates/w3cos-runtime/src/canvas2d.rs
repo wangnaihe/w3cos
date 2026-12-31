@@ -106,6 +106,335 @@ fn drop_renderer_texture(pixels_id: usize) {
 pub enum CanvasStyle {
     Color(u8, u8, u8, u8), // r, g, b, a
     Transparent,
+    Gradient(CanvasGradientPaint),
+    Pattern(CanvasPatternPaint),
+    /// Recorded gradient/pattern whose source cannot be sampled.
+    /// Painting must warn and leave destination pixels unchanged.
+    UnsupportedPaint,
+}
+
+/// Color stop recorded by `CanvasGradient.addColorStop()`.
+#[derive(Debug, Clone, Copy)]
+pub struct CanvasColorStop {
+    pub offset: f32,
+    pub color: (u8, u8, u8, u8),
+}
+
+/// Linear, radial, or conic gradient geometry plus ordered stops.
+#[derive(Debug, Clone)]
+pub struct CanvasGradientPaint {
+    pub kind: CanvasGradientKind,
+    pub stops: Vec<CanvasColorStop>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CanvasGradientKind {
+    Linear {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+    },
+    Radial {
+        x0: f32,
+        y0: f32,
+        r0: f32,
+        x1: f32,
+        y1: f32,
+        r1: f32,
+    },
+    Conic {
+        start_angle: f32,
+        x: f32,
+        y: f32,
+    },
+}
+
+/// Pattern repetition recorded by `createPattern()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternRepetition {
+    Repeat,
+    RepeatX,
+    RepeatY,
+    NoRepeat,
+}
+
+impl PatternRepetition {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "repeat" => Some(Self::Repeat),
+            "repeat-x" => Some(Self::RepeatX),
+            "repeat-y" => Some(Self::RepeatY),
+            "no-repeat" => Some(Self::NoRepeat),
+            _ => None,
+        }
+    }
+}
+
+/// Raster pattern sampled from a canvas-backed source.
+#[derive(Debug, Clone)]
+pub struct CanvasPatternPaint {
+    pub pixels: Arc<[u8]>,
+    pub width: u32,
+    pub height: u32,
+    pub repetition: PatternRepetition,
+    /// Pattern-space → user-space matrix `[a, b, c, d, e, f]`.
+    pub transform: [f32; 6],
+}
+
+impl CanvasGradientPaint {
+    pub fn linear(x0: f32, y0: f32, x1: f32, y1: f32, stops: Vec<CanvasColorStop>) -> Self {
+        Self {
+            kind: CanvasGradientKind::Linear { x0, y0, x1, y1 },
+            stops,
+        }
+    }
+
+    pub fn radial(
+        x0: f32,
+        y0: f32,
+        r0: f32,
+        x1: f32,
+        y1: f32,
+        r1: f32,
+        stops: Vec<CanvasColorStop>,
+    ) -> Self {
+        Self {
+            kind: CanvasGradientKind::Radial {
+                x0,
+                y0,
+                r0,
+                x1,
+                y1,
+                r1,
+            },
+            stops,
+        }
+    }
+
+    pub fn conic(start_angle: f32, x: f32, y: f32, stops: Vec<CanvasColorStop>) -> Self {
+        Self {
+            kind: CanvasGradientKind::Conic { start_angle, x, y },
+            stops,
+        }
+    }
+
+    fn sample(&self, x: f32, y: f32) -> Option<(u8, u8, u8, u8)> {
+        let t = match self.kind {
+            CanvasGradientKind::Linear { x0, y0, x1, y1 } => {
+                sample_linear_offset(x0, y0, x1, y1, x, y)?
+            }
+            CanvasGradientKind::Radial {
+                x0,
+                y0,
+                r0,
+                x1,
+                y1,
+                r1,
+            } => sample_radial_offset(x0, y0, r0, x1, y1, r1, x, y)?,
+            CanvasGradientKind::Conic {
+                start_angle,
+                x: cx,
+                y: cy,
+            } => sample_conic_offset(start_angle, cx, cy, x, y),
+        };
+        interpolate_color_stops(&self.stops, t)
+    }
+}
+
+impl CanvasPatternPaint {
+    pub fn new(pixels: Vec<u8>, width: u32, height: u32, repetition: PatternRepetition) -> Self {
+        Self {
+            pixels: Arc::from(pixels),
+            width,
+            height,
+            repetition,
+            transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        }
+    }
+
+    pub fn with_transform(mut self, transform: [f32; 6]) -> Self {
+        self.transform = transform;
+        self
+    }
+
+    fn sample(&self, x: f32, y: f32) -> Option<(u8, u8, u8, u8)> {
+        if self.width == 0
+            || self.height == 0
+            || self.pixels.len() < (self.width * self.height * 4) as usize
+        {
+            return None;
+        }
+        let (u, v) = inverse_transform_point(self.transform, x, y)?;
+        let width = self.width as f32;
+        let height = self.height as f32;
+        let (sample_x, sample_y) = match self.repetition {
+            PatternRepetition::Repeat => (u.rem_euclid(width), v.rem_euclid(height)),
+            PatternRepetition::RepeatX => {
+                if !(0.0..height).contains(&v) {
+                    return Some((0, 0, 0, 0));
+                }
+                (u.rem_euclid(width), v)
+            }
+            PatternRepetition::RepeatY => {
+                if !(0.0..width).contains(&u) {
+                    return Some((0, 0, 0, 0));
+                }
+                (u, v.rem_euclid(height))
+            }
+            PatternRepetition::NoRepeat => {
+                if !(0.0..width).contains(&u) || !(0.0..height).contains(&v) {
+                    return Some((0, 0, 0, 0));
+                }
+                (u, v)
+            }
+        };
+        let px = (sample_x.floor() as i32).clamp(0, self.width as i32 - 1) as u32;
+        let py = (sample_y.floor() as i32).clamp(0, self.height as i32 - 1) as u32;
+        let index = ((py * self.width + px) * 4) as usize;
+        Some((
+            self.pixels[index],
+            self.pixels[index + 1],
+            self.pixels[index + 2],
+            self.pixels[index + 3],
+        ))
+    }
+}
+
+fn sample_linear_offset(x0: f32, y0: f32, x1: f32, y1: f32, x: f32, y: f32) -> Option<f32> {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let length_sq = dx * dx + dy * dy;
+    if length_sq <= f32::EPSILON {
+        return None;
+    }
+    Some((((x - x0) * dx + (y - y0) * dy) / length_sq).clamp(0.0, 1.0))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_radial_offset(
+    x0: f32,
+    y0: f32,
+    r0: f32,
+    x1: f32,
+    y1: f32,
+    r1: f32,
+    x: f32,
+    y: f32,
+) -> Option<f32> {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let dr = r1 - r0;
+    let px = x - x0;
+    let py = y - y0;
+    let a = dx * dx + dy * dy - dr * dr;
+    let b = -2.0 * (px * dx + py * dy + r0 * dr);
+    let c = px * px + py * py - r0 * r0;
+    let root_ok = |t: f32| r0 + t * dr >= -1.0e-6;
+    let t = if a.abs() <= 1.0e-6 {
+        if b.abs() <= 1.0e-6 {
+            return None;
+        }
+        let t = -c / b;
+        if !root_ok(t) {
+            return None;
+        }
+        t
+    } else {
+        let disc = b * b - 4.0 * a * c;
+        if disc < 0.0 {
+            return None;
+        }
+        let sqrt_disc = disc.sqrt();
+        let t1 = (-b + sqrt_disc) / (2.0 * a);
+        let t2 = (-b - sqrt_disc) / (2.0 * a);
+        match (root_ok(t1), root_ok(t2)) {
+            (true, true) => t1.max(t2),
+            (true, false) => t1,
+            (false, true) => t2,
+            (false, false) => return None,
+        }
+    };
+    Some(t.clamp(0.0, 1.0))
+}
+
+fn sample_conic_offset(start_angle: f32, cx: f32, cy: f32, x: f32, y: f32) -> f32 {
+    const TAU: f32 = std::f32::consts::TAU;
+    let angle = (y - cy).atan2(x - cx) - start_angle;
+    let wrapped = angle.rem_euclid(TAU);
+    wrapped / TAU
+}
+
+fn interpolate_color_stops(stops: &[CanvasColorStop], t: f32) -> Option<(u8, u8, u8, u8)> {
+    if stops.is_empty() {
+        return None;
+    }
+    if t <= stops[0].offset {
+        return Some(stops[0].color);
+    }
+    if let Some(last) = stops.last() {
+        if t >= last.offset {
+            return Some(last.color);
+        }
+    }
+    for window in stops.windows(2) {
+        let start = window[0];
+        let end = window[1];
+        if t >= start.offset && t <= end.offset {
+            if (end.offset - start.offset).abs() <= f32::EPSILON {
+                return Some(end.color);
+            }
+            let u = (t - start.offset) / (end.offset - start.offset);
+            return Some(lerp_rgba(start.color, end.color, u));
+        }
+    }
+    stops.last().map(|stop| stop.color)
+}
+
+fn lerp_rgba(start: (u8, u8, u8, u8), end: (u8, u8, u8, u8), t: f32) -> (u8, u8, u8, u8) {
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    (
+        mix(start.0, end.0),
+        mix(start.1, end.1),
+        mix(start.2, end.2),
+        mix(start.3, end.3),
+    )
+}
+
+fn inverse_transform_point(transform: [f32; 6], x: f32, y: f32) -> Option<(f32, f32)> {
+    let [a, b, c, d, e, f] = transform;
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() <= f32::EPSILON {
+        return None;
+    }
+    let u = (d * x - c * y + (c * f - d * e)) / det;
+    let v = (-b * x + a * y + (b * e - a * f)) / det;
+    if !u.is_finite() || !v.is_finite() {
+        return None;
+    }
+    Some((u, v))
+}
+
+thread_local! {
+    static UNPAINTABLE_STYLE_WARNED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn warn_unpaintable_paint_style() {
+    let first = UNPAINTABLE_STYLE_WARNED.with(|cell| {
+        let previous = cell.get();
+        cell.set(true);
+        !previous
+    });
+    if first {
+        eprintln!(
+            "[w3cos] warning: CanvasGradient and CanvasPattern raster paint skipped because the \
+             paint source is missing or unsupported; pixels are left unchanged"
+        );
+    }
+}
+
+pub(crate) fn take_unpaintable_paint_warning() -> bool {
+    UNPAINTABLE_STYLE_WARNED.with(|cell| cell.replace(false))
 }
 
 impl CanvasStyle {
@@ -207,8 +536,31 @@ impl CanvasStyle {
     pub fn to_rgba(&self) -> (u8, u8, u8, u8) {
         match self {
             Self::Color(r, g, b, a) => (*r, *g, *b, *a),
-            Self::Transparent => (0, 0, 0, 0),
+            Self::Transparent | Self::UnsupportedPaint => (0, 0, 0, 0),
+            Self::Gradient(gradient) => gradient
+                .stops
+                .first()
+                .map(|stop| stop.color)
+                .unwrap_or((0, 0, 0, 255)),
+            Self::Pattern(pattern) => pattern.sample(0.5, 0.5).unwrap_or((0, 0, 0, 0)),
         }
+    }
+
+    fn sample(&self, x: f32, y: f32) -> Option<(u8, u8, u8, u8)> {
+        match self {
+            Self::Color(r, g, b, a) => Some((*r, *g, *b, *a)),
+            Self::Transparent => Some((0, 0, 0, 0)),
+            Self::Gradient(gradient) => gradient.sample(x, y),
+            Self::Pattern(pattern) => pattern.sample(x, y),
+            Self::UnsupportedPaint => None,
+        }
+    }
+
+    fn is_sampled_paint(&self) -> bool {
+        matches!(
+            self,
+            Self::Gradient(_) | Self::Pattern(_) | Self::UnsupportedPaint
+        )
     }
 }
 
@@ -540,8 +892,14 @@ impl CanvasRenderingContext2D {
     pub fn set_fill_style(&mut self, style: &str) {
         self.state.fill_style = CanvasStyle::from_str(style);
     }
+    pub fn set_fill_paint(&mut self, style: CanvasStyle) {
+        self.state.fill_style = style;
+    }
     pub fn set_stroke_style(&mut self, style: &str) {
         self.state.stroke_style = CanvasStyle::from_str(style);
+    }
+    pub fn set_stroke_paint(&mut self, style: CanvasStyle) {
+        self.state.stroke_style = style;
     }
     pub fn set_line_width(&mut self, w: f32) {
         self.state.line_width = w;
@@ -679,14 +1037,13 @@ impl CanvasRenderingContext2D {
 
     /// `ctx.fillRect(x, y, w, h)`
     pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        let (r, g, b, a) = self.state.fill_style.to_rgba();
-        let alpha = (a as f32 / 255.0 * self.state.global_alpha).clamp(0.0, 1.0);
+        let style = self.state.fill_style.clone();
         let [_ta, _tb, _tc, _td, tx, ty] = self.state.transform;
         let x0 = (x + tx) as i32;
         let y0 = (y + ty) as i32;
         let x1 = (x + w + tx) as i32;
         let y1 = (y + h + ty) as i32;
-        self.fill_rect_pixels(x0, y0, x1, y1, r, g, b, alpha);
+        self.fill_rect_with_style(x0, y0, x1, y1, &style);
     }
 
     /// `ctx.clearRect(x, y, w, h)` — set pixels to transparent black.
@@ -711,17 +1068,16 @@ impl CanvasRenderingContext2D {
     /// `ctx.strokeRect(x, y, w, h)` — draw rectangle outline.
     pub fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
         let lw = self.state.line_width.max(1.0);
-        let (r, g, b, a) = self.state.stroke_style.to_rgba();
-        let alpha = (a as f32 / 255.0 * self.state.global_alpha).clamp(0.0, 1.0);
+        let style = self.state.stroke_style.clone();
         let [_ta, _tb, _tc, _td, tx, ty] = self.state.transform;
         let x0 = x + tx;
         let y0 = y + ty;
         let x1 = x + w + tx;
         let y1 = y + h + ty;
-        self.draw_line(x0, y0, x1, y0, lw, r, g, b, alpha);
-        self.draw_line(x1, y0, x1, y1, lw, r, g, b, alpha);
-        self.draw_line(x1, y1, x0, y1, lw, r, g, b, alpha);
-        self.draw_line(x0, y1, x0, y0, lw, r, g, b, alpha);
+        self.draw_line(x0, y0, x1, y0, lw, &style);
+        self.draw_line(x1, y0, x1, y1, lw, &style);
+        self.draw_line(x1, y1, x0, y1, lw, &style);
+        self.draw_line(x0, y1, x0, y0, lw, &style);
     }
 
     // ── Fill / Stroke path ────────────────────────────────────────────────
@@ -740,8 +1096,7 @@ impl CanvasRenderingContext2D {
 
     /// `ctx.fill(path)` — fill a `Path2D` object.
     pub fn fill_path(&mut self, path: &Path2D) {
-        let (r, g, b, a) = self.state.fill_style.to_rgba();
-        let alpha = (a as f32 / 255.0 * self.state.global_alpha).clamp(0.0, 1.0);
+        let style = self.state.fill_style.clone();
         let [_ta, _tb, _tc, _td, tx, ty] = self.state.transform;
         // Rasterise path ops — rect is the common case for editors
         for op in &path.ops {
@@ -750,15 +1105,14 @@ impl CanvasRenderingContext2D {
                 let y0 = (*y + ty) as i32;
                 let x1 = (*x + *w + tx) as i32;
                 let y1 = (*y + *h + ty) as i32;
-                self.fill_rect_pixels(x0, y0, x1, y1, r, g, b, alpha);
+                self.fill_rect_with_style(x0, y0, x1, y1, &style);
             }
         }
     }
 
     /// `ctx.stroke(path)` — stroke a `Path2D` object.
     pub fn stroke_path(&mut self, path: &Path2D) {
-        let (r, g, b, a) = self.state.stroke_style.to_rgba();
-        let alpha = (a as f32 / 255.0 * self.state.global_alpha).clamp(0.0, 1.0);
+        let style = self.state.stroke_style.clone();
         let [_ta, _tb, _tc, _td, tx, ty] = self.state.transform;
         let lw = self.state.line_width.max(1.0);
         let mut cur_x = 0.0f32;
@@ -770,7 +1124,7 @@ impl CanvasRenderingContext2D {
                     cur_y = *y;
                 }
                 PathOp::LineTo(x, y) => {
-                    self.draw_line(cur_x + tx, cur_y + ty, *x + tx, *y + ty, lw, r, g, b, alpha);
+                    self.draw_line(cur_x + tx, cur_y + ty, *x + tx, *y + ty, lw, &style);
                     cur_x = *x;
                     cur_y = *y;
                 }
@@ -779,10 +1133,10 @@ impl CanvasRenderingContext2D {
                     let y0 = *y + ty;
                     let x1 = x0 + *w;
                     let y1 = y0 + *h;
-                    self.draw_line(x0, y0, x1, y0, lw, r, g, b, alpha);
-                    self.draw_line(x1, y0, x1, y1, lw, r, g, b, alpha);
-                    self.draw_line(x1, y1, x0, y1, lw, r, g, b, alpha);
-                    self.draw_line(x0, y1, x0, y0, lw, r, g, b, alpha);
+                    self.draw_line(x0, y0, x1, y0, lw, &style);
+                    self.draw_line(x1, y0, x1, y1, lw, &style);
+                    self.draw_line(x1, y1, x0, y1, lw, &style);
+                    self.draw_line(x0, y1, x0, y0, lw, &style);
                 }
                 _ => {}
             }
@@ -795,8 +1149,7 @@ impl CanvasRenderingContext2D {
     /// Uses a simple bitmap glyph approximation; replace with fontdue/parley
     /// integration for production-quality text rendering.
     pub fn fill_text(&mut self, text: &str, x: f32, y: f32, _max_width: Option<f32>) {
-        let (r, g, b, a) = self.state.fill_style.to_rgba();
-        let alpha = (a as f32 / 255.0 * self.state.global_alpha).clamp(0.0, 1.0);
+        let style = self.state.fill_style.clone();
         let [_ta, _tb, _tc, _td, tx, ty] = self.state.transform;
         let char_w = (self.state.font_size * 0.6) as i32;
         let char_h = self.state.font_size as i32;
@@ -811,7 +1164,7 @@ impl CanvasRenderingContext2D {
         for _ in text.chars() {
             // Placeholder: draw a filled rectangle per character.
             // Real implementation hooks into fontdue/parley glyph cache.
-            self.fill_rect_pixels(cx, cy, cx + char_w - 1, cy + char_h, r, g, b, alpha);
+            self.fill_rect_with_style(cx, cy, cx + char_w - 1, cy + char_h, &style);
             cx += char_w;
         }
     }
@@ -985,6 +1338,38 @@ impl CanvasRenderingContext2D {
 
     // ── Internal helpers ──────────────────────────────────────────────────
 
+    fn fill_rect_with_style(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, style: &CanvasStyle) {
+        if matches!(style, CanvasStyle::UnsupportedPaint) {
+            warn_unpaintable_paint_style();
+            return;
+        }
+        if style.is_sampled_paint() {
+            self.mark_pixels_dirty();
+            let tx = self.state.transform[4];
+            let ty = self.state.transform[5];
+            let global_alpha = self.state.global_alpha;
+            let w = self.width as i32;
+            let h = self.height as i32;
+            for py in y0.max(0)..y1.min(h) {
+                for px in x0.max(0)..x1.min(w) {
+                    let Some((r, g, b, a)) =
+                        style.sample(px as f32 + 0.5 - tx, py as f32 + 0.5 - ty)
+                    else {
+                        continue;
+                    };
+                    let alpha = (a as f32 / 255.0 * global_alpha).clamp(0.0, 1.0);
+                    if alpha > 0.0 {
+                        self.blend_pixel(px as u32, py as u32, r, g, b, alpha);
+                    }
+                }
+            }
+            return;
+        }
+        let (r, g, b, a) = style.to_rgba();
+        let alpha = (a as f32 / 255.0 * self.state.global_alpha).clamp(0.0, 1.0);
+        self.fill_rect_pixels(x0, y0, x1, y1, r, g, b, alpha);
+    }
+
     fn fill_rect_pixels(
         &mut self,
         x0: i32,
@@ -1033,18 +1418,7 @@ impl CanvasRenderingContext2D {
     }
 
     /// Bresenham line drawing with line width.
-    fn draw_line(
-        &mut self,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-        lw: f32,
-        r: u8,
-        g: u8,
-        b: u8,
-        alpha: f32,
-    ) {
+    fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, lw: f32, style: &CanvasStyle) {
         let dx = (x1 - x0).abs();
         let dy = (y1 - y0).abs();
         let steps = dx.max(dy) as i32;
@@ -1074,16 +1448,7 @@ impl CanvasRenderingContext2D {
             }
             let px = (x0 + t * (x1 - x0)) as i32;
             let py = (y0 + t * (y1 - y0)) as i32;
-            self.fill_rect_pixels(
-                px - half,
-                py - half,
-                px + half + 1,
-                py + half + 1,
-                r,
-                g,
-                b,
-                alpha,
-            );
+            self.fill_rect_with_style(px - half, py - half, px + half + 1, py + half + 1, style);
         }
     }
 }
@@ -1223,5 +1588,200 @@ mod tests {
         assert_eq!(r, 255);
         assert_eq!(g, 0);
         assert_eq!(b, 0);
+    }
+
+    fn red_blue_stops() -> Vec<CanvasColorStop> {
+        vec![
+            CanvasColorStop {
+                offset: 0.0,
+                color: (255, 0, 0, 255),
+            },
+            CanvasColorStop {
+                offset: 1.0,
+                color: (0, 0, 255, 255),
+            },
+        ]
+    }
+
+    #[test]
+    fn linear_gradient_fill_and_stroke_paint_pixels() {
+        let mut ctx = CanvasRenderingContext2D::new(8, 1);
+        ctx.set_fill_paint(CanvasStyle::Gradient(CanvasGradientPaint::linear(
+            0.0,
+            0.0,
+            8.0,
+            0.0,
+            red_blue_stops(),
+        )));
+        ctx.fill_rect(0.0, 0.0, 8.0, 1.0);
+        let left = ctx.get_image_data(0, 0, 1, 1).data;
+        let right = ctx.get_image_data(7, 0, 1, 1).data;
+        assert!(
+            left[0] > 200 && left[2] < 80,
+            "start of linear gradient is red, got {left:?}"
+        );
+        assert!(
+            right[2] > 200 && right[0] < 80,
+            "end of linear gradient is blue, got {right:?}"
+        );
+
+        let mut stroke = CanvasRenderingContext2D::new(8, 3);
+        stroke.set_stroke_paint(CanvasStyle::Gradient(CanvasGradientPaint::linear(
+            0.0,
+            0.0,
+            8.0,
+            0.0,
+            red_blue_stops(),
+        )));
+        stroke.set_line_width(1.0);
+        stroke.stroke_rect(0.0, 1.0, 8.0, 1.0);
+        let stroke_left = stroke.get_image_data(0, 1, 1, 1).data;
+        let stroke_right = stroke.get_image_data(7, 1, 1, 1).data;
+        assert!(stroke_left[0] > 200 && stroke_left[3] > 0);
+        assert!(stroke_right[2] > 200 && stroke_right[3] > 0);
+    }
+
+    #[test]
+    fn radial_and_conic_gradients_paint_distinct_pixels() {
+        let mut radial = CanvasRenderingContext2D::new(16, 16);
+        radial.set_fill_paint(CanvasStyle::Gradient(CanvasGradientPaint::radial(
+            8.0,
+            8.0,
+            0.0,
+            8.0,
+            8.0,
+            8.0,
+            red_blue_stops(),
+        )));
+        radial.fill_rect(0.0, 0.0, 16.0, 16.0);
+        let center = radial.get_image_data(8, 8, 1, 1).data;
+        let edge = radial.get_image_data(15, 8, 1, 1).data;
+        assert!(
+            center[0] > 200 && center[2] < 80,
+            "radial center is red, got {center:?}"
+        );
+        assert!(
+            edge[2] > 200 && edge[0] < 80,
+            "radial edge is blue, got {edge:?}"
+        );
+
+        let mut conic = CanvasRenderingContext2D::new(16, 16);
+        conic.set_fill_paint(CanvasStyle::Gradient(CanvasGradientPaint::conic(
+            0.0,
+            8.0,
+            8.0,
+            red_blue_stops(),
+        )));
+        conic.fill_rect(0.0, 0.0, 16.0, 16.0);
+        let east = conic.get_image_data(15, 8, 1, 1).data;
+        let west = conic.get_image_data(0, 8, 1, 1).data;
+        assert!(
+            east[0] > 200 && east[2] < 80,
+            "conic east (angle 0) is red, got {east:?}"
+        );
+        assert!(
+            west[2] > east[2] && west[0] < east[0],
+            "conic west is bluer than east, east={east:?} west={west:?}"
+        );
+    }
+
+    #[test]
+    fn pattern_repetition_modes_paint_source_pixels() {
+        let source = vec![255, 0, 0, 255, 0, 0, 255, 255];
+        let mut repeat = CanvasRenderingContext2D::new(4, 2);
+        repeat.set_fill_paint(CanvasStyle::Pattern(CanvasPatternPaint::new(
+            source.clone(),
+            2,
+            1,
+            PatternRepetition::Repeat,
+        )));
+        repeat.fill_rect(0.0, 0.0, 4.0, 2.0);
+        assert_eq!(repeat.get_image_data(0, 0, 1, 1).data, [255, 0, 0, 255]);
+        assert_eq!(repeat.get_image_data(1, 0, 1, 1).data, [0, 0, 255, 255]);
+        assert_eq!(repeat.get_image_data(2, 1, 1, 1).data, [255, 0, 0, 255]);
+        assert_eq!(repeat.get_image_data(3, 1, 1, 1).data, [0, 0, 255, 255]);
+
+        let mut repeat_x = CanvasRenderingContext2D::new(4, 2);
+        repeat_x.set_fill_paint(CanvasStyle::Pattern(CanvasPatternPaint::new(
+            source.clone(),
+            2,
+            1,
+            PatternRepetition::RepeatX,
+        )));
+        repeat_x.fill_rect(0.0, 0.0, 4.0, 2.0);
+        assert_eq!(repeat_x.get_image_data(2, 0, 1, 1).data, [255, 0, 0, 255]);
+        assert_eq!(repeat_x.get_image_data(0, 1, 1, 1).data, [0, 0, 0, 0]);
+
+        let mut repeat_y = CanvasRenderingContext2D::new(4, 2);
+        repeat_y.set_fill_paint(CanvasStyle::Pattern(CanvasPatternPaint::new(
+            source.clone(),
+            2,
+            1,
+            PatternRepetition::RepeatY,
+        )));
+        repeat_y.fill_rect(0.0, 0.0, 4.0, 2.0);
+        assert_eq!(repeat_y.get_image_data(0, 1, 1, 1).data, [255, 0, 0, 255]);
+        assert_eq!(repeat_y.get_image_data(2, 0, 1, 1).data, [0, 0, 0, 0]);
+
+        let mut no_repeat = CanvasRenderingContext2D::new(4, 2);
+        no_repeat.set_fill_paint(CanvasStyle::Pattern(CanvasPatternPaint::new(
+            source,
+            2,
+            1,
+            PatternRepetition::NoRepeat,
+        )));
+        no_repeat.fill_rect(0.0, 0.0, 4.0, 2.0);
+        assert_eq!(no_repeat.get_image_data(1, 0, 1, 1).data, [0, 0, 255, 255]);
+        assert_eq!(no_repeat.get_image_data(2, 0, 1, 1).data, [0, 0, 0, 0]);
+        assert_eq!(no_repeat.get_image_data(0, 1, 1, 1).data, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn pattern_transform_and_unpaintable_style_warning() {
+        let source = vec![255, 0, 0, 255, 0, 255, 0, 255];
+        let mut ctx = CanvasRenderingContext2D::new(4, 1);
+        ctx.set_fill_paint(CanvasStyle::Pattern(
+            CanvasPatternPaint::new(source, 2, 1, PatternRepetition::Repeat)
+                .with_transform([2.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        ));
+        ctx.fill_rect(0.0, 0.0, 4.0, 1.0);
+        assert_eq!(ctx.get_image_data(0, 0, 1, 1).data, [255, 0, 0, 255]);
+        assert_eq!(ctx.get_image_data(1, 0, 1, 1).data, [255, 0, 0, 255]);
+        assert_eq!(ctx.get_image_data(2, 0, 1, 1).data, [0, 255, 0, 255]);
+
+        let _ = take_unpaintable_paint_warning();
+        ctx.set_fill_style("#ffffff");
+        ctx.fill_rect(0.0, 0.0, 4.0, 1.0);
+        ctx.set_fill_paint(CanvasStyle::UnsupportedPaint);
+        ctx.fill_rect(0.0, 0.0, 4.0, 1.0);
+        assert_eq!(ctx.get_image_data(0, 0, 1, 1).data, [255, 255, 255, 255]);
+        assert!(
+            take_unpaintable_paint_warning(),
+            "missing/unsupported paint sources must emit an explicit warning"
+        );
+        ctx.set_stroke_paint(CanvasStyle::UnsupportedPaint);
+        ctx.stroke_rect(0.0, 0.0, 4.0, 1.0);
+        assert_eq!(ctx.get_image_data(1, 0, 1, 1).data, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn empty_gradient_does_not_invent_pixels() {
+        let _ = take_unpaintable_paint_warning();
+        let mut ctx = CanvasRenderingContext2D::new(2, 2);
+        ctx.set_fill_style("#00ff00");
+        ctx.fill_rect(0.0, 0.0, 2.0, 2.0);
+        ctx.set_fill_paint(CanvasStyle::Gradient(CanvasGradientPaint::linear(
+            0.0,
+            0.0,
+            2.0,
+            0.0,
+            Vec::new(),
+        )));
+        ctx.fill_rect(0.0, 0.0, 2.0, 2.0);
+        assert_eq!(ctx.get_image_data(0, 0, 1, 1).data, [0, 255, 0, 255]);
+        assert!(
+            !take_unpaintable_paint_warning(),
+            "empty stops are transparent, not an unsupported-source warning"
+        );
     }
 }

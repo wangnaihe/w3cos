@@ -168,13 +168,6 @@ pub fn canvas_pattern_class() -> Value {
                 "__w3cos_transform",
                 args.first().cloned().unwrap_or(Value::Undefined),
             );
-            static WARNING: Once = Once::new();
-            WARNING.call_once(|| {
-                eprintln!(
-                    "[w3cos] warning: CanvasPattern.setTransform() retains the transform for \
-                     compatibility; patterned raster paint requires renderer integration"
-                );
-            });
             Value::Undefined
         }),
     );
