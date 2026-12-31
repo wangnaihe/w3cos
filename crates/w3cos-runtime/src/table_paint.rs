@@ -68,7 +68,7 @@ fn atomic(style: &Style) -> bool {
             .is_some_and(|value| !value.trim().eq_ignore_ascii_case("none"))
 }
 
-fn owner(artifact: &PaintArtifact, index: usize, style: &Style) -> Option<usize> {
+pub(crate) fn owner(artifact: &PaintArtifact, index: usize, style: &Style) -> Option<usize> {
     layer(style.display)?;
     if !style.border_collapse() {
         return None;
