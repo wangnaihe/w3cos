@@ -4,7 +4,8 @@
         feature = "web-geolocation",
         feature = "host-speech-synthesis",
         feature = "host-web-share",
-        feature = "host-media-session"
+        feature = "host-media-session",
+        feature = "host-permissions"
     )
 ))]
 extern crate objc2_06 as objc2;
@@ -190,6 +191,7 @@ mod overscroll;
 pub mod paint_artifact;
 pub mod payment_web;
 pub mod perf;
+pub(crate) mod permission_policy;
 pub mod permissions_web;
 pub mod platform_host;
 pub mod presentation_web;

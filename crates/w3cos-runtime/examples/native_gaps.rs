@@ -25,13 +25,15 @@
 //! this platform has no `/proc` / host_statistics / GetSystemTimes source),
 //! Network Information live connection type (or the static snapshot when
 //! this platform has no `/sys/class/net` / getifaddrs / GetIfEntry source),
+//! Permissions API live host policy (or the conservative snapshot when
+//! this platform has no GeoClue / portal / TCC / AppCapability source),
 //! a TCP echo, a WebNN add, and Gamepad enumeration through the
 //! desktop adapter (or the host snapshot path).
 //! Rasterizes with the CPU renderer.
 //!
 //! ```sh
 //! DISPLAY=:1 cargo +stable run -p w3cos-runtime --example native_gaps \
-//!   --no-default-features --features cpu-render,web-sensors,web-serial,web-midi,web-geolocation,web-bluetooth,web-gamepad,web-media-advanced,web-device-access,host-speech-synthesis,host-web-share,host-media-session
+//!   --no-default-features --features cpu-render,web-sensors,web-serial,web-midi,web-geolocation,web-bluetooth,web-gamepad,web-media-advanced,web-device-access,host-speech-synthesis,host-web-share,host-media-session,host-permissions
 //! ```
 //!
 //! The HID and USB probes do not grant `hid` or `usb`, so `requestDevice`
@@ -263,6 +265,59 @@ fn eyedropper_probe() -> (String, bool) {
         ),
         ok,
     )
+}
+
+fn permissions_probe() -> (String, bool) {
+    w3cos_runtime::permissions_web::reset_realm();
+    w3cos_runtime::capability_gate::reset();
+    let permissions = w3cos_runtime::permissions_web::permissions_value();
+    let status_slot = Rc::new(RefCell::new(Value::Undefined));
+    let status_for_then = Rc::clone(&status_slot);
+    permissions
+        .call_method(
+            "query",
+            vec![Value::object(HashMap::from([(
+                "name".into(),
+                Value::string("camera"),
+            )]))],
+        )
+        .call_method(
+            "then",
+            vec![Value::function(move |_, args| {
+                *status_for_then.borrow_mut() = args[0].clone();
+                Value::Undefined
+            })],
+        );
+    jsdom::drain_microtasks();
+    let status = status_slot.borrow().clone();
+    let initial = status.get_property("state").to_js_string();
+    let changes = Rc::new(RefCell::new(0u32));
+    let changes_for_listener = Rc::clone(&changes);
+    status.call_method(
+        "addEventListener",
+        vec![
+            Value::string("change"),
+            Value::function(move |_, _| {
+                *changes_for_listener.borrow_mut() += 1;
+                Value::Undefined
+            }),
+        ],
+    );
+    let next = if initial == "denied" {
+        "granted"
+    } else {
+        "denied"
+    };
+    let injected = w3cos_runtime::permissions_web::update_permission_state("camera", next);
+    let updated = status.get_property("state").to_js_string();
+    let backend = w3cos_runtime::permissions_web::platform_backend_name();
+    w3cos_runtime::permissions_web::reset_realm();
+    w3cos_runtime::capability_gate::reset();
+    let valid = matches!(initial.as_str(), "granted" | "denied" | "prompt")
+        && injected
+        && updated == next
+        && *changes.borrow() == 1;
+    (format!("{backend} {initial}->{updated}"), valid)
 }
 
 fn network_information_probe() -> (String, bool) {
@@ -835,6 +890,7 @@ fn main() {
     let usb = device_probe("usb");
     let pressure = pressure_probe();
     let netinfo = network_information_probe();
+    let permissions = permissions_probe();
     let eyedropper = eyedropper_probe();
     let badging = badging_probe();
 
@@ -893,6 +949,7 @@ fn main() {
     row("battery", &battery_text, battery_ok);
     row("cpu pressure", &pressure.0, pressure.1);
     row("netinfo", &netinfo.0, netinfo.1);
+    row("permissions", &permissions.0, permissions.1);
     let shortcut_text = format!("hits {}", hits.borrow());
     row("shortcut", &shortcut_text, *hits.borrow() == 1);
     let tray_text = match &tray {

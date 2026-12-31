@@ -2722,483 +2722,477 @@ impl CSSStyleDeclaration {
         self.inline_declarations.push((name.to_string(), value));
     }
 
-    fn overflow_axis_keyword(&self, y: bool) -> String {
-        let clip = if y {
-            self.inner.overflow_clip_y()
-        } else {
-            self.inner.overflow_clip_x()
-        };
-        if clip {
-            return "clip".to_string();
-        }
-        let overflow = if y {
-            self.inner.resolved_overflow_y()
-        } else {
-            self.inner.resolved_overflow_x()
-        };
-        format!("{overflow:?}").to_lowercase()
-    }
-
     pub fn get_property(&self, name: &str) -> String {
-        match css_property_name(name).as_ref() {
-            "text-decoration-color" => self
-                .inner
-                .custom_properties()
-                .as_ref()
-                .and_then(|properties| properties.get(TEXT_DECORATION_COLOR_PROPERTY))
-                .map(str::to_string)
-                .unwrap_or_else(|| "currentcolor".into()),
-            "column-width" => dimension_to_css(&self.inner.column_width()),
-            "column-count" => self
-                .inner
-                .column_count()
-                .map_or_else(|| "auto".into(), |count| count.to_string()),
-            "column-fill" => match self.inner.column_fill() {
-                ColumnFill::Auto => "auto",
-                ColumnFill::Balance => "balance",
-                ColumnFill::BalanceAll => "balance-all",
-            }
-            .into(),
-            "break-before" | "page-break-before" => self
-                .inner
-                .custom_properties()
-                .as_ref()
-                .and_then(|properties| properties.get(BREAK_BEFORE_PROPERTY))
-                .map(str::to_string)
-                .unwrap_or_else(|| "auto".to_string()),
-            "scroll-marker-group" => match self.inner.scroll_marker_group() {
-                ScrollMarkerGroup::None => "none",
-                ScrollMarkerGroup::Before => "before",
-                ScrollMarkerGroup::After => "after",
-            }
-            .into(),
-            "columns" => format!(
-                "{} {}",
-                self.get_property("column-width"),
-                self.get_property("column-count")
-            ),
-            "display" => match self.inner.display {
-                Display::Block => "block".to_string(),
-                Display::FlowRoot => "flow-root".to_string(),
-                Display::Flex => "flex".to_string(),
-                Display::Grid => "grid".to_string(),
-                Display::Inline => "inline".to_string(),
-                Display::InlineBlock => "inline-block".to_string(),
-                Display::InlineFlex => "inline-flex".to_string(),
-                Display::Table => "table".to_string(),
-                Display::InlineTable => "inline-table".to_string(),
-                Display::TableRowGroup => "table-row-group".to_string(),
-                Display::TableHeaderGroup => "table-header-group".to_string(),
-                Display::TableFooterGroup => "table-footer-group".to_string(),
-                Display::TableRow => "table-row".to_string(),
-                Display::TableColumnGroup => "table-column-group".to_string(),
-                Display::TableColumn => "table-column".to_string(),
-                Display::TableCell => "table-cell".to_string(),
-                Display::TableCaption => "table-caption".to_string(),
-                Display::ListItem => "list-item".to_string(),
-                Display::Contents => "contents".to_string(),
-                Display::None => "none".to_string(),
-            },
-            "position" => format!("{:?}", self.inner.position).to_lowercase(),
-            "border-spacing" => format!(
-                "{}px {}px",
-                self.inner.border_spacing_x(),
-                self.inner.border_spacing_y()
-            ),
-            "border-collapse" => {
-                if self.inner.border_collapse() {
-                    "collapse".to_string()
-                } else {
-                    "separate".to_string()
-                }
-            }
-            "table-layout" => {
-                if self.inner.table_layout_fixed() {
-                    "fixed".to_string()
-                } else {
-                    "auto".to_string()
-                }
-            }
-            "empty-cells" => {
-                if self.inner.empty_cells_hide() {
-                    "hide".to_string()
-                } else {
-                    "show".to_string()
-                }
-            }
-            "caption-side" => {
-                if self.inner.caption_side_bottom() {
-                    "bottom".to_string()
-                } else {
-                    "top".to_string()
-                }
-            }
-            "float" => match self.inner.float {
-                Float::None => "none".to_string(),
-                Float::Left => "left".to_string(),
-                Float::Right => "right".to_string(),
-            },
-            "clear" => match self.inner.clear {
-                Clear::None => "none".to_string(),
-                Clear::Left => "left".to_string(),
-                Clear::Right => "right".to_string(),
-                Clear::Both => "both".to_string(),
-            },
-            "vertical-align" => self
-                .inner
-                .custom_properties()
-                .as_ref()
-                .and_then(|properties| properties.get("--w3cos-internal-vertical-align-keyword"))
-                .map(str::to_string)
-                .unwrap_or_else(|| match self.inner.align_self() {
-                    w3cos_std::style::AlignSelf::FlexStart => "top".to_string(),
-                    w3cos_std::style::AlignSelf::FlexEnd => "bottom".to_string(),
-                    w3cos_std::style::AlignSelf::Center => "middle".to_string(),
-                    _ => "baseline".to_string(),
-                }),
-            "font-size" => format!("{}px", self.inner.font_size),
-            "font-variant" => match self.inner.font_variant() {
-                w3cos_std::style::FontVariant::Normal => "normal".to_string(),
-                w3cos_std::style::FontVariant::SmallCaps => "small-caps".to_string(),
-            },
-            "font-kerning" => {
-                if self.inner.font_kerning {
-                    "auto".to_string()
-                } else {
-                    "none".to_string()
-                }
-            }
-            "font-feature-settings" => match self.inner.font_feature_kern {
-                Some(true) => "\"kern\" on".to_string(),
-                Some(false) => "\"kern\" off".to_string(),
-                None => "normal".to_string(),
-            },
-            "color" => format!(
-                "#{:02x}{:02x}{:02x}",
-                self.inner.color.r, self.inner.color.g, self.inner.color.b
-            ),
-            "background-color" => format!(
-                "#{:02x}{:02x}{:02x}",
-                self.inner.background.r, self.inner.background.g, self.inner.background.b
-            ),
-            "background-image" => self
-                .inner
-                .background_image()
-                .clone()
-                .unwrap_or_else(|| "none".to_string()),
-            "list-style-image" => self
-                .inner
-                .custom_properties()
-                .as_ref()
-                .and_then(|properties| properties.get(LIST_IMAGE_PROPERTY))
-                .map(str::to_string)
-                .unwrap_or_else(|| "none".into()),
-            "background-size" => self
-                .inner
-                .background_size()
-                .clone()
-                .unwrap_or_else(|| "auto".to_string()),
-            "background-position" => self
-                .inner
-                .background_position()
-                .clone()
-                .unwrap_or_else(|| "0% 0%".to_string()),
-            "background-repeat" => self
-                .inner
-                .background_repeat()
-                .clone()
-                .unwrap_or_else(|| "repeat".to_string()),
-            "background-origin" => self
-                .inner
-                .background_origin()
-                .clone()
-                .unwrap_or_else(|| "padding-box".to_string()),
-            "background-clip" => self
-                .inner
-                .background_clip()
-                .clone()
-                .unwrap_or_else(|| "border-box".to_string()),
-            "background-attachment" => self
-                .inner
-                .background_attachment()
-                .clone()
-                .unwrap_or_else(|| "scroll".to_string()),
-            "background-blend-mode" => self
-                .inner
-                .background_blend_mode()
-                .clone()
-                .unwrap_or_else(|| "normal".to_string()),
-            "opacity" => format!("{}", self.inner.opacity),
-            "top" => dimension_to_css(&self.inner.top()),
-            "right" => dimension_to_css(&self.inner.right()),
-            "bottom" => dimension_to_css(&self.inner.bottom()),
-            "left" => dimension_to_css(&self.inner.left()),
-            "transform" => transform_to_css(self.inner.transform()),
-            "transition" => self
-                .inner
-                .transition()
-                .as_ref()
-                .map(transition_to_css)
-                .unwrap_or_else(|| "none".to_string()),
-            "animation" => self
-                .inner
-                .animation()
-                .as_ref()
-                .map(animation_to_css)
-                .unwrap_or_else(|| "none".to_string()),
-            "width" => dimension_to_css(&self.inner.width),
-            "height" => dimension_to_css(&self.inner.height),
-            "min-width" => dimension_to_css(&self.inner.min_width()),
-            "min-height" => dimension_to_css(&self.inner.min_height()),
-            "max-width" => dimension_to_css(&self.inner.max_width()),
-            "max-height" => dimension_to_css(&self.inner.max_height()),
-            "text-indent" => dimension_to_css(&self.inner.text_indent()),
-            "text-transform" => match self.inner.text_transform() {
-                w3cos_std::style::TextTransform::None => "none",
-                w3cos_std::style::TextTransform::Capitalize => "capitalize",
-                w3cos_std::style::TextTransform::Uppercase => "uppercase",
-                w3cos_std::style::TextTransform::Lowercase => "lowercase",
-            }
-            .to_string(),
-            "flex-grow" => format!("{}", self.inner.flex_grow()),
-            "flex-shrink" => format!("{}", self.inner.flex_shrink()),
-            "flex-direction" => format!("{:?}", self.inner.flex_direction()).to_lowercase(),
-            "flex-wrap" => self
-                .inner
-                .custom_properties()
-                .as_ref()
-                .and_then(|properties| properties.get(UNRECOGNIZED_FLEX_WRAP_PROPERTY))
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    match self.inner.flex_wrap() {
-                        FlexWrap::NoWrap => "nowrap",
-                        FlexWrap::Wrap => "wrap",
-                        FlexWrap::WrapReverse => "wrap-reverse",
-                    }
-                    .to_string()
-                }),
-            "flex-line-count" => self
-                .inner
-                .custom_properties()
-                .as_ref()
-                .and_then(|properties| properties.get(FLEX_LINE_COUNT_PROPERTY))
-                .map(str::to_string)
-                .unwrap_or_else(|| "1".into()),
-            "justify-content" => format!("{:?}", self.inner.justify_content()).to_lowercase(),
-            "align-items" => format!("{:?}", self.inner.align_items()).to_lowercase(),
-            "overflow"
-                if self.inner.overflow_clip_x()
-                    || self.inner.overflow_clip_y()
-                    || self.inner.overflow_x().is_some()
-                    || self.inner.overflow_y().is_some() =>
-            {
-                let x = self.overflow_axis_keyword(false);
-                let y = self.overflow_axis_keyword(true);
-                if x == y { x } else { format!("{x} {y}") }
-            }
-            "overflow" => format!("{:?}", self.inner.overflow()).to_lowercase(),
-            "resize" => self
-                .inner
-                .custom_properties()
-                .as_ref()
-                .and_then(|properties| properties.get(RESIZE_PROPERTY))
-                .map(str::to_string)
-                .unwrap_or_else(|| "none".into()),
-            // Computed tab-size: a number, or an absolute length in px.
-            "tab-size" => self
-                .inner
-                .custom_properties()
-                .as_ref()
-                .and_then(|properties| properties.get(TAB_SIZE_PROPERTY))
-                .map(str::to_string)
-                .unwrap_or_else(|| "8".into()),
-            "clip" => self.inner.clip().map_or_else(
-                || "auto".to_string(),
-                |clip| {
-                    let side = |value: Option<Dimension>| {
-                        value.map_or_else(|| "auto".to_string(), |value| dimension_to_css(&value))
-                    };
-                    format!(
-                        "rect({}, {}, {}, {})",
-                        side(clip.top),
-                        side(clip.right),
-                        side(clip.bottom),
-                        side(clip.left)
-                    )
-                },
-            ),
-            "overflow-x" => self.overflow_axis_keyword(false),
-            "overflow-y" => self.overflow_axis_keyword(true),
-            "box-sizing" => match self.inner.box_sizing() {
-                BoxSizing::ContentBox => "content-box".to_string(),
-                BoxSizing::BorderBox => "border-box".to_string(),
-            },
-            "will-change" => will_change_to_css(&self.inner.will_change()),
-            "contain" => contain_to_css(self.inner.contain()),
-            "filter" => self
-                .inner
-                .filter()
-                .clone()
-                .unwrap_or_else(|| "none".to_string()),
-            _ => self.box_and_text_property(name).unwrap_or_default(),
-        }
+        get_property_from_style(&self.inner, name)
     }
+}
 
-    fn box_and_text_property(&self, name: &str) -> Option<String> {
-        let style = &self.inner;
-        if let Some(custom) = name.strip_prefix("--") {
-            let _ = custom;
-            return Some(
-                style
-                    .custom_properties()
-                    .as_ref()
-                    .and_then(|properties| properties.get(name))
-                    .map(str::to_string)
-                    .unwrap_or_default(),
-            );
+fn overflow_axis_keyword(style: &Style, y: bool) -> String {
+    let clip = if y {
+        style.overflow_clip_y()
+    } else {
+        style.overflow_clip_x()
+    };
+    if clip {
+        return "clip".to_string();
+    }
+    let overflow = if y {
+        style.resolved_overflow_y()
+    } else {
+        style.resolved_overflow_x()
+    };
+    format!("{overflow:?}").to_lowercase()
+}
+
+fn box_and_text_property(style: &Style, name: &str) -> Option<String> {
+    if let Some(custom) = name.strip_prefix("--") {
+        let _ = custom;
+        return Some(
+            style
+                .custom_properties()
+                .as_ref()
+                .and_then(|properties| properties.get(name))
+                .map(str::to_string)
+                .unwrap_or_default(),
+        );
+    }
+    let kebab = camel_to_kebab_name(name);
+    let name = kebab.as_str();
+    let side = |prefix: &str| -> Option<usize> {
+        match name.strip_prefix(prefix)? {
+            "top" => Some(0),
+            "right" => Some(1),
+            "bottom" => Some(2),
+            "left" => Some(3),
+            _ => None,
         }
-        let kebab = camel_to_kebab_name(name);
-        let name = kebab.as_str();
-        let side = |prefix: &str| -> Option<usize> {
-            match name.strip_prefix(prefix)? {
-                "top" => Some(0),
-                "right" => Some(1),
-                "bottom" => Some(2),
-                "left" => Some(3),
-                _ => None,
-            }
-        };
-        let edge = |edges: &Edges, index: usize| match index {
-            0 => edges.top.clone(),
-            1 => edges.right.clone(),
-            2 => edges.bottom.clone(),
-            _ => edges.left.clone(),
-        };
-        if let Some(index) = side("padding-") {
-            return Some(self.spacing_to_computed_css(&edge(&style.padding, index), false));
-        }
-        if let Some(index) = side("margin-") {
-            return Some(self.spacing_to_computed_css(&edge(&style.margin, index), true));
-        }
-        if let Some(rest) = name.strip_prefix("border-") {
-            let (side_name, part) = rest.split_once('-')?;
-            let index = match side_name {
-                "top" => 0,
-                "right" => 1,
-                "bottom" => 2,
-                "left" => 3,
-                _ => return None,
-            };
-            let line = style.border_styles()[index];
-            return match part {
-                "width" => {
-                    let drawn = !matches!(
-                        line,
-                        None | Some(w3cos_std::style::BorderLineStyle::None)
-                            | Some(w3cos_std::style::BorderLineStyle::Hidden)
-                    );
-                    let width = [
-                        style.border_top_width(),
-                        style.border_right_width(),
-                        style.border_bottom_width(),
-                        style.border_left_width(),
-                    ][index]
-                        .unwrap_or(style.border_width());
-                    Some(format!("{}px", if drawn { width } else { 0.0 }))
-                }
-                "style" => Some(line.map_or_else(
-                    || "none".to_string(),
-                    |line| debug_kebab(&format!("{line:?}")),
-                )),
-                "color" => {
-                    let current = style
-                        .border_current_color()
-                        .is_some_and(|sides| sides[index]);
-                    let color = if current {
-                        style.color
-                    } else {
-                        [
-                            style.border_top_color(),
-                            style.border_right_color(),
-                            style.border_bottom_color(),
-                            style.border_left_color(),
-                        ][index]
-                            .unwrap_or(style.border_color())
-                    };
-                    Some(color_to_hex(color))
-                }
-                _ => None,
-            };
-        }
-        Some(match name {
-            "font-weight" => style.font_weight.to_string(),
-            "font-style" => debug_kebab(&format!("{:?}", style.font_style)),
-            "font-family" => style.font_family.clone().unwrap_or_default(),
-            "line-height" => {
-                if style.line_height_is_normal() {
-                    "normal".to_string()
-                } else {
-                    format!(
-                        "{}px",
-                        style
-                            .line_height_computed_px()
-                            .unwrap_or(style.line_height * style.font_size)
-                    )
-                }
-            }
-            "letter-spacing" => {
-                if style.letter_spacing() == 0.0 {
-                    "normal".to_string()
-                } else {
-                    format!("{}px", style.letter_spacing())
-                }
-            }
-            "white-space" => debug_kebab(&format!("{:?}", style.white_space())),
-            "text-align" => debug_kebab(&format!("{:?}", style.text_align())),
-            "text-overflow" => debug_kebab(&format!("{:?}", style.text_overflow())),
-            "word-break" => debug_kebab(&format!("{:?}", style.word_break())),
-            "visibility" => debug_kebab(&format!("{:?}", style.visibility())),
-            "cursor" => debug_kebab(&format!("{:?}", style.cursor())),
-            "pointer-events" => debug_kebab(&format!("{:?}", style.pointer_events())),
-            "user-select" => debug_kebab(&format!("{:?}", style.user_select())),
-            "align-self" => debug_kebab(&format!("{:?}", style.align_self())),
-            "order" => style.order().to_string(),
-            "flex-basis" => dimension_to_css(&style.flex_basis()),
-            "z-index" => {
-                if matches!(style.position, Position::Static) && style.z_index() == 0 {
-                    "auto".to_string()
-                } else {
-                    style.z_index().to_string()
-                }
-            }
-            "row-gap" => gap_to_css(style.row_gap().unwrap_or(style.gap())),
-            "column-gap" => gap_to_css(style.column_gap().unwrap_or(style.gap())),
-            "outline-width" => format!(
-                "{}px",
-                if matches!(style.outline_style(), w3cos_std::style::OutlineStyle::None) {
-                    0.0
-                } else {
-                    style.outline_width()
-                }
-            ),
-            "outline-style" => debug_kebab(&format!("{:?}", style.outline_style())),
-            "outline-color" => color_to_hex(style.outline_color()),
+    };
+    let edge = |edges: &Edges, index: usize| match index {
+        0 => edges.top.clone(),
+        1 => edges.right.clone(),
+        2 => edges.bottom.clone(),
+        _ => edges.left.clone(),
+    };
+    if let Some(index) = side("padding-") {
+        return Some(spacing_to_computed_css(
+            style,
+            &edge(&style.padding, index),
+            false,
+        ));
+    }
+    if let Some(index) = side("margin-") {
+        return Some(spacing_to_computed_css(
+            style,
+            &edge(&style.margin, index),
+            true,
+        ));
+    }
+    if let Some(rest) = name.strip_prefix("border-") {
+        let (side_name, part) = rest.split_once('-')?;
+        let index = match side_name {
+            "top" => 0,
+            "right" => 1,
+            "bottom" => 2,
+            "left" => 3,
             _ => return None,
-        })
+        };
+        let line = style.border_styles()[index];
+        return match part {
+            "width" => {
+                let drawn = !matches!(
+                    line,
+                    None | Some(w3cos_std::style::BorderLineStyle::None)
+                        | Some(w3cos_std::style::BorderLineStyle::Hidden)
+                );
+                let width = [
+                    style.border_top_width(),
+                    style.border_right_width(),
+                    style.border_bottom_width(),
+                    style.border_left_width(),
+                ][index]
+                    .unwrap_or(style.border_width());
+                Some(format!("{}px", if drawn { width } else { 0.0 }))
+            }
+            "style" => Some(line.map_or_else(
+                || "none".to_string(),
+                |line| debug_kebab(&format!("{line:?}")),
+            )),
+            "color" => {
+                let current = style
+                    .border_current_color()
+                    .is_some_and(|sides| sides[index]);
+                let color = if current {
+                    style.color
+                } else {
+                    [
+                        style.border_top_color(),
+                        style.border_right_color(),
+                        style.border_bottom_color(),
+                        style.border_left_color(),
+                    ][index]
+                        .unwrap_or(style.border_color())
+                };
+                Some(color_to_hex(color))
+            }
+            _ => None,
+        };
     }
-
-    fn spacing_to_computed_css(&self, spacing: &Spacing, margin: bool) -> String {
-        match spacing {
-            Spacing::Px(value) => format!("{value}px"),
-            Spacing::Percent(value) => format!("{value}%"),
-            Spacing::Rem(value) => format!("{}px", value * 16.0),
-            Spacing::Em(value) => format!("{}px", value * self.inner.font_size),
-            Spacing::Ch(value) => format!("{}px", value * self.inner.ch_advance()),
-            Spacing::Auto if margin => "0px".to_string(),
-            _ => "0px".to_string(),
+    Some(match name {
+        "font-weight" => style.font_weight.to_string(),
+        "font-style" => debug_kebab(&format!("{:?}", style.font_style)),
+        "font-family" => style.font_family.clone().unwrap_or_default(),
+        "line-height" => {
+            if style.line_height_is_normal() {
+                "normal".to_string()
+            } else {
+                format!(
+                    "{}px",
+                    style
+                        .line_height_computed_px()
+                        .unwrap_or(style.line_height * style.font_size)
+                )
+            }
         }
-    }
+        "letter-spacing" => {
+            if style.letter_spacing() == 0.0 {
+                "normal".to_string()
+            } else {
+                format!("{}px", style.letter_spacing())
+            }
+        }
+        "white-space" => debug_kebab(&format!("{:?}", style.white_space())),
+        "text-align" => debug_kebab(&format!("{:?}", style.text_align())),
+        "text-overflow" => debug_kebab(&format!("{:?}", style.text_overflow())),
+        "word-break" => debug_kebab(&format!("{:?}", style.word_break())),
+        "visibility" => debug_kebab(&format!("{:?}", style.visibility())),
+        "cursor" => debug_kebab(&format!("{:?}", style.cursor())),
+        "pointer-events" => debug_kebab(&format!("{:?}", style.pointer_events())),
+        "user-select" => debug_kebab(&format!("{:?}", style.user_select())),
+        "align-self" => debug_kebab(&format!("{:?}", style.align_self())),
+        "order" => style.order().to_string(),
+        "flex-basis" => dimension_to_css(&style.flex_basis()),
+        "z-index" => {
+            if matches!(style.position, Position::Static) && style.z_index() == 0 {
+                "auto".to_string()
+            } else {
+                style.z_index().to_string()
+            }
+        }
+        "row-gap" => gap_to_css(style.row_gap().unwrap_or(style.gap())),
+        "column-gap" => gap_to_css(style.column_gap().unwrap_or(style.gap())),
+        "outline-width" => format!(
+            "{}px",
+            if matches!(style.outline_style(), w3cos_std::style::OutlineStyle::None) {
+                0.0
+            } else {
+                style.outline_width()
+            }
+        ),
+        "outline-style" => debug_kebab(&format!("{:?}", style.outline_style())),
+        "outline-color" => color_to_hex(style.outline_color()),
+        _ => return None,
+    })
+}
 
+fn spacing_to_computed_css(style: &Style, spacing: &Spacing, margin: bool) -> String {
+    match spacing {
+        Spacing::Px(value) => format!("{value}px"),
+        Spacing::Percent(value) => format!("{value}%"),
+        Spacing::Rem(value) => format!("{}px", value * 16.0),
+        Spacing::Em(value) => format!("{}px", value * style.font_size),
+        Spacing::Ch(value) => format!("{}px", value * style.ch_advance()),
+        Spacing::Auto if margin => "0px".to_string(),
+        _ => "0px".to_string(),
+    }
+}
+
+/// Serialize one CSS property from a borrowed computed `Style`.
+///
+/// Computed-style reads used to clone the whole `Style` into a declaration
+/// on every property access. The tables below only read `Style` fields.
+pub fn get_property_from_style(style: &Style, name: &str) -> String {
+    match css_property_name(name).as_ref() {
+        "text-decoration-color" => style
+            .custom_properties()
+            .as_ref()
+            .and_then(|properties| properties.get(TEXT_DECORATION_COLOR_PROPERTY))
+            .map(str::to_string)
+            .unwrap_or_else(|| "currentcolor".into()),
+        "column-width" => dimension_to_css(&style.column_width()),
+        "column-count" => style
+            .column_count()
+            .map_or_else(|| "auto".into(), |count| count.to_string()),
+        "column-fill" => match style.column_fill() {
+            ColumnFill::Auto => "auto",
+            ColumnFill::Balance => "balance",
+            ColumnFill::BalanceAll => "balance-all",
+        }
+        .into(),
+        "break-before" | "page-break-before" => style
+            .custom_properties()
+            .as_ref()
+            .and_then(|properties| properties.get(BREAK_BEFORE_PROPERTY))
+            .map(str::to_string)
+            .unwrap_or_else(|| "auto".to_string()),
+        "scroll-marker-group" => match style.scroll_marker_group() {
+            ScrollMarkerGroup::None => "none",
+            ScrollMarkerGroup::Before => "before",
+            ScrollMarkerGroup::After => "after",
+        }
+        .into(),
+        "columns" => format!(
+            "{} {}",
+            get_property_from_style(style, "column-width"),
+            get_property_from_style(style, "column-count")
+        ),
+        "display" => match style.display {
+            Display::Block => "block".to_string(),
+            Display::FlowRoot => "flow-root".to_string(),
+            Display::Flex => "flex".to_string(),
+            Display::Grid => "grid".to_string(),
+            Display::Inline => "inline".to_string(),
+            Display::InlineBlock => "inline-block".to_string(),
+            Display::InlineFlex => "inline-flex".to_string(),
+            Display::Table => "table".to_string(),
+            Display::InlineTable => "inline-table".to_string(),
+            Display::TableRowGroup => "table-row-group".to_string(),
+            Display::TableHeaderGroup => "table-header-group".to_string(),
+            Display::TableFooterGroup => "table-footer-group".to_string(),
+            Display::TableRow => "table-row".to_string(),
+            Display::TableColumnGroup => "table-column-group".to_string(),
+            Display::TableColumn => "table-column".to_string(),
+            Display::TableCell => "table-cell".to_string(),
+            Display::TableCaption => "table-caption".to_string(),
+            Display::ListItem => "list-item".to_string(),
+            Display::Contents => "contents".to_string(),
+            Display::None => "none".to_string(),
+        },
+        "position" => format!("{:?}", style.position).to_lowercase(),
+        "border-spacing" => format!(
+            "{}px {}px",
+            style.border_spacing_x(),
+            style.border_spacing_y()
+        ),
+        "border-collapse" => {
+            if style.border_collapse() {
+                "collapse".to_string()
+            } else {
+                "separate".to_string()
+            }
+        }
+        "table-layout" => {
+            if style.table_layout_fixed() {
+                "fixed".to_string()
+            } else {
+                "auto".to_string()
+            }
+        }
+        "empty-cells" => {
+            if style.empty_cells_hide() {
+                "hide".to_string()
+            } else {
+                "show".to_string()
+            }
+        }
+        "caption-side" => {
+            if style.caption_side_bottom() {
+                "bottom".to_string()
+            } else {
+                "top".to_string()
+            }
+        }
+        "float" => match style.float {
+            Float::None => "none".to_string(),
+            Float::Left => "left".to_string(),
+            Float::Right => "right".to_string(),
+        },
+        "clear" => match style.clear {
+            Clear::None => "none".to_string(),
+            Clear::Left => "left".to_string(),
+            Clear::Right => "right".to_string(),
+            Clear::Both => "both".to_string(),
+        },
+        "vertical-align" => style
+            .custom_properties()
+            .as_ref()
+            .and_then(|properties| properties.get("--w3cos-internal-vertical-align-keyword"))
+            .map(str::to_string)
+            .unwrap_or_else(|| match style.align_self() {
+                w3cos_std::style::AlignSelf::FlexStart => "top".to_string(),
+                w3cos_std::style::AlignSelf::FlexEnd => "bottom".to_string(),
+                w3cos_std::style::AlignSelf::Center => "middle".to_string(),
+                _ => "baseline".to_string(),
+            }),
+        "font-size" => format!("{}px", style.font_size),
+        "font-variant" => match style.font_variant() {
+            w3cos_std::style::FontVariant::Normal => "normal".to_string(),
+            w3cos_std::style::FontVariant::SmallCaps => "small-caps".to_string(),
+        },
+        "font-kerning" => {
+            if style.font_kerning {
+                "auto".to_string()
+            } else {
+                "none".to_string()
+            }
+        }
+        "font-feature-settings" => match style.font_feature_kern {
+            Some(true) => "\"kern\" on".to_string(),
+            Some(false) => "\"kern\" off".to_string(),
+            None => "normal".to_string(),
+        },
+        "color" => format!(
+            "#{:02x}{:02x}{:02x}",
+            style.color.r, style.color.g, style.color.b
+        ),
+        "background-color" => format!(
+            "#{:02x}{:02x}{:02x}",
+            style.background.r, style.background.g, style.background.b
+        ),
+        "background-image" => style
+            .background_image()
+            .clone()
+            .unwrap_or_else(|| "none".to_string()),
+        "list-style-image" => style
+            .custom_properties()
+            .as_ref()
+            .and_then(|properties| properties.get(LIST_IMAGE_PROPERTY))
+            .map(str::to_string)
+            .unwrap_or_else(|| "none".into()),
+        "background-size" => style
+            .background_size()
+            .clone()
+            .unwrap_or_else(|| "auto".to_string()),
+        "background-position" => style
+            .background_position()
+            .clone()
+            .unwrap_or_else(|| "0% 0%".to_string()),
+        "background-repeat" => style
+            .background_repeat()
+            .clone()
+            .unwrap_or_else(|| "repeat".to_string()),
+        "background-origin" => style
+            .background_origin()
+            .clone()
+            .unwrap_or_else(|| "padding-box".to_string()),
+        "background-clip" => style
+            .background_clip()
+            .clone()
+            .unwrap_or_else(|| "border-box".to_string()),
+        "background-attachment" => style
+            .background_attachment()
+            .clone()
+            .unwrap_or_else(|| "scroll".to_string()),
+        "background-blend-mode" => style
+            .background_blend_mode()
+            .clone()
+            .unwrap_or_else(|| "normal".to_string()),
+        "opacity" => format!("{}", style.opacity),
+        "top" => dimension_to_css(&style.top()),
+        "right" => dimension_to_css(&style.right()),
+        "bottom" => dimension_to_css(&style.bottom()),
+        "left" => dimension_to_css(&style.left()),
+        "transform" => transform_to_css(style.transform()),
+        "transition" => style
+            .transition()
+            .as_ref()
+            .map(transition_to_css)
+            .unwrap_or_else(|| "none".to_string()),
+        "animation" => style
+            .animation()
+            .as_ref()
+            .map(animation_to_css)
+            .unwrap_or_else(|| "none".to_string()),
+        "width" => dimension_to_css(&style.width),
+        "height" => dimension_to_css(&style.height),
+        "min-width" => dimension_to_css(&style.min_width()),
+        "min-height" => dimension_to_css(&style.min_height()),
+        "max-width" => dimension_to_css(&style.max_width()),
+        "max-height" => dimension_to_css(&style.max_height()),
+        "text-indent" => dimension_to_css(&style.text_indent()),
+        "text-transform" => match style.text_transform() {
+            w3cos_std::style::TextTransform::None => "none",
+            w3cos_std::style::TextTransform::Capitalize => "capitalize",
+            w3cos_std::style::TextTransform::Uppercase => "uppercase",
+            w3cos_std::style::TextTransform::Lowercase => "lowercase",
+        }
+        .to_string(),
+        "flex-grow" => format!("{}", style.flex_grow()),
+        "flex-shrink" => format!("{}", style.flex_shrink()),
+        "flex-direction" => format!("{:?}", style.flex_direction()).to_lowercase(),
+        "flex-wrap" => style
+            .custom_properties()
+            .as_ref()
+            .and_then(|properties| properties.get(UNRECOGNIZED_FLEX_WRAP_PROPERTY))
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                match style.flex_wrap() {
+                    FlexWrap::NoWrap => "nowrap",
+                    FlexWrap::Wrap => "wrap",
+                    FlexWrap::WrapReverse => "wrap-reverse",
+                }
+                .to_string()
+            }),
+        "flex-line-count" => style
+            .custom_properties()
+            .as_ref()
+            .and_then(|properties| properties.get(FLEX_LINE_COUNT_PROPERTY))
+            .map(str::to_string)
+            .unwrap_or_else(|| "1".into()),
+        "justify-content" => format!("{:?}", style.justify_content()).to_lowercase(),
+        "align-items" => format!("{:?}", style.align_items()).to_lowercase(),
+        "overflow"
+            if style.overflow_clip_x()
+                || style.overflow_clip_y()
+                || style.overflow_x().is_some()
+                || style.overflow_y().is_some() =>
+        {
+            let x = overflow_axis_keyword(style, false);
+            let y = overflow_axis_keyword(style, true);
+            if x == y { x } else { format!("{x} {y}") }
+        }
+        "overflow" => format!("{:?}", style.overflow()).to_lowercase(),
+        "resize" => style
+            .custom_properties()
+            .as_ref()
+            .and_then(|properties| properties.get(RESIZE_PROPERTY))
+            .map(str::to_string)
+            .unwrap_or_else(|| "none".into()),
+        // Computed tab-size: a number, or an absolute length in px.
+        "tab-size" => style
+            .custom_properties()
+            .as_ref()
+            .and_then(|properties| properties.get(TAB_SIZE_PROPERTY))
+            .map(str::to_string)
+            .unwrap_or_else(|| "8".into()),
+        "clip" => style.clip().map_or_else(
+            || "auto".to_string(),
+            |clip| {
+                let side = |value: Option<Dimension>| {
+                    value.map_or_else(|| "auto".to_string(), |value| dimension_to_css(&value))
+                };
+                format!(
+                    "rect({}, {}, {}, {})",
+                    side(clip.top),
+                    side(clip.right),
+                    side(clip.bottom),
+                    side(clip.left)
+                )
+            },
+        ),
+        "overflow-x" => overflow_axis_keyword(style, false),
+        "overflow-y" => overflow_axis_keyword(style, true),
+        "box-sizing" => match style.box_sizing() {
+            BoxSizing::ContentBox => "content-box".to_string(),
+            BoxSizing::BorderBox => "border-box".to_string(),
+        },
+        "will-change" => will_change_to_css(&style.will_change()),
+        "contain" => contain_to_css(style.contain()),
+        "filter" => style.filter().clone().unwrap_or_else(|| "none".to_string()),
+        _ => box_and_text_property(style, name).unwrap_or_default(),
+    }
+}
+
+impl CSSStyleDeclaration {
     pub fn to_style(&self) -> Style {
         let mut style = self.inner.clone();
         // Most cascaded elements have no inline declarations. Side-width
@@ -6827,6 +6821,40 @@ mod font_shorthand_tests {
         let style = declaration.to_style();
         assert_eq!(style.line_height, 1.25);
         assert_eq!(style.font_family.as_deref(), Some("serif"));
+    }
+
+    #[test]
+    fn borrowed_style_property_matches_declaration_serialization() {
+        let mut declaration = CSSStyleDeclaration::new();
+        declaration.set_property("width", "42px");
+        declaration.set_property("color", "rgb(10, 20, 30)");
+        declaration.set_property("background-color", "#008000");
+        declaration.set_property("overflow", "hidden");
+        let style = declaration.to_style();
+        for name in [
+            "width",
+            "color",
+            "backgroundColor",
+            "background-color",
+            "overflow",
+            "display",
+            "font-size",
+        ] {
+            assert_eq!(
+                get_property_from_style(&style, name),
+                declaration.get_property(name),
+                "{name}"
+            );
+        }
+        let computed = CSSStyleDeclaration::from_style(style.clone());
+        assert_eq!(
+            get_property_from_style(&style, "color"),
+            computed.get_property("color")
+        );
+        assert_eq!(
+            get_property_from_style(&style, "width"),
+            computed.get_property("width")
+        );
     }
 
     #[test]

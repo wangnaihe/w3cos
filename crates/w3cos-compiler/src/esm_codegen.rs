@@ -5043,6 +5043,7 @@ mod tests {
         assert!(!manifest.contains("host-badging"));
         assert!(!manifest.contains("host-web-share"));
         assert!(!manifest.contains("host-media-session"));
+        assert!(!manifest.contains("host-permissions"));
         assert!(!manifest.contains("host-tray"));
         assert!(!manifest.contains("host-keyring"));
         assert!(!manifest.contains("webnn-extended"));
@@ -9339,6 +9340,16 @@ export function managerIdentityShape() {
     typeof navigator.mediaDevices.setCaptureHandleConfig + ":" + errors.join(",");
 }
 export function getPermissionsLog() { return permissionsLog; }
+let permissionsChangeLog = "";
+export function permissionsChangeShape() {
+  navigator.permissions.query({ name: "camera" }).then((status) => {
+    status.addEventListener("change", () => {
+      permissionsChangeLog = status.state;
+    });
+  });
+  return typeof permissionsChangeLog;
+}
+export function getPermissionsChangeLog() { return permissionsChangeLog; }
 let networkInformationChangeLog = "";
 export function networkInformationShape() {
   const connection = navigator.connection;
@@ -11880,6 +11891,20 @@ fn main() {
     assert!(
         matches_js_string!(&r, s, s == "true:prompt:function:granted:TypeError"),
         "Permissions API status snapshots and unsupported-name rejection: {r:?}"
+    );
+    let r = m0::m0_permissionsChangeShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "string"),
+        "Permissions API change listener surface: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    assert!(w3cos_runtime::permissions_web::update_permission_state(
+        "camera", "denied"
+    ));
+    let r = m0::m0_getPermissionsChangeLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "denied"),
+        "Permissions API host-injected change event: {r:?}"
     );
     let r = m0::m0_networkInformationShape(vec![]);
     assert!(
