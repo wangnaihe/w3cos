@@ -79,9 +79,14 @@ fn build_class(name: &'static str) -> Value {
             let message = args.first().map(Value::to_js_string).unwrap_or_default();
             let options = args.get(1).cloned().unwrap_or(Value::Undefined);
             let value = w3cos_core::web::dom_exception_instance(&message, "WebSocketError");
+            let close_code = options.get_property("closeCode");
             value.set_property(
                 "closeCode",
-                Value::Number(options.get_property("closeCode").to_u32() as f64),
+                if close_code.is_undefined() || close_code.is_null() {
+                    Value::Null
+                } else {
+                    Value::Number(close_code.to_u32() as f64)
+                },
             );
             value.set_property(
                 "reason",
