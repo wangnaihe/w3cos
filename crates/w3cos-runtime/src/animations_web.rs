@@ -1119,6 +1119,10 @@ fn attach_effect_model(
     );
 }
 
+pub(crate) fn has_script_animations() -> bool {
+    ANIMATIONS.with(|animations| !animations.borrow().is_empty())
+}
+
 pub(crate) fn discrete_property_sample(
     node: u32,
     property: &str,

@@ -3697,6 +3697,9 @@ fn camel_to_kebab(s: &str) -> String {
     if s == "cssFloat" {
         return "float".to_string();
     }
+    if !s.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return s.to_string();
+    }
     let mut out = String::with_capacity(s.len() + 4);
     for (i, c) in s.chars().enumerate() {
         if c.is_ascii_uppercase() {
@@ -14570,10 +14573,13 @@ fn sampled_css_motion_value(
     pseudo: Option<&str>,
     property: &str,
 ) -> Option<CssMotionValue> {
-    let now = Instant::now();
     CSS_MOTIONS.with(|motions| {
+        let motions = motions.borrow();
+        if motions.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
         motions
-            .borrow()
             .iter()
             .rev()
             .find(|motion| {
@@ -14990,8 +14996,11 @@ fn start_discrete_css_transition(node: u32, property: &str, from: String, to: St
 
 fn sampled_discrete_css_transition(node: u32, property: &str) -> Option<String> {
     DISCRETE_CSS_TRANSITIONS.with(|motions| {
+        let motions = motions.borrow();
+        if motions.is_empty() {
+            return None;
+        }
         motions
-            .borrow()
             .iter()
             .rev()
             .find(|motion| motion.node == node && motion.property == property)
@@ -15447,10 +15456,28 @@ fn serialize_computed_style_property(property: &str, value: &str) -> String {
     if property != "color" && !property.ends_with("-color") {
         return value.to_string();
     }
+    // Computed `color` / `background-color` currently serialize as `#rrggbb`.
+    // Parse that exact form without the allocating CSS color parser.
+    if let Some(color) = parse_computed_hex_color(value) {
+        return serialize_css_color(color);
+    }
     let Some(color) = w3cos_std::color::Color::from_css(value) else {
         return value.to_string();
     };
     serialize_css_color(color)
+}
+
+fn parse_computed_hex_color(value: &str) -> Option<w3cos_std::color::Color> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let rgb = u32::from_str_radix(hex, 16).ok()?;
+    Some(w3cos_std::color::Color::rgb(
+        (rgb >> 16) as u8,
+        (rgb >> 8) as u8,
+        rgb as u8,
+    ))
 }
 
 fn serialize_css_color(color: w3cos_std::color::Color) -> String {
@@ -15467,7 +15494,89 @@ fn serialize_css_color(color: w3cos_std::color::Color) -> String {
     format!("rgba({}, {}, {}, {alpha})", color.r, color.g, color.b)
 }
 
+const COMPUTED_VALUE_CACHE_LIMIT: usize = 8192;
+
+thread_local! {
+    /// Serialized computed CSSOM values for the current style epoch.
+    /// Live reads stay correct because any cascade or inline-style write
+    /// moves the document epoch. Animated and layout-used values skip the
+    /// cache.
+    static COMPUTED_VALUE_CACHE: RefCell<ComputedValueCache> =
+        RefCell::new(ComputedValueCache::new());
+}
+
+struct ComputedValueCache {
+    epoch: (u32, u64, u64, u64),
+    names: Vec<String>,
+    ids: HashMap<String, u32>,
+    values: HashMap<(u32, u32), String>,
+}
+
+impl ComputedValueCache {
+    fn new() -> Self {
+        Self {
+            epoch: (0, 0, 0, 0),
+            names: Vec::new(),
+            ids: HashMap::new(),
+            values: HashMap::new(),
+        }
+    }
+
+    fn prop_id(&mut self, property: &str) -> u32 {
+        if let Some(id) = self.ids.get(property).copied() {
+            return id;
+        }
+        let id = self.names.len() as u32;
+        self.names.push(property.to_string());
+        self.ids.insert(property.to_string(), id);
+        id
+    }
+}
+
+fn computed_value_cache_allowed(pseudo: Option<&str>, property: &str) -> bool {
+    pseudo.is_none()
+        && !matches!(property, "margin-left" | "margin-right")
+        && CSS_MOTIONS.with(|motions| motions.borrow().is_empty())
+        && DISCRETE_CSS_TRANSITIONS.with(|motions| motions.borrow().is_empty())
+        && !crate::animations_web::has_script_animations()
+}
+
 fn computed_style_property_value(node: u32, pseudo: Option<&str>, property: &str) -> String {
+    if computed_value_cache_allowed(pseudo, property) {
+        let epoch = {
+            let style = dom::computed_style_query_epoch();
+            (realm_generation(), style.0, style.1, style.2)
+        };
+        if let Some(value) = COMPUTED_VALUE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.epoch != epoch {
+                cache.epoch = epoch;
+                cache.values.clear();
+            }
+            let id = cache.prop_id(property);
+            cache.values.get(&(node, id)).cloned()
+        }) {
+            return value;
+        }
+        let value = computed_style_property_value_uncached(node, pseudo, property);
+        COMPUTED_VALUE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.values.len() >= COMPUTED_VALUE_CACHE_LIMIT {
+                cache.values.clear();
+            }
+            let id = cache.prop_id(property);
+            cache.values.insert((node, id), value.clone());
+        });
+        return value;
+    }
+    computed_style_property_value_uncached(node, pseudo, property)
+}
+
+fn computed_style_property_value_uncached(
+    node: u32,
+    pseudo: Option<&str>,
+    property: &str,
+) -> String {
     if pseudo.is_none()
         && let Some(value) = sampled_discrete_css_transition(node, property)
     {
@@ -15686,11 +15795,17 @@ fn build_computed_style_value(node: u32, pseudo: Option<String>) -> Value {
     let generation = realm_generation();
     let getter_pseudo = pseudo.clone();
     let handler = ProxyBuilder::new()
+        .live_target()
         .get(move |target, key, _| {
             if !bridge_realm_is_current(generation) {
                 return Value::Undefined;
             }
-            let stored = target.get_property(key);
+            // Own methods live on the proxy target. Read them directly so a
+            // computed-style property access does not clone the target.
+            let stored = target
+                .as_object()
+                .map(|object| object.borrow().get_direct(key))
+                .unwrap_or(Value::Undefined);
             if !stored.is_undefined() {
                 return stored;
             }
@@ -37196,6 +37311,14 @@ try {
             serialize_computed_style_property("color", "rgba(255, 0, 0, 0.5)"),
             "rgba(255, 0, 0, 0.502)"
         );
+        assert_eq!(
+            serialize_computed_style_property("color", "#008000"),
+            "rgb(0, 128, 0)"
+        );
+        assert_eq!(
+            serialize_computed_style_property("background-color", "#0a141e"),
+            "rgb(10, 20, 30)"
+        );
     }
 
     #[test]
@@ -37212,6 +37335,8 @@ try {
         div.get_property("style")
             .set_property("width", Value::string("7px"));
         assert_eq!(second.get_property("width").to_js_string(), "7px");
+        assert_eq!(first.get_property("width").to_js_string(), "7px");
+        assert_eq!(first.get_property("color").to_js_string().is_empty(), false);
         let other = create_in_body("div");
         let third = win.call_method("getComputedStyle", vec![other]);
         assert!(!third.strict_eq(&first));
