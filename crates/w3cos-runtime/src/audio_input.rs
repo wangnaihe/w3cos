@@ -599,6 +599,33 @@ fn open_override(mic: &MicrophoneInfo, prefs: &CapturePrefs) -> Result<OpenedMic
     })
 }
 
+/// A software PCM track for `MediaStreamAudioDestinationNode`. There is no
+/// capture thread; the audio renderer appends mixed frames to the queue.
+pub fn bind_graph_destination(
+    track_id: &str,
+    channels: u16,
+    sample_rate: u32,
+) -> (Arc<PcmQueue>, Arc<Audibility>) {
+    let channels = channels.max(1);
+    let sample_rate = sample_rate.max(1);
+    let queue = PcmQueue::new(channels, sample_rate);
+    let device = Arc::new(DeviceSlot {
+        device_key: format!("graph-dest:{track_id}"),
+        queue: Arc::clone(&queue),
+        stop: Arc::new(AtomicBool::new(false)),
+        thread: Mutex::new(None),
+    });
+    let opened = OpenedMic {
+        queue: Arc::clone(&queue),
+        device,
+        sample_rate,
+        channels,
+        label: "MediaStreamAudioDestinationNode".into(),
+    };
+    let audibility = bind_track(track_id, opened, String::new(), String::new());
+    (queue, audibility)
+}
+
 pub fn bind_track(
     track_id: &str,
     opened: OpenedMic,

@@ -1248,7 +1248,10 @@ fn reject_opened(tracks: &mut Vec<Value>, error: Value) -> Value {
     w3cos_core::promise::reject(vec![error])
 }
 
-fn install_mic_accessors(track: &Value, audibility: Arc<crate::audio_input::Audibility>) {
+pub(crate) fn install_mic_accessors(
+    track: &Value,
+    audibility: Arc<crate::audio_input::Audibility>,
+) {
     track.delete_property("enabled");
     track.delete_property("muted");
     let read_enabled = Arc::clone(&audibility);
