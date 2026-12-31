@@ -47,7 +47,7 @@ fn warn_unpaintable() {
         eprintln!("[w3cos] warning: {UNPAINTABLE}");
     }
     #[cfg(not(test))]
-    eprintln!("[w3cos] warning: view transition unpaintable");
+    eprintln!("[w3cos] warning: unpaintable view-transition");
 }
 
 fn clear_visual() {
@@ -59,13 +59,11 @@ fn clear_visual() {
 fn capture_one() -> Option<Snap> {
     let flush: fn() -> bool = crate::incremental_layout::flush;
     let _ = flush();
-    let child = *crate::dom::children(crate::dom::body_id()).first()?;
-    let color = crate::dom::with_document(|document| {
-        document
-            .get_style(w3cos_dom::NodeId::from_u32(child))
-            .inner
-            .background
-    });
+    let child = crate::dom::first_child(crate::dom::body_id())?;
+    let color = Color::from_css(&crate::dom::computed_style_property(
+        child,
+        "background-color",
+    ))?;
     let rect = crate::dom::bounding_rect(child);
     if color.a == 0 || rect.is_empty() {
         return None;
@@ -81,29 +79,14 @@ fn capture_one() -> Option<Snap> {
     })
 }
 
-#[cold]
-#[inline(never)]
-fn store_visual(pair: Option<(Snap, Snap)>) {
-    VISUAL.set(pair);
-    if pair.is_none() {
-        warn_unpaintable();
-    } else {
-        crate::incremental_layout::invalidate();
-    }
-}
-
 /// Paint-only `::view-transition-old` / `::view-transition-new` overlay boxes.
 #[cold]
-#[inline(never)]
 pub(crate) fn append_paint_nodes(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Option<LayoutRect>>) {
     let Some((old, new)) = VISUAL.get() else {
         return;
     };
     crate::highlight_web::push_overlay(nodes, rects, old.color, old.rect);
     crate::highlight_web::push_overlay(nodes, rects, new.color, new.rect);
-    if ACTIVE.with(|active| active.borrow().is_none()) {
-        clear_visual();
-    }
 }
 
 fn illegal_class(name: &'static str) -> Value {
@@ -446,7 +429,13 @@ fn start(args: Vec<Value>) -> Value {
         };
         match result {
             Ok(value) => {
-                store_visual(old.zip(capture_one()));
+                let pair = old.zip(capture_one());
+                VISUAL.set(pair);
+                if pair.is_none() {
+                    warn_unpaintable();
+                } else {
+                    crate::incremental_layout::invalidate();
+                }
                 ready_resolve.call(Value::Undefined, vec![Value::Undefined]);
                 updated_resolve.call(Value::Undefined, vec![value]);
             }
