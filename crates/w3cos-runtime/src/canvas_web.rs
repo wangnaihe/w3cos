@@ -596,21 +596,7 @@ pub fn offscreen_canvas_class() -> Value {
             );
             value.set_property(
                 "convertToBlob",
-                realm_function(generation, move |_, args| {
-                    let options = args.first().cloned().unwrap_or_default();
-                    let type_name = if options.get_property("type").is_undefined() {
-                        Value::string("image/png")
-                    } else {
-                        options.get_property("type")
-                    };
-                    w3cos_core::class::construct(
-                        &crate::files::blob_class(),
-                        vec![
-                            Value::array(vec![]),
-                            Value::object(HashMap::from([("type".to_string(), type_name)])),
-                        ],
-                    )
-                }),
+                realm_function(generation, move |this, args| convert_to_blob(&this, &args)),
             );
             w3cos_core::class::set_prototype_of(
                 &value,
@@ -635,6 +621,128 @@ pub fn offscreen_canvas_class() -> Value {
         *slot.borrow_mut() = Some(class.clone());
         class
     })
+}
+
+fn encode_quality(value: &Value) -> Option<f64> {
+    if !value.is_number() {
+        return None;
+    }
+    let quality = value.to_number();
+    quality.is_finite().then_some(quality)
+}
+
+fn blob_from_encoded(encoded: &crate::canvas_encode::EncodedImage) -> Value {
+    let buffer = w3cos_core::binary::array_buffer_value(encoded.bytes.clone());
+    let view = w3cos_core::class::construct(
+        &w3cos_core::binary::typed_array_class("Uint8Array"),
+        vec![buffer],
+    );
+    w3cos_core::class::construct(
+        &crate::files::blob_class(),
+        vec![
+            Value::array(vec![view]),
+            Value::object(HashMap::from([(
+                "type".to_string(),
+                Value::string(&encoded.mime),
+            )])),
+        ],
+    )
+}
+
+fn data_url_from_encoded(encoded: &crate::canvas_encode::EncodedImage) -> String {
+    let binary = encoded
+        .bytes
+        .iter()
+        .map(|byte| char::from(*byte))
+        .collect::<String>();
+    let encoded_bytes = w3cos_core::web::btoa(vec![Value::string(&binary)]).to_js_string();
+    format!("data:{};base64,{encoded_bytes}", encoded.mime)
+}
+
+fn canvas_encode_args(
+    canvas: &Value,
+    type_name: &str,
+    quality: Option<f64>,
+) -> Result<crate::canvas_encode::EncodedImage, String> {
+    let (width, height, rgba) =
+        crate::jsdom::canvas_bitmap_rgba(canvas).unwrap_or((0, 0, Vec::new()));
+    crate::canvas_encode::encode_canvas_pixels(width, height, &rgba, type_name, quality)
+}
+
+fn canvas_size(canvas: &Value) -> (u32, u32) {
+    crate::jsdom::canvas_bitmap_rgba(canvas)
+        .map(|(width, height, _)| (width, height))
+        .unwrap_or_else(|| {
+            (
+                canvas.get_property("width").to_u32(),
+                canvas.get_property("height").to_u32(),
+            )
+        })
+}
+
+pub(crate) fn canvas_to_data_url(canvas: &Value, args: &[Value]) -> Value {
+    let (width, height) = canvas_size(canvas);
+    if width == 0 || height == 0 {
+        return Value::string("data:,");
+    }
+    let type_name = args.first().map(Value::to_js_string).unwrap_or_default();
+    let quality = args.get(1).and_then(encode_quality);
+    match canvas_encode_args(canvas, &type_name, quality) {
+        Ok(encoded) => Value::string(&data_url_from_encoded(&encoded)),
+        Err(_) => Value::string("data:,"),
+    }
+}
+
+pub(crate) fn canvas_to_blob(canvas: &Value, args: &[Value]) -> Value {
+    let callback = args.first().cloned().unwrap_or(Value::Undefined);
+    if !callback.is_function() {
+        w3cos_core::throw_value(w3cos_core::error_instance(
+            "TypeError",
+            vec![Value::string(
+                "HTMLCanvasElement.toBlob requires a callback",
+            )],
+        ));
+    }
+    let (width, height) = canvas_size(canvas);
+    let blob = if width == 0 || height == 0 {
+        Value::Null
+    } else {
+        let type_name = args.get(1).map(Value::to_js_string).unwrap_or_default();
+        let quality = args.get(2).and_then(encode_quality);
+        match canvas_encode_args(canvas, &type_name, quality) {
+            Ok(encoded) => blob_from_encoded(&encoded),
+            Err(_) => Value::Null,
+        }
+    };
+    crate::jsdom::queue_microtask_value(Value::function(move |_, _| {
+        callback.call(Value::Undefined, vec![blob.clone()]);
+        Value::Undefined
+    }));
+    Value::Undefined
+}
+
+fn convert_to_blob(canvas: &Value, args: &[Value]) -> Value {
+    let (width, height) = canvas_size(canvas);
+    if width == 0 || height == 0 {
+        return w3cos_core::promise::reject(vec![w3cos_core::web::dom_exception_instance(
+            "OffscreenCanvas.convertToBlob() cannot encode a zero-sized canvas",
+            "IndexSizeError",
+        )]);
+    }
+    let options = args.first().cloned().unwrap_or_default();
+    let type_name = if options.get_property("type").is_undefined() {
+        String::new()
+    } else {
+        options.get_property("type").to_js_string()
+    };
+    let quality = encode_quality(&options.get_property("quality"));
+    match canvas_encode_args(canvas, &type_name, quality) {
+        Ok(encoded) => w3cos_core::promise::resolve(vec![blob_from_encoded(&encoded)]),
+        Err(message) => w3cos_core::promise::reject(vec![w3cos_core::web::dom_exception_instance(
+            &message,
+            "EncodingError",
+        )]),
+    }
 }
 
 pub fn reset_realm() {
@@ -720,6 +828,68 @@ mod tests {
         let current_path = w3cos_core::class::construct(&path_2d_class(), vec![]);
         current_path.call_method("moveTo", vec![Value::Number(5.0), Value::Number(6.0)]);
         assert_eq!(path_ops(&current_path).unwrap().len(), 1);
+        reset_realm();
+    }
+
+    fn settle(promise: Value) -> (bool, Value) {
+        let result = std::rc::Rc::new(std::cell::RefCell::new((false, Value::Undefined)));
+        let fulfilled = std::rc::Rc::clone(&result);
+        let rejected = std::rc::Rc::clone(&result);
+        promise.call_method(
+            "then",
+            vec![
+                Value::function(move |_, args| {
+                    *fulfilled.borrow_mut() = (true, args.first().cloned().unwrap_or_default());
+                    Value::Undefined
+                }),
+                Value::function(move |_, args| {
+                    *rejected.borrow_mut() = (false, args.first().cloned().unwrap_or_default());
+                    Value::Undefined
+                }),
+            ],
+        );
+        crate::jsdom::drain_microtasks();
+        result.borrow().clone()
+    }
+
+    #[test]
+    fn convert_to_blob_encodes_png_and_rejects_zero_size() {
+        reset_realm();
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        let canvas = w3cos_core::class::construct(
+            &offscreen_canvas_class(),
+            vec![Value::Number(1.0), Value::Number(1.0)],
+        );
+        let context = canvas.call_method("getContext", vec![Value::string("2d")]);
+        context.set_property("fillStyle", Value::string("#00ff00"));
+        context.call_method(
+            "fillRect",
+            vec![
+                Value::Number(0.0),
+                Value::Number(0.0),
+                Value::Number(1.0),
+                Value::Number(1.0),
+            ],
+        );
+        let (ok, blob) = settle(canvas.call_method("convertToBlob", vec![]));
+        assert!(ok);
+        assert_eq!(blob.get_property("type").to_js_string(), "image/png");
+        let bytes = crate::files::blob_bytes(&blob).expect("png bytes");
+        assert_eq!(&bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        #[cfg(feature = "image-png")]
+        {
+            let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+            assert_eq!(decoded.get_pixel(0, 0).0, [0, 255, 0, 255]);
+        }
+
+        let empty = w3cos_core::class::construct(
+            &offscreen_canvas_class(),
+            vec![Value::Number(0.0), Value::Number(1.0)],
+        );
+        let (ok, reason) = settle(empty.call_method("convertToBlob", vec![]));
+        assert!(!ok);
+        assert_eq!(reason.get_property("name").to_js_string(), "IndexSizeError");
         reset_realm();
     }
 }

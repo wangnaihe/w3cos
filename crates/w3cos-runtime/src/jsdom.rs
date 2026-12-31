@@ -12800,6 +12800,12 @@ fn element_computed_get(node: u32, key: &str) -> Value {
             track.set_property("__w3cos_frame_rate", Value::Number(frame_rate));
             crate::media_devices_web::stream_value(vec![track])
         }),
+        "toDataURL" if dom::tag_name(node) == "canvas" => {
+            func(move |_, args| crate::canvas_web::canvas_to_data_url(&element_value(node), &args))
+        }
+        "toBlob" if dom::tag_name(node) == "canvas" => {
+            func(move |_, args| crate::canvas_web::canvas_to_blob(&element_value(node), &args))
+        }
         "requestFullscreen" => func(move |_, _| {
             FULLSCREEN_NODE.with(|current| *current.borrow_mut() = Some(node));
             let event = w3cos_core::class::construct(
@@ -17717,6 +17723,10 @@ fn canvas_context_value(node: u32) -> Value {
     );
     set_expando(node, "__ctx2d", value.clone());
     value
+}
+
+pub(crate) fn canvas_bitmap_rgba(source: &Value) -> Option<(u32, u32, Vec<u8>)> {
+    canvas_source_rgba(source)
 }
 
 fn canvas_source_rgba(source: &Value) -> Option<(u32, u32, Vec<u8>)> {
@@ -36144,6 +36154,256 @@ try {
         );
         assert_eq!(canvas_rgba(&ctx, 7.0, 0.0), vec![0, 255, 0, 255]);
         crate::image_loader::clear_cache();
+    }
+
+    fn paint_red_blue_canvas() -> Value {
+        let doc = document_value();
+        let canvas = doc.call_method("createElement", vec![Value::string("canvas")]);
+        canvas.set_property("width", Value::Number(2.0));
+        canvas.set_property("height", Value::Number(1.0));
+        let ctx = canvas.call_method("getContext", vec![Value::string("2d")]);
+        ctx.set_property("fillStyle", Value::string("#ff0000"));
+        ctx.call_method(
+            "fillRect",
+            vec![
+                Value::Number(0.0),
+                Value::Number(0.0),
+                Value::Number(1.0),
+                Value::Number(1.0),
+            ],
+        );
+        ctx.set_property("fillStyle", Value::string("#0000ff"));
+        ctx.call_method(
+            "fillRect",
+            vec![
+                Value::Number(1.0),
+                Value::Number(0.0),
+                Value::Number(1.0),
+                Value::Number(1.0),
+            ],
+        );
+        canvas
+    }
+
+    fn decode_data_url(url: &str) -> (String, Vec<u8>) {
+        let rest = url.strip_prefix("data:").expect("data URL");
+        let (header, payload) = rest.split_once(',').expect("data URL payload");
+        let mime = header.trim_end_matches(";base64").to_string();
+        if payload.is_empty() {
+            return (mime, Vec::new());
+        }
+        let binary = w3cos_core::web::atob(vec![Value::string(payload)]).to_js_string();
+        (mime, binary.chars().map(|ch| ch as u8).collect())
+    }
+
+    fn settle_blob_promise(promise: Value) -> (bool, Value) {
+        let result = std::rc::Rc::new(std::cell::RefCell::new((false, Value::Undefined)));
+        let fulfilled = std::rc::Rc::clone(&result);
+        let rejected = std::rc::Rc::clone(&result);
+        promise.call_method(
+            "then",
+            vec![
+                Value::function(move |_, args| {
+                    *fulfilled.borrow_mut() = (true, args.first().cloned().unwrap_or_default());
+                    Value::Undefined
+                }),
+                Value::function(move |_, args| {
+                    *rejected.borrow_mut() = (false, args.first().cloned().unwrap_or_default());
+                    Value::Undefined
+                }),
+            ],
+        );
+        drain_microtasks();
+        result.borrow().clone()
+    }
+
+    #[cfg(feature = "image-png")]
+    fn assert_red_blue_png(bytes: &[u8]) {
+        assert_eq!(&bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        let decoded = image::load_from_memory(bytes).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn canvas_encoded_capture_writes_real_png_bytes() {
+        setup();
+        let _ = crate::canvas_encode::take_unsupported_type_warning();
+        let canvas = paint_red_blue_canvas();
+
+        let data_url = canvas.call_method("toDataURL", vec![]).to_js_string();
+        let (mime, png) = decode_data_url(&data_url);
+        assert_eq!(mime, "image/png");
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        #[cfg(feature = "image-png")]
+        assert_red_blue_png(&png);
+
+        let captured = std::rc::Rc::new(std::cell::RefCell::new(Value::Undefined));
+        let callback_slot = std::rc::Rc::clone(&captured);
+        canvas.call_method(
+            "toBlob",
+            vec![Value::function(move |_, args| {
+                *callback_slot.borrow_mut() = args.first().cloned().unwrap_or_default();
+                Value::Undefined
+            })],
+        );
+        assert!(captured.borrow().is_undefined());
+        drain_microtasks();
+        let blob = captured.borrow().clone();
+        assert!(w3cos_core::class::instance_of(
+            &blob,
+            &crate::files::blob_class()
+        ));
+        assert_eq!(blob.get_property("type").to_js_string(), "image/png");
+        let blob_png = crate::files::blob_bytes(&blob).expect("blob bytes");
+        #[cfg(feature = "image-png")]
+        assert_red_blue_png(&blob_png);
+        #[cfg(not(feature = "image-png"))]
+        assert_eq!(&blob_png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        let offscreen = w3cos_core::class::construct(
+            &crate::canvas_web::offscreen_canvas_class(),
+            vec![Value::Number(2.0), Value::Number(1.0)],
+        );
+        let offscreen_ctx = offscreen.call_method("getContext", vec![Value::string("2d")]);
+        offscreen_ctx.call_method(
+            "drawImage",
+            vec![canvas.clone(), Value::Number(0.0), Value::Number(0.0)],
+        );
+        let (ok, converted) = settle_blob_promise(offscreen.call_method("convertToBlob", vec![]));
+        assert!(ok, "convertToBlob should fulfill, got {converted:?}");
+        assert_eq!(converted.get_property("type").to_js_string(), "image/png");
+        let converted_png = crate::files::blob_bytes(&converted).expect("converted bytes");
+        #[cfg(feature = "image-png")]
+        assert_red_blue_png(&converted_png);
+        #[cfg(not(feature = "image-png"))]
+        assert_eq!(&converted_png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert!(!crate::canvas_encode::take_unsupported_type_warning());
+    }
+
+    #[test]
+    fn canvas_encoded_capture_unsupported_type_falls_back_to_png() {
+        setup();
+        let _ = crate::canvas_encode::take_unsupported_type_warning();
+        let canvas = paint_red_blue_canvas();
+        let data_url = canvas
+            .call_method("toDataURL", vec![Value::string("image/gif")])
+            .to_js_string();
+        let (mime, png) = decode_data_url(&data_url);
+        assert_eq!(mime, "image/png");
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert!(crate::canvas_encode::take_unsupported_type_warning());
+
+        let captured = std::rc::Rc::new(std::cell::RefCell::new(Value::Undefined));
+        let callback_slot = std::rc::Rc::clone(&captured);
+        canvas.call_method(
+            "toBlob",
+            vec![
+                Value::function(move |_, args| {
+                    *callback_slot.borrow_mut() = args.first().cloned().unwrap_or_default();
+                    Value::Undefined
+                }),
+                Value::string("image/avif"),
+            ],
+        );
+        drain_microtasks();
+        let blob = captured.borrow().clone();
+        assert_eq!(blob.get_property("type").to_js_string(), "image/png");
+        assert_eq!(
+            &crate::files::blob_bytes(&blob).unwrap()[..8],
+            &[137, 80, 78, 71, 13, 10, 26, 10]
+        );
+
+        let offscreen = w3cos_core::class::construct(
+            &crate::canvas_web::offscreen_canvas_class(),
+            vec![Value::Number(1.0), Value::Number(1.0)],
+        );
+        offscreen.call_method("getContext", vec![Value::string("2d")]);
+        let (ok, converted) = settle_blob_promise(offscreen.call_method(
+            "convertToBlob",
+            vec![Value::object(HashMap::from([(
+                "type".into(),
+                Value::string("application/octet-stream"),
+            )]))],
+        ));
+        assert!(ok);
+        assert_eq!(converted.get_property("type").to_js_string(), "image/png");
+    }
+
+    #[test]
+    fn canvas_encoded_capture_zero_size_and_missing_callback() {
+        setup();
+        let doc = document_value();
+        let canvas = doc.call_method("createElement", vec![Value::string("canvas")]);
+        canvas.set_property("width", Value::Number(0.0));
+        canvas.set_property("height", Value::Number(0.0));
+        assert_eq!(
+            canvas.call_method("toDataURL", vec![]).to_js_string(),
+            "data:,"
+        );
+        let captured = std::rc::Rc::new(std::cell::RefCell::new(Value::string("pending")));
+        let callback_slot = std::rc::Rc::clone(&captured);
+        canvas.call_method(
+            "toBlob",
+            vec![Value::function(move |_, args| {
+                *callback_slot.borrow_mut() = args.first().cloned().unwrap_or_default();
+                Value::Undefined
+            })],
+        );
+        drain_microtasks();
+        assert!(captured.borrow().is_null());
+
+        let missing = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            canvas.call_method("toBlob", vec![]);
+        }));
+        assert!(missing.is_err());
+
+        let offscreen = w3cos_core::class::construct(
+            &crate::canvas_web::offscreen_canvas_class(),
+            vec![Value::Number(0.0), Value::Number(0.0)],
+        );
+        let (ok, reason) = settle_blob_promise(offscreen.call_method("convertToBlob", vec![]));
+        assert!(!ok);
+        assert_eq!(reason.get_property("name").to_js_string(), "IndexSizeError");
+    }
+
+    #[cfg(feature = "image-jpeg")]
+    #[test]
+    fn canvas_to_data_url_jpeg_decodes_to_red() {
+        setup();
+        let _ = crate::canvas_encode::take_unsupported_type_warning();
+        let doc = document_value();
+        let canvas = doc.call_method("createElement", vec![Value::string("canvas")]);
+        canvas.set_property("width", Value::Number(1.0));
+        canvas.set_property("height", Value::Number(1.0));
+        let ctx = canvas.call_method("getContext", vec![Value::string("2d")]);
+        ctx.set_property("fillStyle", Value::string("#ff0000"));
+        ctx.call_method(
+            "fillRect",
+            vec![
+                Value::Number(0.0),
+                Value::Number(0.0),
+                Value::Number(1.0),
+                Value::Number(1.0),
+            ],
+        );
+        let data_url = canvas
+            .call_method(
+                "toDataURL",
+                vec![Value::string("image/jpeg"), Value::Number(0.9)],
+            )
+            .to_js_string();
+        let (mime, bytes) = decode_data_url(&data_url);
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(&bytes[..2], &[0xFF, 0xD8]);
+        let decoded = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        let pixel = decoded.get_pixel(0, 0).0;
+        assert!(
+            pixel[0] > 200 && pixel[1] < 40 && pixel[2] < 40,
+            "{pixel:?}"
+        );
+        assert!(!crate::canvas_encode::take_unsupported_type_warning());
     }
 
     #[test]

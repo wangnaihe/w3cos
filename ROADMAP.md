@@ -1010,8 +1010,13 @@ APIs. Work is ordered by common npm usage, not by number of Rust modules.
   (`HTMLImageElement`, `HTMLVideoElement` when a decoded frame is available,
   and RGBA `VideoFrame`), including the existing crop/scale/global-alpha
   path. Undecoded or unsupported sources emit a one-time warning and leave
-  pixels unchanged. Encoded capture delivery (`toBlob`/`toDataURL`/
-  `convertToBlob`) remains pending.
+  pixels unchanged.
+- [x] Implement Canvas encoded capture: `HTMLCanvasElement.toBlob` /
+  `toDataURL` and `OffscreenCanvas.convertToBlob` write PNG from live
+  pixels. JPEG and lossless WebP use the existing `image-jpeg` /
+  `image-webp` features (off for ordinary AOT). Unsupported types warn
+  and fall back to PNG. Encode failure and zero-size canvases do not
+  invent encoded bytes.
 - [x] Make `requestIdleCallback()` deliver an `IdleDeadline` with live
   `timeRemaining()`/`didTimeout`, support cancellation, and expose both APIs
   as bare ESM globals.
