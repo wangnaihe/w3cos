@@ -650,6 +650,11 @@ thread_local! {
     static DOCUMENT_IDENTITY: Cell<u64> = const { Cell::new(0) };
     static WINDOW_VALUE: RefCell<Option<Value>> = RefCell::new(None);
     static LOCATION_VALUE: RefCell<Option<Value>> = RefCell::new(None);
+    /// Builtin `document.location` getter. A different function, own data
+    /// property, or Proxy means `matches()` must take the observable path.
+    static BUILTIN_DOCUMENT_LOCATION_GETTER: RefCell<Option<Value>> = const { RefCell::new(None) };
+    /// Builtin `location.hash` getter for the top-level Location facade.
+    static BUILTIN_LOCATION_HASH_GETTER: RefCell<Option<Value>> = const { RefCell::new(None) };
     static SELECTION_VALUE: RefCell<Option<Value>> = RefCell::new(None);
     static IDLE_DEADLINE_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
     static DOM_PARSER_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
@@ -1395,6 +1400,9 @@ fn dom_imm_get(node: u32, key: &str) -> Value {
     if let Some(method) = shared_attribute_method(node, key) {
         return method;
     }
+    if let Some(value) = fast_imm_computed_get(node, key) {
+        return value;
+    }
     let computed = element_computed_get(node, key);
     remember_tree_method(node, key, &computed);
     if !computed.is_undefined() {
@@ -1426,7 +1434,38 @@ fn dom_imm_set(node: u32, key: &str, value: Value) -> bool {
         setter.call(receiver, vec![value]);
         return true;
     }
+    if fast_imm_computed_set(node, key, &value) {
+        return true;
+    }
     element_computed_set(node, key, value)
+}
+
+/// Hot computed reads after own data and the prototype chain have already
+/// missed. Keeps `parentNode` / `className` / `childNodes` off the large
+/// `element_computed_get` match without skipping override checks.
+fn fast_imm_computed_get(node: u32, key: &str) -> Option<Value> {
+    Some(match key {
+        "parentNode" => parent_node_value(node),
+        "className" => Value::string(&dom::class_name(node)),
+        "childNodes" => child_nodes_value(node),
+        "nodeType" => Value::Number(dom::node_type(node) as f64),
+        _ => return None,
+    })
+}
+
+fn fast_imm_computed_set(node: u32, key: &str, value: &Value) -> bool {
+    if key != "className" {
+        return false;
+    }
+    with_value_text(value, |text| dom::set_attribute(node, "class", text));
+    true
+}
+
+fn parent_node_value(node: u32) -> Value {
+    get_expando(node, "parentNode").unwrap_or_else(|| match dom::parent_node(node) {
+        Some(0) => document_value(),
+        parent => element_or_null(parent),
+    })
 }
 
 fn dom_accessor_key<'a>(
@@ -2167,10 +2206,65 @@ fn matches_on(node: u32, args: &[Value]) -> Value {
 
 fn matches_on_selector(node: u32, args: &[Value], sel: &str) -> Value {
     let owner_document = get_expando(node, "ownerDocument").unwrap_or_else(document_value);
-    let hash_value = owner_document.get_property("location").get_property("hash");
+    let hash_value = observable_location_hash(&owner_document);
     with_value_text(&hash_value, |hash| {
         matches_on_selector_hash(node, args, sel, hash)
     })
+}
+
+/// `matches()` must observe `document.location` and `location.hash`.
+/// The unshadowed builtin accessors still run through this helper, but they
+/// skip generic getter dispatch once the live objects are proven to be the
+/// realm Location facade. Authored getters, data overrides, and Proxies fall
+/// back to ordinary property access.
+fn observable_location_hash(owner_document: &Value) -> Value {
+    if let Some(hash) = fast_default_location_hash(owner_document) {
+        return hash;
+    }
+    owner_document.get_property("location").get_property("hash")
+}
+
+fn fast_default_location_hash(owner_document: &Value) -> Option<Value> {
+    if !is_default_document(owner_document) {
+        return None;
+    }
+    let document = owner_document.as_object()?;
+    let location_getter = {
+        let document = document.borrow();
+        if document.has_get_trap()
+            || document
+                .own_data("location")
+                .is_some_and(|data| !data.is_undefined())
+        {
+            return None;
+        }
+        document.own_getter("location")?
+    };
+    let builtin_location_getter =
+        BUILTIN_DOCUMENT_LOCATION_GETTER.with(|slot| slot.borrow().clone())?;
+    if !location_getter.strict_eq(&builtin_location_getter) {
+        return None;
+    }
+    // Materialize the facade the same way the builtin getter would. The
+    // identity checks above already proved this read is unshadowed.
+    let location = location_value();
+    let location_object = location.as_object()?;
+    let hash_getter = {
+        let location_object = location_object.borrow();
+        if location_object.has_get_trap()
+            || location_object
+                .own_data("hash")
+                .is_some_and(|data| !data.is_undefined())
+        {
+            return None;
+        }
+        location_object.own_getter("hash")?
+    };
+    let builtin_hash_getter = BUILTIN_LOCATION_HASH_GETTER.with(|slot| slot.borrow().clone())?;
+    if !hash_getter.strict_eq(&builtin_hash_getter) {
+        return None;
+    }
+    Some(Value::string(&crate::history::get_hash()))
 }
 
 fn matches_on_selector_hash(node: u32, args: &[Value], sel: &str, hash: &str) -> Value {
@@ -5681,6 +5775,9 @@ fn build_element_proxy() -> w3cos_core::ProxyHandler {
             // that a user override is absent, so a cached builtin is safe.
             if let Some(cached) = cached_tree_method(node, key) {
                 return cached;
+            }
+            if let Some(value) = fast_imm_computed_get(node, key) {
+                return value;
             }
             let computed = element_computed_get(node, key);
             remember_tree_method(node, key, &computed);
@@ -11384,12 +11481,7 @@ fn element_computed_get(node: u32, key: &str) -> Value {
         }),
 
         // ── Tree traversal ──
-        "parentNode" => {
-            get_expando(node, "parentNode").unwrap_or_else(|| match dom::parent_node(node) {
-                Some(0) => document_value(),
-                parent => element_or_null(parent),
-            })
-        }
+        "parentNode" => parent_node_value(node),
         "parentElement" => match dom::parent_node(node) {
             Some(0) => Value::Null,
             Some(p) if dom::node_type(p) == 1 => dom_handle(p),
@@ -20099,10 +20191,11 @@ fn build_document_value() -> Value {
         "__w3cos_getter_title".to_string(),
         func(|_, _| Value::string("")),
     );
-    props.insert(
-        "__w3cos_getter_location".to_string(),
-        func(|_, _| location_value()),
-    );
+    let location_getter = func_slice(|_, _| location_value());
+    BUILTIN_DOCUMENT_LOCATION_GETTER.with(|slot| {
+        *slot.borrow_mut() = Some(location_getter.clone());
+    });
+    props.insert("__w3cos_getter_location".to_string(), location_getter);
 
     let document = document_node_value(props);
     implementation.set_property("__w3cos_owner_document", document.clone());
@@ -20461,10 +20554,13 @@ fn build_location_value() -> Value {
         ("search", crate::history::get_search),
         ("hash", crate::history::get_hash),
     ] {
-        props.insert(
-            format!("__w3cos_getter_{name}"),
-            func(move |_, _| Value::string(&getter())),
-        );
+        let accessor = func_slice(move |_, _| Value::string(&getter()));
+        if name == "hash" {
+            BUILTIN_LOCATION_HASH_GETTER.with(|slot| {
+                *slot.borrow_mut() = Some(accessor.clone());
+            });
+        }
+        props.insert(format!("__w3cos_getter_{name}"), accessor);
     }
     props.insert("ancestorOrigins".to_string(), dom_string_list(Vec::new()));
     props.insert(
@@ -24036,7 +24132,9 @@ pub fn next_timer_deadline() -> Option<Instant> {
         crate::device_access_web::next_device_deadline(),
         crate::sensors_web::next_sample_deadline(),
         crate::pressure_web::next_sample_deadline(),
-        crate::network_information_web::next_sample_deadline(),
+        // Network Information monitoring starts with every navigator and is
+        // passive: it must not keep Node workers or standalone programs alive.
+        // The window event loop wakes itself separately to deliver changes.
         crate::geolocation_web::next_deadline(),
     ]
     .into_iter()
@@ -24237,6 +24335,12 @@ pub fn reset_bridge() {
     DOCUMENT_IDENTITY.with(|cell| cell.set(0));
     LOCATION_VALUE.with(|value| {
         value.borrow_mut().take();
+    });
+    BUILTIN_DOCUMENT_LOCATION_GETTER.with(|slot| {
+        slot.borrow_mut().take();
+    });
+    BUILTIN_LOCATION_HASH_GETTER.with(|slot| {
+        slot.borrow_mut().take();
     });
     SELECTION_VALUE.with(|value| {
         value.borrow_mut().take();
@@ -28678,6 +28782,57 @@ mod tests {
             &*order.borrow(),
             &["selector"],
             "a throwing selector conversion must precede location/hash access"
+        );
+    }
+
+    #[test]
+    fn matches_location_hash_fast_path_falls_back_after_accessor_override() {
+        setup();
+        let document = document_value();
+        let element = create_in_body("div");
+        element.set_property("className", Value::string("active"));
+        assert_eq!(
+            element.call_method("matches", vec![Value::string(".active")]),
+            Value::Bool(true)
+        );
+
+        let hash_reads = Rc::new(Cell::new(0));
+        let observed = Rc::clone(&hash_reads);
+        let location = document.get_property("location");
+        location.set_property(
+            "__w3cos_getter_hash",
+            func(move |_, _| {
+                observed.set(observed.get() + 1);
+                Value::string("")
+            }),
+        );
+        assert_eq!(
+            element.call_method("matches", vec![Value::string(".active")]),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            hash_reads.get(),
+            1,
+            "replacing the builtin hash getter after a warmed matches() must stay observable"
+        );
+
+        let location_reads = Rc::new(Cell::new(0));
+        let observed = Rc::clone(&location_reads);
+        document.set_property(
+            "__w3cos_getter_location",
+            func(move |_, _| {
+                observed.set(observed.get() + 1);
+                location_value()
+            }),
+        );
+        assert_eq!(
+            element.call_method("matches", vec![Value::string(".active")]),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            location_reads.get(),
+            1,
+            "replacing the builtin location getter after a warmed matches() must stay observable"
         );
     }
 
