@@ -1446,6 +1446,8 @@ fn dom_imm_set(node: u32, key: &str, value: Value) -> bool {
 fn fast_imm_computed_get(node: u32, key: &str) -> Option<Value> {
     Some(match key {
         "parentNode" => parent_node_value(node),
+        // SVG elements return an SVGAnimatedString object, not a string.
+        "className" if is_svg_node(node) => return None,
         "className" => Value::string(&dom::class_name(node)),
         "childNodes" => child_nodes_value(node),
         "nodeType" => Value::Number(dom::node_type(node) as f64),
@@ -30815,6 +30817,35 @@ mod tests {
             document.call_method("getElementsByClassName", vec![Value::string("\u{00a0}")]);
         assert_eq!(unicode_matches.get_property("length").to_u32(), 1);
         assert!(unicode_matches.get_property("0") == non_breaking_space);
+    }
+
+    #[test]
+    fn svg_class_name_reads_return_animated_string() {
+        setup();
+        let document = document_value();
+        for materialize in [false, true] {
+            let svg = document.call_method(
+                "createElementNS",
+                vec![
+                    Value::string("http://www.w3.org/2000/svg"),
+                    Value::string("svg"),
+                ],
+            );
+            svg.call_method(
+                "setAttribute",
+                vec![Value::string("class"), Value::string("svg-class")],
+            );
+            if materialize {
+                let _ = svg.get_property("constructor");
+            }
+            let value = svg.get_property("className");
+            assert!(value.as_object().is_some());
+            assert_eq!(value.get_property("baseVal"), Value::string("svg-class"));
+            assert_eq!(value.get_property("animVal"), Value::string("svg-class"));
+        }
+        let html = document.call_method("createElement", vec![Value::string("div")]);
+        html.set_property("className", Value::string("html-class"));
+        assert_eq!(html.get_property("className"), Value::string("html-class"));
     }
 
     #[test]
