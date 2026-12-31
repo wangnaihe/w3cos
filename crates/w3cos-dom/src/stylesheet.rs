@@ -937,7 +937,7 @@ fn strip_terminal_highlight_pseudo(selector: &str, base: &str) -> Option<(String
         } else {
             subject.to_string()
         },
-        format!("::highlight({name})"),
+        selector.get(open..=close)?.to_string(),
     ))
 }
 

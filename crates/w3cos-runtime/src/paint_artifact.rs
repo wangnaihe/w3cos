@@ -130,11 +130,16 @@ impl PaintNode {
 }
 
 #[inline(never)]
-fn append_highlight_range_overlays(
-    nodes: &mut Vec<PaintNode>,
-    rects: &mut Vec<Option<LayoutRect>>,
-) {
-    crate::highlight_web::append_paint_nodes(nodes, rects);
+pub(crate) fn paint_only_overlay_style(background: Color) -> Style {
+    let mut style = Style::default();
+    style.display = Display::Block;
+    style.position = Position::Relative;
+    style.background = background;
+    let mut properties = w3cos_std::style::CustomProperties::new();
+    properties.insert_shared("--w3cos-internal-media-controls-layer", "no-source");
+    properties.insert_shared("--w3cos-internal-z-index-specified", "1");
+    style.set_custom_properties(Some(properties));
+    style
 }
 
 pub(crate) struct AppliedTextDecoration<'a> {
@@ -5936,7 +5941,7 @@ impl PaintArtifact {
                     |(nodes, rects)| media_controls::append(nodes, rects),
                     "media-controls",
                 );
-                append_highlight_range_overlays(&mut both.0, &mut both.1);
+                crate::highlight_web::append_paint_nodes(&mut both.0, &mut both.1);
                 (nodes, rect_by_index) = both;
             }
             let ordinal_scan = range_aligned

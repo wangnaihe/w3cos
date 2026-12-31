@@ -7,7 +7,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Once;
 
 use crate::jsdom::realm_function;
 use crate::layout::LayoutRect;
@@ -15,9 +14,9 @@ use crate::paint_artifact::PaintNode;
 use w3cos_core::Value;
 use w3cos_std::Color;
 use w3cos_std::component::ComponentKind;
-use w3cos_std::style::{Display, Position, Style};
+#[cfg(test)]
+use w3cos_std::style::Style;
 
-const LAYER: &str = "--w3cos-internal-media-controls-layer";
 const TARGET_TEXT: &str = "target-text";
 const TARGET_TEXT_UA_FILL: Color = Color::rgb(255, 213, 0);
 const UNPAINTABLE: &str = "CSS.highlights range could not be painted; no decoration was invented";
@@ -26,6 +25,7 @@ thread_local! {
     static HIGHLIGHT_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
     static HIGHLIGHT_REGISTRY_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
     static HIGHLIGHT_REGISTRY: RefCell<Option<Value>> = const { RefCell::new(None) };
+    static ENTRIES: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
 }
 
 #[cfg(test)]
@@ -53,8 +53,7 @@ fn warn_unpaintable() {
     LAST_WARNING.with(|slot| {
         *slot.borrow_mut() = Some(UNPAINTABLE.to_string());
     });
-    static WARNING: Once = Once::new();
-    WARNING.call_once(|| eprintln!("[w3cos] warning: {UNPAINTABLE}"));
+    eprintln!("[w3cos] warning: {UNPAINTABLE}");
 }
 
 fn nearest_element(mut node: u32) -> Option<u32> {
@@ -66,15 +65,24 @@ fn nearest_element(mut node: u32) -> Option<u32> {
     }
 }
 
+#[inline(never)]
 fn overlay_fill(name: &str, originating: u32) -> Option<Color> {
+    let owned;
     let pseudo = if name == TARGET_TEXT {
-        "::target-text".into()
+        "::target-text"
     } else {
-        format!("::highlight({name})")
+        owned = {
+            let mut s = String::with_capacity(13 + name.len());
+            s.push_str("::highlight(");
+            s.push_str(name);
+            s.push(')');
+            s
+        };
+        owned.as_str()
     };
     let background = crate::dom::with_document(|document| {
         document
-            .computed_pseudo_style_for(w3cos_dom::NodeId::from_u32(originating), &pseudo)
+            .computed_pseudo_style_for(w3cos_dom::NodeId::from_u32(originating), pseudo)
             .background
     });
     if background.a > 0 {
@@ -115,11 +123,27 @@ fn slice_node_rect(node: u32, start: u32, end: u32) -> Option<LayoutRect> {
     Some(rect)
 }
 
-fn push_range_rects(
+fn push_overlay(
+    nodes: &mut Vec<PaintNode>,
+    rects: &mut Vec<Option<LayoutRect>>,
+    color: Color,
+    rect: LayoutRect,
+) {
+    nodes.push(PaintNode {
+        kind: ComponentKind::Box,
+        style: crate::paint_artifact::paint_only_overlay_style(color).into(),
+        parent: Some(0),
+        sticky_counter_signal: None,
+        source_run: None,
+    });
+    rects.push(Some(rect));
+}
+
+fn paint_range(
+    nodes: &mut Vec<PaintNode>,
+    rects: &mut Vec<Option<LayoutRect>>,
     range: &Value,
     color: Color,
-    priority: i32,
-    overlays: &mut Vec<(i32, Color, LayoutRect)>,
 ) -> bool {
     let start_container = range.get_property("__sc").to_u32();
     let start_offset = range.get_property("__so").to_u32();
@@ -130,7 +154,7 @@ fn push_range_rects(
     }
     if start_container == end_container {
         return if let Some(rect) = slice_node_rect(start_container, start_offset, end_offset) {
-            overlays.push((priority, color, rect));
+            push_overlay(nodes, rects, color, rect);
             true
         } else {
             false
@@ -138,11 +162,11 @@ fn push_range_rects(
     }
     let mut painted = false;
     if let Some(rect) = slice_node_rect(start_container, start_offset, u32::MAX) {
-        overlays.push((priority, color, rect));
+        push_overlay(nodes, rects, color, rect);
         painted = true;
     }
     if let Some(rect) = slice_node_rect(end_container, 0, end_offset) {
-        overlays.push((priority, color, rect));
+        push_overlay(nodes, rects, color, rect);
         painted = true;
     }
     painted
@@ -154,46 +178,23 @@ pub(crate) fn append_paint_nodes(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Opt
     if nodes.is_empty() {
         return;
     }
-    let Some(registry) = HIGHLIGHT_REGISTRY.with(|slot| slot.borrow().clone()) else {
-        return;
-    };
-    let mut overlays = Vec::new();
-    for entry in registry.call_method("entries", vec![]).iter() {
-        let name = entry.get_property("0").to_js_string();
-        let highlight = entry.get_property("1");
-        let priority = highlight.get_property("priority").to_number() as i32;
-        for range in highlight.call_method("values", vec![]).iter() {
-            let Some(originating) = nearest_element(range.get_property("__sc").to_u32()) else {
-                warn_unpaintable();
-                continue;
-            };
-            let Some(color) = overlay_fill(&name, originating) else {
-                continue;
-            };
-            if !push_range_rects(&range, color, priority, &mut overlays) {
-                warn_unpaintable();
+    ENTRIES.with(|entries| {
+        let entries = entries.borrow();
+        for (name, highlight) in entries.iter() {
+            for range in highlight.call_method("values", vec![]).iter() {
+                let Some(originating) = nearest_element(range.get_property("__sc").to_u32()) else {
+                    warn_unpaintable();
+                    continue;
+                };
+                let Some(color) = overlay_fill(name, originating) else {
+                    continue;
+                };
+                if !paint_range(nodes, rects, &range, color) {
+                    warn_unpaintable();
+                }
             }
         }
-    }
-    overlays.sort_unstable_by_key(|overlay| overlay.0);
-    for (_, color, rect) in overlays {
-        let mut style = Style::default();
-        style.display = Display::Block;
-        style.position = Position::Relative;
-        style.background = color;
-        style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
-            (LAYER.into(), "no-source".into()),
-            ("--w3cos-internal-z-index-specified".into(), "1".into()),
-        ])));
-        nodes.push(PaintNode {
-            kind: ComponentKind::Box,
-            style: style.into(),
-            parent: Some(0),
-            sticky_counter_signal: None,
-            source_run: None,
-        });
-        rects.push(Some(rect));
-    }
+    });
 }
 
 fn abstract_range(value: &Value) -> bool {
@@ -382,80 +383,79 @@ pub fn highlight_registry_value() -> Value {
             return value;
         }
         let generation = crate::jsdom::realm_generation();
-        let entries = Rc::new(RefCell::new(HashMap::<String, Value>::new()));
         let value = Value::object(HashMap::new());
         value.set_property(
             "set",
-            realm_function(generation, {
-                let entries = Rc::clone(&entries);
-                move |this, args| {
-                    let name = arg(&args, 0).to_js_string();
-                    let highlight = arg(&args, 1);
-                    if !w3cos_core::class::instance_of(&highlight, &highlight_class()) {
-                        type_error("HighlightRegistry.set expects a Highlight");
-                    }
-                    entries.borrow_mut().insert(name, highlight);
-                    invalidate_paint();
-                    this
+            realm_function(generation, move |this, args| {
+                let name = arg(&args, 0).to_js_string();
+                let highlight = arg(&args, 1);
+                if !w3cos_core::class::instance_of(&highlight, &highlight_class()) {
+                    type_error("HighlightRegistry.set expects a Highlight");
                 }
+                ENTRIES.with(|entries| {
+                    entries.borrow_mut().insert(name, highlight);
+                });
+                invalidate_paint();
+                this
             }),
         );
         value.set_property(
             "get",
-            realm_function(generation, {
-                let entries = Rc::clone(&entries);
-                move |_, args| {
+            realm_function(generation, move |_, args| {
+                ENTRIES.with(|entries| {
                     entries
                         .borrow()
                         .get(&arg(&args, 0).to_js_string())
                         .cloned()
                         .unwrap_or(Value::Undefined)
-                }
+                })
             }),
         );
         value.set_property(
             "has",
-            realm_function(generation, {
-                let entries = Rc::clone(&entries);
-                move |_, args| {
+            realm_function(generation, move |_, args| {
+                ENTRIES.with(|entries| {
                     Value::Bool(entries.borrow().contains_key(&arg(&args, 0).to_js_string()))
-                }
+                })
             }),
         );
         value.set_property(
             "delete",
-            realm_function(generation, {
-                let entries = Rc::clone(&entries);
-                move |_, args| {
-                    let removed = entries
+            realm_function(generation, move |_, args| {
+                let removed = ENTRIES.with(|entries| {
+                    entries
                         .borrow_mut()
                         .remove(&arg(&args, 0).to_js_string())
-                        .is_some();
-                    if removed {
-                        invalidate_paint();
-                    }
-                    Value::Bool(removed)
+                        .is_some()
+                });
+                if removed {
+                    invalidate_paint();
                 }
+                Value::Bool(removed)
             }),
         );
         value.set_property(
             "clear",
-            realm_function(generation, {
-                let entries = Rc::clone(&entries);
-                move |_, _| {
-                    if !entries.borrow().is_empty() {
-                        entries.borrow_mut().clear();
-                        invalidate_paint();
+            realm_function(generation, move |_, _| {
+                let emptied = ENTRIES.with(|entries| {
+                    let mut entries = entries.borrow_mut();
+                    if entries.is_empty() {
+                        false
+                    } else {
+                        entries.clear();
+                        true
                     }
-                    Value::Undefined
+                });
+                if emptied {
+                    invalidate_paint();
                 }
+                Value::Undefined
             }),
         );
         value.set_property(
             "keys",
-            realm_function(generation, {
-                let entries = Rc::clone(&entries);
-                move |_, _| {
+            realm_function(generation, move |_, _| {
+                ENTRIES.with(|entries| {
                     Value::array(
                         entries
                             .borrow()
@@ -463,21 +463,19 @@ pub fn highlight_registry_value() -> Value {
                             .map(|name| Value::string(name))
                             .collect(),
                     )
-                }
+                })
             }),
         );
         value.set_property(
             "values",
-            realm_function(generation, {
-                let entries = Rc::clone(&entries);
-                move |_, _| Value::array(entries.borrow().values().cloned().collect())
+            realm_function(generation, move |_, _| {
+                ENTRIES.with(|entries| Value::array(entries.borrow().values().cloned().collect()))
             }),
         );
         value.set_property(
             "entries",
-            realm_function(generation, {
-                let entries = Rc::clone(&entries);
-                move |_, _| {
+            realm_function(generation, move |_, _| {
+                ENTRIES.with(|entries| {
                     Value::array(
                         entries
                             .borrow()
@@ -487,42 +485,40 @@ pub fn highlight_registry_value() -> Value {
                             })
                             .collect(),
                     )
-                }
+                })
             }),
         );
         value.set_property(
             "forEach",
-            realm_function(generation, {
-                let entries = Rc::clone(&entries);
-                move |this, args| {
-                    let callback = arg(&args, 0);
-                    if !callback.is_function() {
-                        type_error("HighlightRegistry.forEach callback must be callable");
-                    }
-                    for (name, highlight) in entries.borrow().iter() {
+            realm_function(generation, move |this, args| {
+                let callback = arg(&args, 0);
+                if !callback.is_function() {
+                    type_error("HighlightRegistry.forEach callback must be callable");
+                }
+                ENTRIES.with(|entries| {
+                    let entries = entries.borrow();
+                    for (name, highlight) in entries.iter() {
                         callback.call(
                             arg(&args, 1),
                             vec![highlight.clone(), Value::string(name), this.clone()],
                         );
                     }
-                    Value::Undefined
-                }
+                });
+                Value::Undefined
             }),
         );
         value.set_property(
             "highlightsFromPoint",
-            realm_function(generation, {
-                let entries = Rc::clone(&entries);
-                move |_, args| {
-                    let x = arg(&args, 0).to_number();
-                    let y = arg(&args, 1).to_number();
-                    if !x.is_finite() || !y.is_finite() {
-                        type_error(
-                            "HighlightRegistry.highlightsFromPoint expects finite coordinates",
-                        );
-                    }
+            realm_function(generation, move |_, args| {
+                let x = arg(&args, 0).to_number();
+                let y = arg(&args, 1).to_number();
+                if !x.is_finite() || !y.is_finite() {
+                    type_error("HighlightRegistry.highlightsFromPoint expects finite coordinates");
+                }
+                ENTRIES.with(|entries| {
                     let mut hits = Vec::new();
-                    for highlight in entries.borrow().values() {
+                    let entries = entries.borrow();
+                    for highlight in entries.values() {
                         let ranges = highlight.call_method("values", vec![]);
                         let matching = ranges
                             .iter()
@@ -543,14 +539,13 @@ pub fn highlight_registry_value() -> Value {
                         }
                     }
                     Value::array(hits)
-                }
+                })
             }),
         );
         value.set_property(
             "__w3cos_getter_size",
-            realm_function(generation, {
-                let entries = Rc::clone(&entries);
-                move |_, _| Value::Number(entries.borrow().len() as f64)
+            realm_function(generation, move |_, _| {
+                ENTRIES.with(|entries| Value::Number(entries.borrow().len() as f64))
             }),
         );
         w3cos_core::class::set_prototype_of(
@@ -571,6 +566,9 @@ pub fn reset() {
     });
     HIGHLIGHT_REGISTRY.with(|slot| {
         slot.borrow_mut().take();
+    });
+    ENTRIES.with(|entries| {
+        entries.borrow_mut().clear();
     });
     #[cfg(test)]
     LAST_WARNING.with(|slot| {
