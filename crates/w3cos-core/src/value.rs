@@ -4975,15 +4975,20 @@ impl Value {
                 }
                 return trap(&target, key, receiver);
             }
-            let value = o.borrow().get_direct(key);
-            return if !value.is_undefined() || !o.borrow().may_have_getter_properties() {
-                value
-            } else {
-                let getter = o.borrow().chain_getter(key);
-                match getter {
-                    Some(getter) if getter.is_callable() => getter.call(receiver.clone(), vec![]),
-                    _ => Value::Undefined,
+            let getter = {
+                let object = o.borrow();
+                let value = object.get_direct(key);
+                if !value.is_undefined() || !object.may_have_getter_properties() {
+                    return value;
                 }
+                // Preserve aot-port's accessor resolution, including setters
+                // and prototype shadowing. Invoke after releasing the borrow,
+                // without an argument Vec when the host closure is slice-aware.
+                object.chain_getter(key)
+            };
+            return match getter {
+                Some(getter) if getter.is_callable() => getter.call_slice(receiver.clone(), &[]),
+                _ => Value::Undefined,
             };
         }
         if let Some(arr) = self.as_array() {

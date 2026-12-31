@@ -4770,11 +4770,6 @@ fn cascade_text_intrinsic_size(
         );
     }
     let inner_width = (wrap_width - padding.left - padding.right).max(1.0);
-    let measure_run = |run: &str| {
-        run.chars()
-            .map(|character| cascade_char_advance(character, style))
-            .sum()
-    };
     let lines = if crate::layout_ng::mode() == crate::layout_ng::Mode::Off {
         text_layout::wrap_text_with_char_width(
             content,
@@ -4783,12 +4778,12 @@ fn cascade_text_intrinsic_size(
             |character| cascade_char_advance(character, style),
         )
     } else {
-        text_layout::wrap_text_with_run_width_in(
+        text_layout::wrap_text_with_summed_char_width(
             content,
             inner_width,
             style.white_space(),
             crate::line_break::BreakMode::of(style),
-            measure_run,
+            |character| cascade_char_advance(character, style),
         )
     };
     // Keep the historical character-wrap paint-box width. Default LayoutNG
