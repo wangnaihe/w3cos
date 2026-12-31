@@ -86,6 +86,7 @@ fn finish_location_navigation(old_url: String, old_hash: String) {
         (store.location.href(), store.location.hash().to_string())
     });
     if old_hash != new_hash {
+        crate::fragment_directive_web::apply_hash(&new_hash);
         fire_hashchange(old_url, new_url);
     }
 }

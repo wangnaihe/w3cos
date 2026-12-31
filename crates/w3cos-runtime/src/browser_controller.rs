@@ -264,10 +264,25 @@ fn is_same_document_navigation(current: &str, target: &str) -> bool {
 }
 
 fn scroll_to_fragment(url: &Url) {
-    let Some(fragment) = url.fragment().filter(|fragment| !fragment.is_empty()) else {
+    let hash = crate::history::get_hash();
+    let hash = if hash.is_empty() {
+        url.fragment()
+            .filter(|fragment| !fragment.is_empty())
+            .map(|fragment| format!("#{fragment}"))
+            .unwrap_or_default()
+    } else {
+        hash
+    };
+    if hash.is_empty() {
+        return;
+    }
+    if crate::fragment_directive_web::apply_hash(&hash) {
+        return;
+    }
+    let Some(id) = crate::fragment_directive_web::element_id_from_hash(&hash) else {
         return;
     };
-    if let Some(node) = crate::dom::get_element_by_id(fragment) {
+    if let Some(node) = crate::dom::get_element_by_id(&id) {
         crate::jsdom::element_value(node).call_method("scrollIntoView", vec![]);
     }
 }
