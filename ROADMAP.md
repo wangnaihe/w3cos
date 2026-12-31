@@ -183,6 +183,11 @@ suite is red.
   host injection unless `W3COS_PRESSURE_DEVICE_TESTS=1`.
 - [x] Expose the URL Fragment Text Directives identity and stable document
   entry point, with unsupported parsing/scroll/highlight behavior warned.
+- [x] Parse `#:~:text=` fragment directives (start, prefix, suffix and range
+  forms), match visible document text, scroll the first hit into view, and
+  register the ranges on `CSS.highlights` as `target-text`. Malformed
+  directives and misses warn and do not invent a match. Compositor
+  `::target-text` painting remains the CSS Custom Highlight paint gap.
 - [x] Complete the Navigation event destination surface with the standard
   `NavigationDestination` identity, metadata and state accessor.
 - [x] Extend Performance Timeline with long-task records, task attribution,
