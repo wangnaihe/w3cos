@@ -5917,6 +5917,80 @@ export function main() { return scan("a1/"); }
     }
 
     #[test]
+    fn string_entry_keeps_object_companions_boxed() {
+        let root = fixture_root("w3cos_esm_codegen_object_companion");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let source = r#"
+function paint(node, text) {
+  var n = 0;
+  for (var i = 0; i < text.length; i++) n = n + text.charCodeAt(i);
+  node.score = n;
+  return node.score + text.length;
+}
+function callPaint(node, text) { return paint(node, text); }
+export function main() { return callPaint({score: 0}, "ab"); }
+"#;
+        std::fs::write(root.join("src/app.js"), source).unwrap();
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.js"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.js"));
+        let code = try_generate_with_bodies(&bundle).unwrap();
+        assert!(
+            code.contains("m0_paint_str_direct("),
+            "object-plus-string scans should still have a String-parameter entry: {code}"
+        );
+        assert!(
+            code.contains("__w3cos_sarg_1.as_js_string().is_some()"),
+            "String entry must still prove the string parameter: {code}"
+        );
+        assert!(
+            !code.contains("__w3cos_sarg_0.as_number().is_some()"),
+            "object companions must not be required to be Numbers: {code}"
+        );
+        assert!(
+            code.contains("aot_char_code_at"),
+            "object-plus-string scans should still unbox charCodeAt: {code}"
+        );
+
+        let crate_dir = root.join("bundle_run");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        let core_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/w3cos-core");
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"w3cos_object_companion\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nw3cos-core = {{ path = {core_path:?} }}\n\n[workspace]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            crate_dir.join("src/main.rs"),
+            format!(
+                "#![allow(warnings)]\n{code}\nfn main() {{\n    run_entry();\n    println!(\"{{}}\", m0::m0_main(Vec::new()).to_js_string());\n}}\n"
+            ),
+        )
+        .unwrap();
+        let output = std::process::Command::new("cargo")
+            .args(["run", "--quiet", "--offline"])
+            .current_dir(&crate_dir)
+            .output()
+            .expect("cargo should be available");
+        assert!(
+            output.status.success(),
+            "object companion String entry should compile and run.\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let aot_result = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        assert_eq!(
+            aot_result, "197",
+            "paint(\"ab\") should keep the object receiver"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
     fn string_entry_requires_every_specialized_argument() {
         let root = fixture_root("w3cos_esm_codegen_string_entry_missing_args");
         std::fs::create_dir_all(root.join("src")).unwrap();

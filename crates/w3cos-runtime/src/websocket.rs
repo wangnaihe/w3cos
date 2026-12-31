@@ -19,17 +19,19 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use crate::jsdom::realm_function;
 use tungstenite::client::IntoClientRequest;
+use tungstenite::http::{HeaderName, HeaderValue};
 use tungstenite::protocol::Message;
 use tungstenite::stream::MaybeTlsStream;
+use url::Url;
 use w3cos_core::Value;
 
 /// `WebSocket.readyState` — matches the W3C numeric values.
@@ -83,6 +85,13 @@ enum OutboundCommand {
     Close { code: u16, reason: String },
 }
 
+/// Options for [`WebSocket::connect_with`].
+#[derive(Clone, Debug, Default)]
+pub struct ConnectOptions {
+    /// `Sec-WebSocket-Protocol` tokens offered during the handshake.
+    pub protocols: Vec<String>,
+}
+
 /// Handle to a live WebSocket connection.
 ///
 /// Cloning the handle is cheap (`Arc` internally) and lets multiple
@@ -93,10 +102,14 @@ pub struct WebSocket {
 
 struct WebSocketInner {
     url: String,
+    protocols: Vec<String>,
     state: AtomicU8,
     buffered: AtomicU32,
     cmd_tx: Mutex<Option<mpsc::Sender<OutboundCommand>>>,
     events: Mutex<VecDeque<WebSocketEvent>>,
+    protocol: Mutex<String>,
+    extensions: Mutex<String>,
+    abort: AtomicBool,
 }
 
 impl WebSocket {
@@ -104,15 +117,25 @@ impl WebSocket {
     /// Returns immediately; check [`Self::ready_state`] or
     /// drain [`Self::poll_events`] to react to `Open` / `Error`.
     pub fn connect(url: impl Into<String>) -> Self {
+        Self::connect_with(url, ConnectOptions::default())
+    }
+
+    /// Open a connection with subprotocol offers. Handshake abort is observed
+    /// through [`Self::abort_handshake`]; the worker never invents a success.
+    pub fn connect_with(url: impl Into<String>, options: ConnectOptions) -> Self {
         let url = url.into();
         let (cmd_tx, cmd_rx) = mpsc::channel::<OutboundCommand>();
 
         let inner = Arc::new(WebSocketInner {
             url: url.clone(),
+            protocols: options.protocols,
             state: AtomicU8::new(ReadyState::Connecting.as_u8()),
             buffered: AtomicU32::new(0),
             cmd_tx: Mutex::new(Some(cmd_tx)),
             events: Mutex::new(VecDeque::new()),
+            protocol: Mutex::new(String::new()),
+            extensions: Mutex::new(String::new()),
+            abort: AtomicBool::new(false),
         });
 
         let worker_inner = Arc::clone(&inner);
@@ -138,6 +161,33 @@ impl WebSocket {
     /// Approximated as the number of pending outbound messages.
     pub fn buffered_amount(&self) -> u32 {
         self.inner.buffered.load(Ordering::SeqCst)
+    }
+
+    /// Negotiated `Sec-WebSocket-Protocol`, empty until the handshake succeeds.
+    pub fn protocol(&self) -> String {
+        self.inner
+            .protocol
+            .lock()
+            .expect("websocket mutex poisoned")
+            .clone()
+    }
+
+    /// Negotiated `Sec-WebSocket-Extensions`, empty until the handshake succeeds.
+    pub fn extensions(&self) -> String {
+        self.inner
+            .extensions
+            .lock()
+            .expect("websocket mutex poisoned")
+            .clone()
+    }
+
+    /// Fail an in-flight handshake. If the socket is already open, this
+    /// initiates a close; it never reports a fabricated connection.
+    pub fn abort_handshake(&self) {
+        self.inner.abort.store(true, Ordering::SeqCst);
+        if self.ready_state() == ReadyState::Open {
+            let _ = self.close(1000, "");
+        }
     }
 
     /// `WebSocket.send(string)` — queue a text frame for transmission.
@@ -579,49 +629,68 @@ pub(crate) fn reset_js_websockets() {
     });
 }
 
+fn fail_handshake(inner: &Arc<WebSocketInner>, message: String) {
+    push_event(inner, WebSocketEvent::Error(message.clone()));
+    push_event(
+        inner,
+        WebSocketEvent::Close {
+            code: 1006,
+            reason: message,
+            was_clean: false,
+        },
+    );
+    inner
+        .state
+        .store(ReadyState::Closed.as_u8(), Ordering::SeqCst);
+    close_command_channel(inner);
+}
+
+fn aborted(inner: &Arc<WebSocketInner>) -> bool {
+    inner.abort.load(Ordering::SeqCst)
+}
+
 fn worker_loop(inner: Arc<WebSocketInner>, cmd_rx: mpsc::Receiver<OutboundCommand>) {
-    let request = match (&inner.url[..]).into_client_request() {
+    if aborted(&inner) {
+        fail_handshake(&inner, "handshake aborted".into());
+        return;
+    }
+
+    let request = match client_request(&inner.url, &inner.protocols) {
         Ok(req) => req,
         Err(e) => {
-            push_event(&inner, WebSocketEvent::Error(format!("invalid URL: {e}")));
-            push_event(
-                &inner,
-                WebSocketEvent::Close {
-                    code: 1006,
-                    reason: format!("invalid URL: {e}"),
-                    was_clean: false,
-                },
-            );
-            inner
-                .state
-                .store(ReadyState::Closed.as_u8(), Ordering::SeqCst);
-            close_command_channel(&inner);
+            fail_handshake(&inner, format!("invalid URL: {e}"));
             return;
         }
     };
 
-    let (mut socket, _response) = match tungstenite::connect(request) {
+    let (mut socket, response) = match connect_socket(&inner, request) {
         Ok(pair) => pair,
         Err(e) => {
-            push_event(
-                &inner,
-                WebSocketEvent::Error(format!("connect failed: {e}")),
-            );
-            push_event(
-                &inner,
-                WebSocketEvent::Close {
-                    code: 1006,
-                    reason: e.to_string(),
-                    was_clean: false,
-                },
-            );
-            inner
-                .state
-                .store(ReadyState::Closed.as_u8(), Ordering::SeqCst);
-            close_command_channel(&inner);
+            fail_handshake(&inner, e);
             return;
         }
     };
+
+    if aborted(&inner) {
+        let _ = socket.close(None);
+        fail_handshake(&inner, "handshake aborted".into());
+        return;
+    }
+
+    let protocol = header_text(&response, "sec-websocket-protocol");
+    if !inner.protocols.is_empty()
+        && (protocol.is_empty() || !inner.protocols.iter().any(|offered| offered == &protocol))
+    {
+        let _ = socket.close(None);
+        fail_handshake(
+            &inner,
+            "server did not accept a requested subprotocol".into(),
+        );
+        return;
+    }
+    let extensions = header_text(&response, "sec-websocket-extensions");
+    *inner.protocol.lock().expect("websocket mutex poisoned") = protocol;
+    *inner.extensions.lock().expect("websocket mutex poisoned") = extensions;
 
     inner
         .state
@@ -636,6 +705,7 @@ fn worker_loop(inner: Arc<WebSocketInner>, cmd_rx: mpsc::Receiver<OutboundComman
 
     let mut close_code = 1006u16;
     let mut close_reason = String::new();
+    #[allow(unused_assignments)]
     let mut was_clean = false;
 
     loop {
@@ -689,8 +759,12 @@ fn worker_loop(inner: Arc<WebSocketInner>, cmd_rx: mpsc::Receiver<OutboundComman
                 if let Some(f) = frame {
                     close_code = f.code.into();
                     close_reason = f.reason.to_string();
-                    was_clean = true;
+                } else {
+                    // RFC 6455: a close frame with no body is a clean close
+                    // with status 1005 (No Status Rcvd).
+                    close_code = 1005;
                 }
+                was_clean = true;
                 break;
             }
             Err(tungstenite::Error::ConnectionClosed) | Err(tungstenite::Error::AlreadyClosed) => {
@@ -723,6 +797,83 @@ fn worker_loop(inner: Arc<WebSocketInner>, cmd_rx: mpsc::Receiver<OutboundComman
         },
     );
     close_command_channel(&inner);
+}
+
+fn client_request(
+    url: &str,
+    protocols: &[String],
+) -> Result<tungstenite::handshake::client::Request, String> {
+    let mut request = url
+        .into_client_request()
+        .map_err(|error| error.to_string())?;
+    if !protocols.is_empty() {
+        let joined = protocols.join(", ");
+        let value = HeaderValue::from_str(&joined).map_err(|error| error.to_string())?;
+        request
+            .headers_mut()
+            .insert(HeaderName::from_static("sec-websocket-protocol"), value);
+    }
+    Ok(request)
+}
+
+fn header_text(response: &tungstenite::handshake::client::Response, name: &str) -> String {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn connect_socket(
+    inner: &Arc<WebSocketInner>,
+    request: tungstenite::handshake::client::Request,
+) -> Result<
+    (
+        tungstenite::WebSocket<MaybeTlsStream<TcpStream>>,
+        tungstenite::handshake::client::Response,
+    ),
+    String,
+> {
+    let parsed = Url::parse(&inner.url).map_err(|error| error.to_string())?;
+    if parsed.scheme() == "ws" {
+        let stream = connect_tcp(&parsed, inner)?;
+        return tungstenite::client::client(request, MaybeTlsStream::Plain(stream))
+            .map_err(|error| format!("connect failed: {error}"));
+    }
+    tungstenite::connect(request).map_err(|error| format!("connect failed: {error}"))
+}
+
+fn connect_tcp(url: &Url, inner: &Arc<WebSocketInner>) -> Result<TcpStream, String> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| "invalid URL: missing host".to_string())?;
+    let port = url.port_or_known_default().unwrap_or(80);
+    let addresses = (host, port)
+        .to_socket_addrs()
+        .map_err(|error| format!("connect failed: {error}"))?;
+    let mut last_error = "connect failed: no address".to_string();
+    for address in addresses {
+        loop {
+            if aborted(inner) {
+                return Err("handshake aborted".into());
+            }
+            match TcpStream::connect_timeout(&address, Duration::from_millis(50)) {
+                Ok(stream) => return Ok(stream),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::TimedOut
+                        || error.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    last_error = format!("connect failed: {error}");
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_error)
 }
 
 fn close_command_channel(inner: &Arc<WebSocketInner>) {
@@ -809,6 +960,55 @@ mod tests {
     }
 
     #[test]
+    fn negotiates_offered_subprotocol() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept_hdr(
+                stream,
+                |request: &tungstenite::handshake::server::Request,
+                 mut response: tungstenite::handshake::server::Response| {
+                    if let Some(value) = request.headers().get("Sec-WebSocket-Protocol") {
+                        let offered = value.to_str().unwrap_or_default();
+                        if offered.split(',').any(|token| token.trim() == "chat") {
+                            response.headers_mut().insert(
+                                "Sec-WebSocket-Protocol",
+                                "chat".parse().expect("protocol header"),
+                            );
+                        }
+                    }
+                    Ok(response)
+                },
+            )
+            .unwrap();
+            if let Ok(Message::Text(t)) = socket.read() {
+                socket.send(Message::Text(t)).unwrap();
+            }
+            let _ = socket.close(None);
+        });
+
+        let ws = WebSocket::connect_with(
+            format!("ws://127.0.0.1:{port}"),
+            ConnectOptions {
+                protocols: vec!["chat".into(), "superchat".into()],
+            },
+        );
+        let _ = drain_until(&ws, |e| matches!(e, WebSocketEvent::Open));
+        assert_eq!(ws.protocol(), "chat");
+        ws.send_text("ping").unwrap();
+        let events = drain_until(&ws, |e| matches!(e, WebSocketEvent::Text(_)));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, WebSocketEvent::Text(t) if t == "ping"))
+        );
+        let _ = ws.close(1000, "bye");
+        let _ = drain_until(&ws, |e| matches!(e, WebSocketEvent::Close { .. }));
+        let _ = server.join();
+    }
+
+    #[test]
     fn ready_state_transitions() {
         let ws = WebSocket::connect("ws://127.0.0.1:1");
         // Either Connecting initially, or already Closed if connect failed quickly.
@@ -836,10 +1036,14 @@ mod tests {
         let socket = WebSocket {
             inner: Arc::new(WebSocketInner {
                 url: "ws://realm.invalid".to_string(),
+                protocols: Vec::new(),
                 state: AtomicU8::new(ReadyState::Open.as_u8()),
                 buffered: AtomicU32::new(0),
                 cmd_tx: Mutex::new(Some(command_tx)),
                 events: Mutex::new(VecDeque::new()),
+                protocol: Mutex::new(String::new()),
+                extensions: Mutex::new(String::new()),
+                abort: AtomicBool::new(false),
             }),
         };
         let native_socket = socket.clone();
