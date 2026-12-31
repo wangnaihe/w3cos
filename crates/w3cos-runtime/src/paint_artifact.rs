@@ -1192,7 +1192,11 @@ fn persistent_nodes_plan<'a>(
         return full("percentage padding");
     }
     let remap = persist_remap_enabled();
-    if nodes.is_empty() || (!remap && previous.nodes.len() != nodes.len()) {
+    let grow = stream_artifact_incremental_mode() != 0 && nodes.len() > previous.nodes.len();
+    if nodes.is_empty()
+        || (!remap && !grow && previous.nodes.len() != nodes.len())
+        || (grow && nodes.len() < previous.nodes.len())
+    {
         return full("box count");
     }
     let Some((changed, segments, base_len)) = PAINT_TOUCHED.with(|touched| {
@@ -1211,7 +1215,8 @@ fn persistent_nodes_plan<'a>(
         return full("no touched set");
     };
     let shifted = segments.iter().any(|&(_, offset)| offset != 0);
-    if shifted && !remap {
+    // Aligned suffix growth is not an index shift: old indices stay put.
+    if shifted && !remap && !(grow && segments.iter().all(|&(_, offset)| offset == 0)) {
         return full("boxes inserted or removed");
     }
     if (shifted || previous.nodes.len() != nodes.len()) && base_len != previous.nodes.len() {
@@ -1220,6 +1225,10 @@ fn persistent_nodes_plan<'a>(
     let mut clean = vec![true; nodes.len()];
     for &(a, b) in &changed {
         clean[a as usize..(b as usize).min(nodes.len())].fill(false);
+    }
+    // Stream Plan A: newly appended boxes have no previous adjusted node.
+    if nodes.len() > previous.nodes.len() {
+        clean[previous.nodes.len()..].fill(false);
     }
     // New index -> previous index, from the splices' pieces.
     let moved_from = shifted.then(|| {
@@ -1486,6 +1495,46 @@ fn persistent_nodes_probe(artifact: &PaintArtifact, previous: &PaintArtifact, so
 fn next_artifact_serial() -> u64 {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `W3COS_STREAM_ARTIFACT_INCREMENTAL` (`=0|1|verify`, default `0`): on
+/// stream frames, allow append-reuse and persistent-node plans to keep an
+/// aligned prefix when the flat tree only grew a dirty suffix (Plan A).
+/// `=verify` also builds the equal-length-only path's neighbor checks more
+/// strictly via the existing append/persist verify hooks where present.
+pub(crate) fn stream_artifact_incremental_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = STREAM_ARTIFACT_INCREMENTAL_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("W3COS_STREAM_ARTIFACT_INCREMENTAL")
+            .ok()
+            .as_deref()
+        {
+            Some("1" | "true" | "yes") => 1,
+            Some("verify") => 2,
+            _ => 0,
+        }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static STREAM_ARTIFACT_INCREMENTAL_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// (append builds that considered the stream incremental base, of which grew).
+    static STREAM_ARTIFACT_INCREMENTAL_STATS: std::cell::Cell<(u64, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+#[allow(dead_code)]
+pub(crate) fn stream_artifact_incremental_stats() -> (u64, u64) {
+    STREAM_ARTIFACT_INCREMENTAL_STATS.with(std::cell::Cell::get)
 }
 
 pub(crate) fn paint_append_reuse_enabled() -> bool {
@@ -6336,6 +6385,10 @@ impl PaintArtifact {
         same: &[bool],
     ) -> usize {
         let len = self.nodes.len();
+        // Past the shared prefix on a growing tree: caller appends freshly.
+        if start >= previous.nodes.len() || start >= record.marks.len() {
+            return start;
+        }
         let mark = self.mark();
         let old = record.marks[start];
         if (
@@ -6357,6 +6410,8 @@ impl PaintArtifact {
         ) {
             return start;
         }
+        // Growing stream trees only share a prefix with `previous`.
+        let len = len.min(previous.nodes.len()).min(record.marks.len());
         let mut end = start;
         // Boxes in neither touched range kept their rects and inputs: jump
         // over such a gap at once when its outside parents are the same.
@@ -7045,13 +7100,15 @@ impl PaintArtifact {
         let len = self.nodes.len();
         let mut old = RECYCLED_ARTIFACT.with(|slot| slot.borrow_mut().take())?;
         let record = std::sync::Arc::try_unwrap(old.append_record.take()?).ok()?;
-        let chained = base.is_some_and(|(_, last)| {
+        let chained = base.is_some_and(|(previous, last)| {
+            let prev_len = previous.nodes.len();
             old.serial != 0
                 && last.base == old.serial
-                && old.node_properties.len() == len
-                && old.paint_order.spans.len() == len
-                && record.marks.len() == len
-                && record.memo.fixed_owner.len() == len
+                && old.node_properties.len() == prev_len
+                && old.paint_order.spans.len() == prev_len
+                && record.marks.len() == prev_len
+                && record.memo.fixed_owner.len() == prev_len
+                && (prev_len == len || (stream_artifact_incremental_mode() != 0 && len > prev_len))
         });
         old.node_properties.resize(len, PaintProperties::default());
         old.self_clip.resize(len, 0);
@@ -7183,13 +7240,35 @@ impl PaintArtifact {
         let len = self.nodes.len();
         let base = previous.and_then(|previous| {
             let record = previous.append_record.as_deref()?;
-            (previous.nodes.len() == len
-                && record.marks.len() == len
-                && previous.cull_band == self.cull_band
+            let prev_len = previous.nodes.len();
+            let cull_ok = previous.cull_band == self.cull_band
                 && previous.cull_scroller_y == self.cull_scroller_y
-                && previous.body_index == self.body_index
-                && previous.column_fragments.len() == self.column_fragments.len())
-            .then_some((previous, record))
+                && previous.body_index == self.body_index;
+            let equal_ok = prev_len == len
+                && record.marks.len() == len
+                && cull_ok
+                && previous.column_fragments.len() == self.column_fragments.len();
+            // Stream Plan A: tree only grew; keep the aligned prefix's append
+            // output and append the dirty suffix from scratch.
+            let grow_ok = stream_artifact_incremental_mode() != 0
+                && len > prev_len
+                && record.marks.len() == prev_len
+                && cull_ok
+                // Empty when no multicol (same rule as the equal-length base).
+                && previous.column_fragments.len() == self.column_fragments.len();
+            if grow_ok {
+                w3cos_dom::verify_hit!("W3COS_STREAM_ARTIFACT_INCREMENTAL");
+                STREAM_ARTIFACT_INCREMENTAL_STATS.with(|stats| {
+                    let (frames, grew) = stats.get();
+                    stats.set((frames + 1, grew + 1));
+                });
+            } else if equal_ok && stream_artifact_incremental_mode() != 0 {
+                STREAM_ARTIFACT_INCREMENTAL_STATS.with(|stats| {
+                    let (frames, grew) = stats.get();
+                    stats.set((frames + 1, grew));
+                });
+            }
+            (equal_ok || grow_ok).then_some((previous, record))
         });
         let verify = base.is_some() && paint_append_reuse_verify();
         // `W3COS_PAINT_ARTIFACT_INPLACE=verify`: the full build's output,
@@ -7276,7 +7355,14 @@ impl PaintArtifact {
         let mut keys_same = base.is_some() && paint_class_carry_mode() != 0;
         let mut index = 0;
         while index < len {
-            if splice && let Some((previous, record)) = base {
+            // Stream Plan A growth: past the shared prefix, append freshly.
+            let past_prefix = base.is_some_and(|(previous, record)| {
+                index >= previous.nodes.len() || index >= record.marks.len()
+            });
+            if !past_prefix
+                && splice
+                && let Some((previous, record)) = base
+            {
                 let end = self.copy_aligned_run(
                     index,
                     previous,
@@ -7300,7 +7386,10 @@ impl PaintArtifact {
                     continue;
                 }
             }
-            if cull_runs && let Some((previous, record)) = base {
+            if !past_prefix
+                && cull_runs
+                && let Some((previous, record)) = base
+            {
                 let end = self.copy_culled_run(
                     index,
                     previous,
@@ -7327,9 +7416,10 @@ impl PaintArtifact {
                 }
             }
             let mut mark = self.mark();
-            let reused = base.is_some_and(|(previous, record)| {
-                self.copy_append_output(index, previous, record, &mark, &same, &mut memo)
-            });
+            let reused = !past_prefix
+                && base.is_some_and(|(previous, record)| {
+                    self.copy_append_output(index, previous, record, &mark, &same, &mut memo)
+                });
             if reused {
                 mark.self_scroll = base.unwrap().1.marks[index].self_scroll;
                 same[index] = true;
@@ -7338,7 +7428,7 @@ impl PaintArtifact {
             } else {
                 mark.self_scroll = self.append_node_with_scroll(index, &mut memo) as u32;
                 appended += 1;
-                if let Some((previous, record)) = base {
+                if !past_prefix && let Some((previous, record)) = base {
                     keys_same =
                         keys_same && self.paint_order.key(index) == previous.paint_order.key(index);
                     unchanged[index] = self.inputs_match(index, previous)
@@ -7417,7 +7507,10 @@ impl PaintArtifact {
             self.serial = next_artifact_serial();
             return;
         }
-        if keys_same && let Some((previous, _)) = base {
+        if keys_same
+            && let Some((previous, _)) = base
+            && previous.nodes.len() == len
+        {
             self.carry_paint_classes(previous);
         }
         self.serial = next_artifact_serial();
@@ -10733,6 +10826,74 @@ mod tests {
             .expect("built against first");
         assert!(!unchanged[2] && unchanged[4] && unchanged[6]);
         APPEND_REUSE_OVERRIDE.with(|flag| flag.set(None));
+    }
+
+    /// Stream Plan A: when the flat tree only grows a suffix, append-reuse
+    /// keeps the aligned prefix instead of rebuilding every display item.
+    #[test]
+    fn stream_artifact_incremental_reuses_prefix_when_tree_grows() {
+        APPEND_REUSE_OVERRIDE.with(|flag| flag.set(Some(true)));
+        STREAM_ARTIFACT_INCREMENTAL_OVERRIDE.with(|flag| flag.set(Some(1)));
+        let block = || {
+            let mut style = Style::default();
+            style.display = Display::Block;
+            style
+        };
+        let node = |kind: ComponentKind, style: &Style, parent: Option<usize>| PaintNode {
+            kind,
+            style: style.clone().into(),
+            parent,
+            sticky_counter_signal: None,
+            source_run: None,
+        };
+        let text = |content: &str| ComponentKind::Text {
+            content: content.into(),
+        };
+        let plain = block();
+        let nodes_short = vec![
+            node(ComponentKind::Root, &plain, None),
+            node(text("a"), &plain, Some(0)),
+            node(text("b"), &plain, Some(0)),
+        ];
+        let nodes_long = vec![
+            node(ComponentKind::Root, &plain, None),
+            node(text("a"), &plain, Some(0)),
+            node(text("b"), &plain, Some(0)),
+            node(text("c"), &plain, Some(0)),
+        ];
+        let rect = |y: f32| LayoutRect {
+            x: 0.0,
+            y,
+            width: 100.0,
+            height: 20.0,
+        };
+        let layouts_short = vec![(rect(0.0), 0), (rect(0.0), 1), (rect(20.0), 2)];
+        let layouts_long = vec![
+            (rect(0.0), 0),
+            (rect(0.0), 1),
+            (rect(20.0), 2),
+            (rect(40.0), 3),
+        ];
+        let first = PaintArtifact::build_reusing(nodes_short, &layouts_short, 1, None, None, None);
+        let (frames_before, grew_before) = stream_artifact_incremental_stats();
+        let next = PaintArtifact::build_reusing(
+            nodes_long.clone(),
+            &layouts_long,
+            2,
+            None,
+            None,
+            Some(&first),
+        );
+        let fresh = PaintArtifact::build(nodes_long, &layouts_long, 2);
+        let (frames, grew) = stream_artifact_incremental_stats();
+        assert!(
+            next.append_output_eq(&fresh),
+            "grown rebuild must match full"
+        );
+        assert!(frames > frames_before, "incremental base considered");
+        assert!(grew > grew_before, "growth path taken");
+        APPEND_REUSE_OVERRIDE.with(|flag| flag.set(None));
+        STREAM_ARTIFACT_INCREMENTAL_OVERRIDE.with(|flag| flag.set(None));
     }
 
     /// `W3COS_PAINT_TOUCHED`: with the splice's ranges (the edited text and
