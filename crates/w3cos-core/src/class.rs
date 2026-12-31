@@ -645,6 +645,11 @@ pub fn define_property(obj: &Value, key: &str, descriptor: &Value) -> Value {
         crate::value::note_event_surface_key(key);
     }
     crate::intrinsics::bump_dom_shape();
+    // Object.defineProperty / Reflect.defineProperty install accessors and
+    // data overrides without going through [[Set]], delete, define_field, or
+    // setPrototypeOf. A warmed document.location / location.hash proof must
+    // drop here, including when the definition lands on a watched window.
+    crate::value::note_location_surface_write(obj);
     if let Some(object) = obj.as_object() {
         let proxy_define = {
             let object = object.borrow();

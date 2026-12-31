@@ -2303,6 +2303,7 @@ fn prove_location_fast() -> bool {
         return false;
     }
     watch_location_surface(&document);
+    watch_location_surface(&window_value());
     watch_location_surface(&location);
     if let Some(bits) = document.object_identity_bits() {
         DOCUMENT_IDENTITY.with(|cell| cell.set(bits));
@@ -29118,6 +29119,82 @@ mod tests {
     }
 
     #[test]
+    fn warmed_location_hash_reads_observe_define_property_overrides() {
+        setup();
+        crate::history::reset();
+        let document = document_value();
+        assert_eq!(
+            document
+                .get_property("location")
+                .get_property("hash")
+                .to_js_string(),
+            ""
+        );
+
+        let hash_reads = Rc::new(Cell::new(0));
+        let observed = Rc::clone(&hash_reads);
+        w3cos_core::object_value().call_method(
+            "defineProperty",
+            vec![
+                document.get_property("location"),
+                Value::string("hash"),
+                Value::object(HashMap::from([(
+                    "get".into(),
+                    func(move |_, _| {
+                        observed.set(observed.get() + 1);
+                        Value::string("#defined")
+                    }),
+                )])),
+            ],
+        );
+        assert_eq!(
+            document
+                .get_property("location")
+                .get_property("hash")
+                .to_js_string(),
+            "#defined"
+        );
+        assert_eq!(
+            hash_reads.get(),
+            1,
+            "Object.defineProperty on location.hash after a warmed read must stay observable"
+        );
+
+        let location_reads = Rc::new(Cell::new(0));
+        let observed = Rc::clone(&location_reads);
+        let replacement = location_value();
+        w3cos_core::class::define_property(
+            &document,
+            "location",
+            &Value::object(HashMap::from([(
+                "get".into(),
+                func(move |_, _| {
+                    observed.set(observed.get() + 1);
+                    replacement.clone()
+                }),
+            )])),
+        );
+        let _ = document.get_property("location");
+        assert_eq!(
+            location_reads.get(),
+            1,
+            "defineProperty on document.location after a warmed read must stay observable"
+        );
+
+        let element = create_in_body("div");
+        element.set_property("className", Value::string("active"));
+        assert_eq!(
+            element.call_method("matches", vec![Value::string(".active")]),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            location_reads.get(),
+            2,
+            "matches() must keep observing a defineProperty location override"
+        );
+    }
+
+    #[test]
     fn class_name_cache_observes_class_list_and_attribute_writes() {
         setup();
         let element = create_in_body("div");
@@ -29136,6 +29213,53 @@ mod tests {
         );
         assert_eq!(element.get_property("className").to_js_string(), "other");
         element.call_method("removeAttribute", vec![Value::string("class")]);
+        assert_eq!(element.get_property("className").to_js_string(), "");
+
+        element.set_property("className", Value::string("one two"));
+        assert_eq!(element.get_property("className").to_js_string(), "one two");
+        element.get_property("classList").call_method(
+            "replace",
+            vec![Value::string("one"), Value::string("three")],
+        );
+        assert_eq!(
+            element.get_property("className").to_js_string(),
+            "three two"
+        );
+        element
+            .get_property("classList")
+            .set_property("value", Value::string("listed"));
+        assert_eq!(element.get_property("className").to_js_string(), "listed");
+        element.call_method(
+            "setAttributeNS",
+            vec![
+                Value::Null,
+                Value::string("class"),
+                Value::string("namespaced"),
+            ],
+        );
+        assert_eq!(
+            element.get_property("className").to_js_string(),
+            "namespaced"
+        );
+        element
+            .call_method("getAttributeNode", vec![Value::string("class")])
+            .set_property("value", Value::string("from-attr"));
+        assert_eq!(
+            element.get_property("className").to_js_string(),
+            "from-attr"
+        );
+        element.call_method("toggleAttribute", vec![Value::string("class")]);
+        assert_eq!(element.get_property("className").to_js_string(), "");
+        let created = document_value().call_method("createAttribute", vec![Value::string("class")]);
+        created.set_property("value", Value::string("from-node"));
+        element.call_method("setAttributeNode", vec![created]);
+        assert_eq!(
+            element.get_property("className").to_js_string(),
+            "from-node"
+        );
+        element
+            .get_property("attributes")
+            .call_method("removeNamedItem", vec![Value::string("class")]);
         assert_eq!(element.get_property("className").to_js_string(), "");
     }
 
