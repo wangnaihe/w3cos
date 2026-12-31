@@ -17747,7 +17747,9 @@ fn decoded_image_rgba(src: &str) -> Option<(u32, u32, Vec<u8>)> {
     if src.is_empty() {
         return None;
     }
-    let image = crate::image_loader::get_or_load(src)?;
+    // Cache lookup only. `get_or_load` would pull HTTP, codecs, and SVG
+    // rasterization into the ordinary AOT jsdom link.
+    let image = crate::image_loader::peek_decoded(src)?;
     let needed = (image.width as usize)
         .saturating_mul(image.height as usize)
         .saturating_mul(4);
