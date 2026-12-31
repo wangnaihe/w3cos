@@ -1,11 +1,11 @@
 //! View Transitions API lifecycle with old/new snapshot compositing.
 //!
-//! `document.startViewTransition` captures layout-backed snapshots of an inline
-//! `view-transition-name` body child, then paints `::view-transition-old` /
+//! `document.startViewTransition` captures layout-backed snapshots of the first
+//! element child of `document.body`, then paints `::view-transition-old` /
 //! `::view-transition-new` overlay boxes from those snapshots. A missing layout
 //! box or paint fill keeps an explicit warning and does not invent frames.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -30,7 +30,7 @@ struct Snap {
 thread_local! {
     static CLASSES: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
     static ACTIVE: RefCell<Option<Value>> = const { RefCell::new(None) };
-    static VISUAL: RefCell<Option<(Snap, Snap)>> = const { RefCell::new(None) };
+    static VISUAL: Cell<Option<(Snap, Snap)>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -48,39 +48,27 @@ fn warn_unpaintable() {
 }
 
 fn clear_visual() {
-    VISUAL.with(|slot| {
-        slot.borrow_mut().take();
-    });
+    VISUAL.set(None);
 }
 
 #[cold]
 #[inline(never)]
 fn capture_one() -> Option<Snap> {
     let flush: fn() -> bool = crate::incremental_layout::flush;
-    let bounds: fn(u32) -> w3cos_dom::DOMRect = crate::dom::bounding_rect;
     let _ = flush();
-    let hit = crate::dom::with_document(|document| {
-        use w3cos_dom::node::NodeType;
-        document.child_ids(document.body().id).find_map(|id| {
-            if document.get_node(id).node_type != NodeType::Element {
-                return None;
-            }
-            let style = document.get_style(id);
-            let named = style
-                .inline_declarations
-                .iter()
-                .rev()
-                .any(|(property, value)| {
-                    property == "view-transition-name" && value != "none" && !value.is_empty()
-                });
-            named.then_some((id.as_u32(), style.inner.background))
-        })
-    })?;
-    let (node, color) = hit;
+    let child = crate::dom::children(crate::dom::body_id())
+        .into_iter()
+        .find(|&node| crate::dom::node_type(node) == 1)?;
+    let color = crate::dom::with_document(|document| {
+        document
+            .get_style(w3cos_dom::NodeId::from_u32(child))
+            .inner
+            .background
+    });
     if color.a == 0 {
         return None;
     }
-    let rect = bounds(node);
+    let rect = crate::dom::bounding_rect(child);
     if rect.is_empty() {
         return None;
     }
@@ -98,14 +86,11 @@ fn capture_one() -> Option<Snap> {
 #[cold]
 #[inline(never)]
 fn store_visual(pair: Option<(Snap, Snap)>) {
-    let Some(pair) = pair else {
-        clear_visual();
+    VISUAL.set(pair);
+    if pair.is_none() {
         warn_unpaintable();
         return;
-    };
-    VISUAL.with(|slot| {
-        *slot.borrow_mut() = Some(pair);
-    });
+    }
     crate::incremental_layout::invalidate();
 }
 
@@ -113,18 +98,11 @@ fn store_visual(pair: Option<(Snap, Snap)>) {
 #[cold]
 #[inline(never)]
 pub(crate) fn append_paint_nodes(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Option<LayoutRect>>) {
-    VISUAL.with(|slot| {
-        let visual = slot.borrow();
-        let Some((old, new)) = *visual else {
-            return;
-        };
-        if nodes.is_empty() {
-            warn_unpaintable();
-            return;
-        }
-        crate::highlight_web::push_overlay(nodes, rects, old.color, old.rect);
-        crate::highlight_web::push_overlay(nodes, rects, new.color, new.rect);
-    });
+    let Some((old, new)) = VISUAL.get() else {
+        return;
+    };
+    crate::highlight_web::push_overlay(nodes, rects, old.color, old.rect);
+    crate::highlight_web::push_overlay(nodes, rects, new.color, new.rect);
     if ACTIVE.with(|active| active.borrow().is_none()) {
         clear_visual();
     }
