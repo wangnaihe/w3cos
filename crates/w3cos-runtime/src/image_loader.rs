@@ -510,6 +510,18 @@ pub(crate) fn dimensions(src: &str) -> Option<(u32, u32)> {
     })
 }
 
+/// Return already-decoded pixels without fetching or decoding.
+///
+/// Canvas `drawImage` uses this so ordinary AOT does not pull the HTTP
+/// client, image codecs, or SVG renderer through jsdom. Pixel decode stays
+/// on the existing image-load and paint paths.
+pub(crate) fn peek_decoded(src: &str) -> Option<DecodedImage> {
+    if let Some(frame) = current_animation_frame(src) {
+        return Some(frame);
+    }
+    CACHE.with(|cache| cache.borrow().get(src).and_then(Option::clone))
+}
+
 /// Record a `data:image/svg+xml` document's intrinsic size without rasterizing
 /// it. Layout reads ratios only from this cache, and these URLs are never
 /// fetched, so a viewBox would otherwise stay unknown and the box would keep
@@ -993,6 +1005,18 @@ mod tests {
         install_rgba("w3cos-camera-preview:test", 0, 1, vec![1, 2, 3, 255]);
         assert!(get_or_load("w3cos-camera-preview:test").is_none());
         clear_cache();
+    }
+
+    #[test]
+    fn peek_decoded_returns_cached_pixels_without_loading() {
+        clear_cache();
+        assert!(peek_decoded("missing-draw-image.png").is_none());
+        install_rgba("peek-draw-image.png", 1, 1, vec![4, 5, 6, 255]);
+        let decoded = peek_decoded("peek-draw-image.png").expect("cached");
+        assert_eq!((decoded.width, decoded.height), (1, 1));
+        assert_eq!(&decoded.data[..], &[4, 5, 6, 255]);
+        clear_cache();
+        assert!(peek_decoded("peek-draw-image.png").is_none());
     }
 }
 

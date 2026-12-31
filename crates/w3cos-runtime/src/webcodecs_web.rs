@@ -269,6 +269,11 @@ fn video_frame_value(source: Value, init: Value) -> Value {
         ("rotation".into(), Value::Number(rotation as f64)),
         ("timestamp".into(), Value::Number(timestamp)),
         ("visibleRect".into(), visible),
+        ("__w3cos_closed".into(), Value::Bool(false)),
+        (
+            "__w3cos_rgba".into(),
+            w3cos_core::binary::array_buffer_value((*bytes).clone()),
+        ),
     ]));
     let allocation_bytes = Rc::clone(&bytes);
     let allocation_closed = Rc::clone(&closed);
@@ -367,8 +372,10 @@ fn video_frame_value(source: Value, init: Value) -> Value {
     );
     value.set_property(
         "close",
-        realm_codec_function(move |_, _| {
+        realm_codec_function(move |this, _| {
             closed.set(true);
+            this.set_property("__w3cos_closed", Value::Bool(true));
+            this.set_property("__w3cos_rgba", Value::Undefined);
             Value::Undefined
         }),
     );
@@ -384,6 +391,36 @@ fn video_frame_value(source: Value, init: Value) -> Value {
     );
     w3cos_core::class::set_prototype_of(&value, &class_for("VideoFrame").get_property("prototype"));
     value
+}
+
+/// RGBA pixels from a live `VideoFrame` CanvasImageSource.
+///
+/// Only the stored RGBA layout is painted. Closed frames, missing bytes, and
+/// other pixel formats return `None` so callers can warn instead of inventing
+/// pixels.
+pub(crate) fn rgba_from_video_frame(source: &Value) -> Option<(u32, u32, Vec<u8>)> {
+    if !w3cos_core::class::instance_of(source, &class_for("VideoFrame")) {
+        return None;
+    }
+    if source.get_property("__w3cos_closed").to_bool() {
+        return None;
+    }
+    if source.get_property("format").to_js_string() != "RGBA" {
+        return None;
+    }
+    let width = source.get_property("codedWidth").to_u32();
+    let height = source.get_property("codedHeight").to_u32();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let pixels = w3cos_core::binary::bytes_of(&source.get_property("__w3cos_rgba"))?;
+    let needed = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if pixels.len() < needed {
+        return None;
+    }
+    Some((width, height, pixels))
 }
 
 fn color_space_value(init: Value) -> Value {
@@ -928,8 +965,15 @@ mod tests {
             frame.call_method("allocationSize", vec![]).to_number(),
             16.0
         );
+        assert_eq!(
+            rgba_from_video_frame(&frame)
+                .map(|(width, height, pixels)| { (width, height, pixels[..4].to_vec()) }),
+            Some((2, 2, vec![0, 1, 2, 3]))
+        );
         let clone = frame.call_method("clone", vec![]);
         frame.call_method("close", vec![]);
+        assert!(rgba_from_video_frame(&frame).is_none());
+        assert!(rgba_from_video_frame(&clone).is_some());
         let destination =
             w3cos_core::binary::typed_array_value((0..16).map(|_| Value::Number(0.0)).collect());
         let layouts = Rc::new(RefCell::new(Value::Undefined));
