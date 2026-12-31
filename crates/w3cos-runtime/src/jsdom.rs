@@ -655,6 +655,14 @@ thread_local! {
     static BUILTIN_DOCUMENT_LOCATION_GETTER: RefCell<Option<Value>> = const { RefCell::new(None) };
     /// Builtin `location.hash` getter for the top-level Location facade.
     static BUILTIN_LOCATION_HASH_GETTER: RefCell<Option<Value>> = const { RefCell::new(None) };
+    /// Document, window, and Location identities whose writes drop the
+    /// unshadowed location/hash proof.
+    static LOCATION_SURFACE_WATCH: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+    static LOCATION_FAST_OK: Cell<bool> = const { Cell::new(false) };
+    static LOCATION_IDENTITY: Cell<u64> = const { Cell::new(0) };
+    /// Serialized `className` values, filled after a miss and dropped when
+    /// that node's class attribute or token list changes.
+    static CLASS_NAME_CACHE: RefCell<HashMap<u32, Value>> = RefCell::new(HashMap::new());
     static SELECTION_VALUE: RefCell<Option<Value>> = RefCell::new(None);
     static IDLE_DEADLINE_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
     static DOM_PARSER_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
@@ -1102,11 +1110,27 @@ fn known_expando(key: &str) -> Option<u8> {
 }
 
 fn is_default_document(value: &Value) -> bool {
-    document_value().as_object().is_some_and(|document| {
-        value
-            .as_object()
-            .is_some_and(|candidate| document.ptr_eq(&candidate))
-    })
+    is_document_value(value)
+}
+
+pub(crate) fn invalidate_class_name_cache(node: u32) {
+    CLASS_NAME_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if !cache.is_empty() {
+            cache.remove(&node);
+        }
+    });
+}
+
+fn class_name_value(node: u32) -> Value {
+    if let Some(cached) = CLASS_NAME_CACHE.with(|cache| cache.borrow().get(&node).cloned()) {
+        return cached;
+    }
+    let value = Value::string(&dom::class_name(node));
+    CLASS_NAME_CACHE.with(|cache| {
+        cache.borrow_mut().insert(node, value.clone());
+    });
+    value
 }
 
 fn element_prop_count() -> usize {
@@ -1447,7 +1471,7 @@ fn fast_imm_computed_get(node: u32, key: &str) -> Option<Value> {
         "parentNode" => parent_node_value(node),
         // SVG elements return an SVGAnimatedString object, not a string.
         "className" if is_svg_node(node) => return None,
-        "className" => Value::string(&dom::class_name(node)),
+        "className" => class_name_value(node),
         "childNodes" => child_nodes_value(node),
         "nodeType" => Value::Number(dom::node_type(node) as f64),
         _ => return None,
@@ -2225,47 +2249,115 @@ fn observable_location_hash(owner_document: &Value) -> Value {
     owner_document.get_property("location").get_property("hash")
 }
 
+fn watch_location_surface(value: &Value) {
+    if let Some(bits) = value.object_identity_bits() {
+        LOCATION_SURFACE_WATCH.with(|watch| {
+            watch.borrow_mut().insert(bits);
+        });
+    }
+}
+
+fn note_location_surface_write(object: &Value) {
+    let Some(bits) = object.object_identity_bits() else {
+        return;
+    };
+    if LOCATION_SURFACE_WATCH.with(|watch| watch.borrow().contains(&bits)) {
+        LOCATION_FAST_OK.with(|ok| ok.set(false));
+    }
+}
+
+fn getter_is_builtin(object: &Value, key: &str, builtin: &Value) -> bool {
+    let Some(object) = object.as_object() else {
+        return false;
+    };
+    let object = object.borrow();
+    if object.has_get_trap()
+        || object
+            .own_data(key)
+            .is_some_and(|data| !data.is_undefined())
+    {
+        return false;
+    }
+    object
+        .own_getter(key)
+        .is_some_and(|getter| getter.strict_eq(builtin))
+}
+
+fn prove_location_fast() -> bool {
+    let document = document_value();
+    let location = location_value();
+    let Some(builtin_location_getter) =
+        BUILTIN_DOCUMENT_LOCATION_GETTER.with(|slot| slot.borrow().clone())
+    else {
+        return false;
+    };
+    let Some(builtin_hash_getter) = BUILTIN_LOCATION_HASH_GETTER.with(|slot| slot.borrow().clone())
+    else {
+        return false;
+    };
+    if !getter_is_builtin(&document, "location", &builtin_location_getter)
+        || !getter_is_builtin(&location, "hash", &builtin_hash_getter)
+    {
+        LOCATION_FAST_OK.with(|ok| ok.set(false));
+        return false;
+    }
+    watch_location_surface(&document);
+    watch_location_surface(&window_value());
+    watch_location_surface(&location);
+    if let Some(bits) = document.object_identity_bits() {
+        DOCUMENT_IDENTITY.with(|cell| cell.set(bits));
+    }
+    if let Some(bits) = location.object_identity_bits() {
+        LOCATION_IDENTITY.with(|cell| cell.set(bits));
+    }
+    LOCATION_FAST_OK.with(|ok| ok.set(true));
+    true
+}
+
+fn location_fast_ready() -> bool {
+    LOCATION_FAST_OK.with(Cell::get) || prove_location_fast()
+}
+
+fn try_fast_location_get(object: &Value, key: &str) -> Option<Value> {
+    let bits = object.object_identity_bits()?;
+    match key {
+        "location" => {
+            let document_bits = DOCUMENT_IDENTITY.with(Cell::get);
+            if document_bits == 0 || bits != document_bits {
+                if !is_document_value(object) {
+                    return None;
+                }
+            }
+            if !location_fast_ready() {
+                return None;
+            }
+            Some(location_value())
+        }
+        "hash" => {
+            let location_bits = LOCATION_IDENTITY.with(Cell::get);
+            if location_bits == 0 || bits != location_bits {
+                let current = LOCATION_VALUE.with(|slot| slot.borrow().clone())?;
+                if current.object_identity_bits() != Some(bits) {
+                    return None;
+                }
+            }
+            if !location_fast_ready() {
+                return None;
+            }
+            Some(crate::history::hash_js_value())
+        }
+        _ => None,
+    }
+}
+
 fn fast_default_location_hash(owner_document: &Value) -> Option<Value> {
     if !is_default_document(owner_document) {
         return None;
     }
-    let document = owner_document.as_object()?;
-    let location_getter = {
-        let document = document.borrow();
-        if document.has_get_trap()
-            || document
-                .own_data("location")
-                .is_some_and(|data| !data.is_undefined())
-        {
-            return None;
-        }
-        document.own_getter("location")?
-    };
-    let builtin_location_getter =
-        BUILTIN_DOCUMENT_LOCATION_GETTER.with(|slot| slot.borrow().clone())?;
-    if !location_getter.strict_eq(&builtin_location_getter) {
+    if !location_fast_ready() {
         return None;
     }
-    // Materialize the facade the same way the builtin getter would. The
-    // identity checks above already proved this read is unshadowed.
-    let location = location_value();
-    let location_object = location.as_object()?;
-    let hash_getter = {
-        let location_object = location_object.borrow();
-        if location_object.has_get_trap()
-            || location_object
-                .own_data("hash")
-                .is_some_and(|data| !data.is_undefined())
-        {
-            return None;
-        }
-        location_object.own_getter("hash")?
-    };
-    let builtin_hash_getter = BUILTIN_LOCATION_HASH_GETTER.with(|slot| slot.borrow().clone())?;
-    if !hash_getter.strict_eq(&builtin_hash_getter) {
-        return None;
-    }
-    Some(Value::string(&crate::history::get_hash()))
+    Some(crate::history::hash_js_value())
 }
 
 fn matches_on_selector_hash(node: u32, args: &[Value], sel: &str, hash: &str) -> Value {
@@ -2394,6 +2486,8 @@ fn ensure_dom_fast() {
     let _ = w3cos_core::install_fast_dom_dispatch(try_fast_dom_dispatch);
     let _ = w3cos_core::install_fast_dom_listener(try_fast_dom_listener);
     let _ = w3cos_core::install_fast_dom_method(try_fast_dom_method);
+    let _ = w3cos_core::install_fast_location_get(try_fast_location_get);
+    let _ = w3cos_core::install_location_surface_write(note_location_surface_write);
     w3cos_core::intrinsics::install_dom_fast(w3cos_core::intrinsics::DomFast {
         create_element: fast_create_element,
         create_text: fast_create_text,
@@ -4708,6 +4802,7 @@ fn purge_detached_node_js(node: u32) {
             .retain(|listener| listener.node != node)
     });
     NATIVELY_REGISTERED.with(|registered| registered.borrow_mut().retain(|(id, _)| *id != node));
+    invalidate_class_name_cache(node);
 }
 
 pub(crate) fn create_namespaced_element(namespace: &str, tag: &str) -> u32 {
@@ -11804,7 +11899,14 @@ fn element_computed_get(node: u32, key: &str) -> Value {
         "name" if dom::tag_name(node) == "slot" => {
             Value::string(&dom::get_attribute(node, "name").unwrap_or_default())
         }
-        "className" => Value::string(&dom::class_name(node)),
+        "className" if is_svg_node(node) => {
+            let class_name = dom::class_name(node);
+            Value::object(HashMap::from([
+                ("baseVal".to_string(), Value::string(&class_name)),
+                ("animVal".to_string(), Value::string(&class_name)),
+            ]))
+        }
+        "className" => class_name_value(node),
         "classList" => class_list_value(node),
         "attributes" => attributes_value(node),
         "dataset" => dataset_value(node),
@@ -24631,6 +24733,10 @@ pub fn reset_bridge() {
     BUILTIN_LOCATION_HASH_GETTER.with(|slot| {
         slot.borrow_mut().take();
     });
+    LOCATION_SURFACE_WATCH.with(|watch| watch.borrow_mut().clear());
+    LOCATION_FAST_OK.with(|ok| ok.set(false));
+    LOCATION_IDENTITY.with(|cell| cell.set(0));
+    CLASS_NAME_CACHE.with(|cache| cache.borrow_mut().clear());
     SELECTION_VALUE.with(|value| {
         value.borrow_mut().take();
     });
@@ -29123,6 +29229,209 @@ mod tests {
             1,
             "replacing the builtin location getter after a warmed matches() must stay observable"
         );
+    }
+
+    #[test]
+    fn warmed_location_hash_reads_observe_later_surface_overrides() {
+        setup();
+        crate::history::reset();
+        let document = document_value();
+        assert_eq!(
+            document
+                .get_property("location")
+                .get_property("hash")
+                .to_js_string(),
+            ""
+        );
+        document
+            .get_property("location")
+            .set_property("hash", Value::string("#next"));
+        assert_eq!(
+            document
+                .get_property("location")
+                .get_property("hash")
+                .to_js_string(),
+            "#next"
+        );
+
+        let hash_reads = Rc::new(Cell::new(0));
+        let observed = Rc::clone(&hash_reads);
+        document.get_property("location").set_property(
+            "__w3cos_getter_hash",
+            func(move |_, _| {
+                observed.set(observed.get() + 1);
+                Value::string("#override")
+            }),
+        );
+        assert_eq!(
+            document
+                .get_property("location")
+                .get_property("hash")
+                .to_js_string(),
+            "#override"
+        );
+        assert_eq!(hash_reads.get(), 1);
+
+        let location_reads = Rc::new(Cell::new(0));
+        let observed = Rc::clone(&location_reads);
+        document.set_property(
+            "__w3cos_getter_location",
+            func(move |_, _| {
+                observed.set(observed.get() + 1);
+                location_value()
+            }),
+        );
+        let _ = document.get_property("location");
+        assert_eq!(
+            location_reads.get(),
+            1,
+            "replacing the builtin location getter after a warmed read must stay observable"
+        );
+    }
+
+    #[test]
+    fn warmed_location_hash_reads_observe_define_property_overrides() {
+        setup();
+        crate::history::reset();
+        let document = document_value();
+        assert_eq!(
+            document
+                .get_property("location")
+                .get_property("hash")
+                .to_js_string(),
+            ""
+        );
+
+        let hash_reads = Rc::new(Cell::new(0));
+        let observed = Rc::clone(&hash_reads);
+        w3cos_core::object_value().call_method(
+            "defineProperty",
+            vec![
+                document.get_property("location"),
+                Value::string("hash"),
+                Value::object(HashMap::from([(
+                    "get".into(),
+                    func(move |_, _| {
+                        observed.set(observed.get() + 1);
+                        Value::string("#defined")
+                    }),
+                )])),
+            ],
+        );
+        assert_eq!(
+            document
+                .get_property("location")
+                .get_property("hash")
+                .to_js_string(),
+            "#defined"
+        );
+        assert_eq!(
+            hash_reads.get(),
+            1,
+            "Object.defineProperty on location.hash after a warmed read must stay observable"
+        );
+
+        let location_reads = Rc::new(Cell::new(0));
+        let observed = Rc::clone(&location_reads);
+        let replacement = location_value();
+        w3cos_core::class::define_property(
+            &document,
+            "location",
+            &Value::object(HashMap::from([(
+                "get".into(),
+                func(move |_, _| {
+                    observed.set(observed.get() + 1);
+                    replacement.clone()
+                }),
+            )])),
+        );
+        let _ = document.get_property("location");
+        assert_eq!(
+            location_reads.get(),
+            1,
+            "defineProperty on document.location after a warmed read must stay observable"
+        );
+
+        let element = create_in_body("div");
+        element.set_property("className", Value::string("active"));
+        assert_eq!(
+            element.call_method("matches", vec![Value::string(".active")]),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            location_reads.get(),
+            2,
+            "matches() must keep observing a defineProperty location override"
+        );
+    }
+
+    #[test]
+    fn class_name_cache_observes_class_list_and_attribute_writes() {
+        setup();
+        let element = create_in_body("div");
+        element.set_property("className", Value::string("bench active"));
+        assert_eq!(
+            element.get_property("className").to_js_string(),
+            "bench active"
+        );
+        element
+            .get_property("classList")
+            .call_method("remove", vec![Value::string("active")]);
+        assert_eq!(element.get_property("className").to_js_string(), "bench");
+        element.call_method(
+            "setAttribute",
+            vec![Value::string("class"), Value::string("other")],
+        );
+        assert_eq!(element.get_property("className").to_js_string(), "other");
+        element.call_method("removeAttribute", vec![Value::string("class")]);
+        assert_eq!(element.get_property("className").to_js_string(), "");
+
+        element.set_property("className", Value::string("one two"));
+        assert_eq!(element.get_property("className").to_js_string(), "one two");
+        element.get_property("classList").call_method(
+            "replace",
+            vec![Value::string("one"), Value::string("three")],
+        );
+        assert_eq!(
+            element.get_property("className").to_js_string(),
+            "three two"
+        );
+        element
+            .get_property("classList")
+            .set_property("value", Value::string("listed"));
+        assert_eq!(element.get_property("className").to_js_string(), "listed");
+        element.call_method(
+            "setAttributeNS",
+            vec![
+                Value::Null,
+                Value::string("class"),
+                Value::string("namespaced"),
+            ],
+        );
+        assert_eq!(
+            element.get_property("className").to_js_string(),
+            "namespaced"
+        );
+        element
+            .call_method("getAttributeNode", vec![Value::string("class")])
+            .set_property("value", Value::string("from-attr"));
+        assert_eq!(
+            element.get_property("className").to_js_string(),
+            "from-attr"
+        );
+        element.call_method("toggleAttribute", vec![Value::string("class")]);
+        assert_eq!(element.get_property("className").to_js_string(), "");
+        let created = document_value().call_method("createAttribute", vec![Value::string("class")]);
+        created.set_property("value", Value::string("from-node"));
+        element.call_method("setAttributeNode", vec![created]);
+        assert_eq!(
+            element.get_property("className").to_js_string(),
+            "from-node"
+        );
+        element
+            .get_property("attributes")
+            .call_method("removeNamedItem", vec![Value::string("class")]);
+        assert_eq!(element.get_property("className").to_js_string(), "");
     }
 
     #[test]

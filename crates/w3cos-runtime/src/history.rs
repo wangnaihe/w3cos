@@ -23,11 +23,31 @@ impl HistoryStore {
     fn sync_location(&mut self) {
         let url = self.history.current_url().to_string();
         self.location.set_href(&url);
+        invalidate_hash_value();
     }
 }
 
 thread_local! {
     static STORE: RefCell<HistoryStore> = RefCell::new(HistoryStore::new());
+    static HASH_VALUE: RefCell<Option<w3cos_core::Value>> = const { RefCell::new(None) };
+}
+
+fn invalidate_hash_value() {
+    HASH_VALUE.with(|slot| {
+        slot.borrow_mut().take();
+    });
+}
+
+/// Interned `location.hash` for the current history entry.
+pub fn hash_js_value() -> w3cos_core::Value {
+    HASH_VALUE.with(|slot| {
+        if let Some(value) = slot.borrow().clone() {
+            return value;
+        }
+        let value = w3cos_core::Value::string(&get_hash());
+        *slot.borrow_mut() = Some(value.clone());
+        value
+    })
 }
 
 fn mark_dirty() {
@@ -296,6 +316,7 @@ pub fn reset() {
     STORE.with(|s| {
         *s.borrow_mut() = HistoryStore::new();
     });
+    invalidate_hash_value();
 }
 
 #[cfg(test)]

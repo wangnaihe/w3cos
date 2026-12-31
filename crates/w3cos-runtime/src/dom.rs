@@ -277,6 +277,9 @@ pub fn set_attribute(node: u32, name: &str, value: &str) {
             el.set_attribute(doc, name, value);
         });
         mark_dom_dirty();
+        if name.eq_ignore_ascii_case("class") {
+            crate::jsdom::invalidate_class_name_cache(node);
+        }
         #[cfg(feature = "dynamic-js")]
         if let Some(old) = previous
             && old.as_deref() != Some(value)
@@ -291,6 +294,9 @@ pub fn set_attribute(node: u32, name: &str, value: &str) {
         el.set_attribute(doc, name, value);
     });
     mark_dom_dirty();
+    if name.eq_ignore_ascii_case("class") {
+        crate::jsdom::invalidate_class_name_cache(node);
+    }
     crate::observers_web::notify_attribute(node, name, old_value.as_deref());
     if old_value.as_deref() != Some(value) {
         #[cfg(feature = "dynamic-js")]
@@ -338,6 +344,9 @@ pub(crate) fn set_attribute_ns_parts(
         el.set_attribute_ns(doc, namespace, qualified_name, prefix, local_name, value);
     });
     mark_dom_dirty();
+    if local_name.eq_ignore_ascii_case("class") {
+        crate::jsdom::invalidate_class_name_cache(node);
+    }
     crate::observers_web::notify_attribute_ns(node, local_name, namespace, old_value.as_deref());
     if old_value.as_deref() != Some(value) {
         #[cfg(feature = "dynamic-js")]
@@ -607,6 +616,7 @@ pub fn class_list_add(node: u32, class: &str) {
         el.class_list_add(doc, class);
     });
     mark_dom_dirty();
+    crate::jsdom::invalidate_class_name_cache(node);
     if get_attribute(node, "class") != old_value {
         crate::observers_web::notify_attribute(node, "class", old_value.as_deref());
     }
@@ -619,6 +629,7 @@ pub fn class_list_remove(node: u32, class: &str) {
         el.class_list_remove(doc, class);
     });
     mark_dom_dirty();
+    crate::jsdom::invalidate_class_name_cache(node);
     if get_attribute(node, "class") != old_value {
         crate::observers_web::notify_attribute(node, "class", old_value.as_deref());
     }
@@ -631,6 +642,7 @@ pub fn class_list_toggle(node: u32, class: &str) -> bool {
         el.class_list_toggle(doc, class)
     });
     mark_dom_dirty();
+    crate::jsdom::invalidate_class_name_cache(node);
     if get_attribute(node, "class") != old_value {
         crate::observers_web::notify_attribute(node, "class", old_value.as_deref());
     }
@@ -916,6 +928,9 @@ pub fn remove_attribute(node: u32, name: &str) {
         crate::jsdom::clear_inline_style(node);
     }
     mark_dom_dirty();
+    if name.eq_ignore_ascii_case("class") {
+        crate::jsdom::invalidate_class_name_cache(node);
+    }
     if old_value.is_some() {
         crate::observers_web::notify_attribute(node, name, old_value.as_deref());
         #[cfg(feature = "dynamic-js")]
@@ -950,6 +965,9 @@ pub fn remove_attribute_ns(node: u32, namespace: Option<&str>, local_name: &str)
     }
     if removed {
         mark_dom_dirty();
+        if local_name.eq_ignore_ascii_case("class") {
+            crate::jsdom::invalidate_class_name_cache(node);
+        }
         crate::observers_web::notify_attribute_ns(node, local_name, namespace, previous.as_deref());
     }
 }
@@ -979,6 +997,7 @@ pub fn set_class_name(node: u32, name: &str) {
         el.set_class_name(doc, name);
     });
     mark_dom_dirty();
+    crate::jsdom::invalidate_class_name_cache(node);
 }
 
 pub fn class_list_contains(node: u32, class: &str) -> bool {

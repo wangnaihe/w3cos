@@ -2641,6 +2641,13 @@ static EVENT_SURFACE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// `None` asks for `length`. `Some(index)` is a canonical numeric index.
 static FAST_COLLECTION_GET: OnceLock<fn(&Value, Option<usize>) -> Option<Value>> = OnceLock::new();
 
+/// Runtime hook for unshadowed `document.location` / `location.hash`.
+///
+/// `None` keeps ordinary getter dispatch, so authored overrides still run.
+static FAST_LOCATION_GET: OnceLock<fn(&Value, &str) -> Option<Value>> = OnceLock::new();
+
+static LOCATION_SURFACE_WRITE: OnceLock<fn(&Value)> = OnceLock::new();
+
 /// Runtime hook for `node.dispatchEvent(event)` on a DOM immediate.
 ///
 /// `None` keeps the ordinary property lookup, so an own override still runs.
@@ -2708,6 +2715,31 @@ pub fn clear_event_surface_dirty() {
 /// The first registration wins.
 pub fn install_fast_collection_get(hook: fn(&Value, Option<usize>) -> Option<Value>) {
     let _ = FAST_COLLECTION_GET.set(hook);
+}
+
+/// Runtime hook for the live Location facade.
+///
+/// The first registration wins. Returning `None` keeps ordinary lookup.
+pub fn install_fast_location_get(hook: fn(&Value, &str) -> Option<Value>) {
+    let _ = FAST_LOCATION_GET.set(hook);
+}
+
+/// Notified when a watched document, window, or Location object is written.
+pub fn install_location_surface_write(hook: fn(&Value)) {
+    let _ = LOCATION_SURFACE_WRITE.set(hook);
+}
+
+pub fn note_location_surface_write(object: &Value) {
+    if let Some(hook) = LOCATION_SURFACE_WRITE.get() {
+        hook(object);
+    }
+}
+
+fn fast_location_get(object: &Value, key: &str) -> Option<Value> {
+    if key != "location" && key != "hash" {
+        return None;
+    }
+    FAST_LOCATION_GET.get()?(object, key)
 }
 
 static LENGTH_WRITE: OnceLock<fn(&Value)> = OnceLock::new();
@@ -3896,6 +3928,13 @@ impl Value {
         if let Some(value) = fast_known_collection_key(self, key) {
             return value;
         }
+        // DOM immediates never host the Location facade. Keep their hot
+        // `parentNode` / `childNodes` reads off the location-key probe.
+        if self.live_dom_node().is_none()
+            && let Some(value) = fast_location_get(self, key)
+        {
+            return value;
+        }
         self.get_property_with_receiver(key, self)
     }
 
@@ -4047,6 +4086,7 @@ impl Value {
             crate::intrinsics::bump_dom_shape();
         }
         crate::intrinsics::note_watched_prototype_write(self);
+        note_location_surface_write(self);
         if let Some(o) = self.as_object() {
             // Only canonical array indices can hit the indexed-set guard; test
             // the cheap shape before probing the object.
@@ -4164,6 +4204,7 @@ impl Value {
             crate::intrinsics::bump_dom_shape();
         }
         crate::intrinsics::note_watched_prototype_write(self);
+        note_location_surface_write(self);
         let deleted = match self {
             _ if self.as_object().is_some() => {
                 self.as_object().expect("object").borrow_mut().delete(key)
