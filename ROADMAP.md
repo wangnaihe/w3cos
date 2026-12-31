@@ -309,11 +309,14 @@ suite is red.
   mix AudioParam inputs with the intrinsic value, and process biquad/IIR,
   delay (including one-quantum feedback cycles), convolver, compressor,
   wave shaper, analyser time/frequency data, and channel splitter/merger.
-  `PannerNode`, script processor, media-element source and media-stream
-  destination still render silence. AudioWorklet processor execution still
-  rejects.
-- [ ] Render `PannerNode` (3D) and remaining media-element / media-stream
-  destination / script-processor nodes.
+- [x] Render `PannerNode` (equal-power azimuth, inverse/linear/exponential
+  distance and cone gain; `HRTF` uses the same gains, not measured IRs),
+  `ScriptProcessorNode` (`audioprocess` callbacks, including offline
+  two-pass capture then playback), `MediaElementAudioSourceNode` (decoded
+  element PCM from `srcObject`, a cached `AudioBuffer`, or blob: decode;
+  an element without audio stays silent with a warning), and
+  `MediaStreamAudioDestinationNode` (rendered PCM on a real audio track).
+- [ ] Execute AudioWorklet processors in an isolated real-time realm.
 - [x] `BaseAudioContext.decodeAudioData` decodes WAV/PCM, MP3, OGG/Vorbis and
   FLAC through `symphonia` into a real `AudioBuffer` (Promise plus optional
   legacy callbacks). Corrupt or unsupported bytes reject `EncodingError`.
