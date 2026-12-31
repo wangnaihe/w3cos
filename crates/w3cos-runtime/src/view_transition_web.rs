@@ -47,23 +47,15 @@ fn warn_unpaintable() {
     eprintln!("[w3cos] warning: {UNPAINTABLE}");
 }
 
-fn ident_name(value: &str) -> bool {
-    let value = value.trim();
-    !value.is_empty()
-        && !value.eq_ignore_ascii_case("none")
-        && !value.eq_ignore_ascii_case("auto")
-        && !value.eq_ignore_ascii_case("unset")
-        && !value.eq_ignore_ascii_case("initial")
-        && !value.eq_ignore_ascii_case("inherit")
-        && !value.eq_ignore_ascii_case("revert")
-}
-
 fn authored_name(node: u32) -> Option<String> {
     crate::dom::with_document(|document| {
-        w3cos_dom::stylesheet::authored_view_transition_name(
-            document,
-            w3cos_dom::NodeId::from_u32(node),
-        )
+        document
+            .get_style(w3cos_dom::NodeId::from_u32(node))
+            .inline_declarations
+            .iter()
+            .rev()
+            .find(|(property, _)| property.eq_ignore_ascii_case("view-transition-name"))
+            .map(|(_, value)| value.clone())
     })
 }
 
@@ -90,7 +82,8 @@ fn snap_of(node: u32) -> Option<Snap> {
 
 #[cold]
 #[inline(never)]
-fn capture_snapshots(force_layout: bool) -> Vec<Snap> {
+fn capture_snapshots() -> Vec<Snap> {
+    let _ = crate::incremental_layout::flush();
     let body = crate::dom::body_id();
     let root = crate::dom::parent_node(body).unwrap_or(body);
     let mut named = Vec::new();
@@ -98,10 +91,12 @@ fn capture_snapshots(force_layout: bool) -> Vec<Snap> {
     fn walk(node: u32, named: &mut Vec<u32>, saw_root: &mut bool) {
         if crate::dom::node_type(node) == 1
             && let Some(raw) = authored_name(node)
-            && ident_name(&raw)
         {
-            *saw_root |= raw.trim().eq_ignore_ascii_case("root");
-            named.push(node);
+            let raw = raw.trim();
+            if !raw.is_empty() && !raw.eq_ignore_ascii_case("none") {
+                *saw_root |= raw.eq_ignore_ascii_case("root");
+                named.push(node);
+            }
         }
         for child in crate::dom::children(node) {
             walk(child, named, saw_root);
@@ -112,13 +107,6 @@ fn capture_snapshots(force_layout: bool) -> Vec<Snap> {
         && !authored_name(root).is_some_and(|value| value.trim().eq_ignore_ascii_case("none"))
     {
         named.insert(0, root);
-    }
-    if force_layout
-        || named
-            .iter()
-            .any(|node| crate::dom::bounding_rect(*node).is_empty())
-    {
-        let _ = crate::incremental_layout::flush();
     }
     let mut snaps = Vec::new();
     for node in named {
@@ -164,7 +152,14 @@ pub(crate) fn append_paint_nodes(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Opt
             return;
         }
         for snap in visual.0.iter().chain(visual.1.iter()) {
-            crate::highlight_web::push_overlay(nodes, rects, snap.color, snap.rect);
+            nodes.push(PaintNode {
+                kind: ComponentKind::Box,
+                style: crate::paint_artifact::paint_only_overlay_style(snap.color).into(),
+                parent: Some(0),
+                sticky_counter_signal: None,
+                source_run: None,
+            });
+            rects.push(Some(snap.rect));
         }
     });
     if ACTIVE.with(|active| active.borrow().is_none()) {
@@ -433,7 +428,7 @@ fn type_set(initial: Vec<String>) -> Value {
 }
 
 fn start(args: Vec<Value>) -> Value {
-    let old = capture_snapshots(false);
+    let old = capture_snapshots();
     let options = args.first().cloned().unwrap_or(Value::Undefined);
     let update = if options.is_function() {
         options.clone()
@@ -512,7 +507,7 @@ fn start(args: Vec<Value>) -> Value {
         };
         match result {
             Ok(value) => {
-                store_visual(old.clone(), capture_snapshots(true));
+                store_visual(old.clone(), capture_snapshots());
                 ready_resolve.call(Value::Undefined, vec![Value::Undefined]);
                 updated_resolve.call(Value::Undefined, vec![value]);
             }

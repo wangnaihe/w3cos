@@ -1421,26 +1421,6 @@ pub(crate) fn matching_cascade_declarations_for_node(
     cascade_declarations_for_rules(&matching_rule_indices_for_node(document, node))
 }
 
-/// Last authored `view-transition-name` for `node`, including `none`.
-#[inline(never)]
-pub fn authored_view_transition_name(document: &Document, node: NodeId) -> Option<String> {
-    let mut raw = None;
-    for declaration in matching_cascade_declarations_for_node(document, node) {
-        if declaration
-            .property
-            .eq_ignore_ascii_case("view-transition-name")
-        {
-            raw = Some(declaration.value);
-        }
-    }
-    for (property, value) in &document.get_style(node).inline_declarations {
-        if property.eq_ignore_ascii_case("view-transition-name") {
-            raw = Some(value.clone());
-        }
-    }
-    raw
-}
-
 /// Indices of the principal-box rules matching `node`, in (specificity,
 /// order) order. Blink's ElementRuleCollector produces the same list of
 /// matched rules; the MatchedPropertiesCache is keyed by it, so a cache hit

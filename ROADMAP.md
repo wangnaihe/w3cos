@@ -1168,7 +1168,8 @@ APIs. Work is ordered by common npm usage, not by number of Rust modules.
   active transition, transition/type-set identities, page reveal/swap events,
   update/ready/finished promises, `waitUntil()` and `skipTransition()`).
 - [x] Capture old/new View Transition snapshots from layout geometry and
-  paint fills, and composite `::view-transition-old` / `::view-transition-new`
+  paint fills of the document root and inline `view-transition-name`
+  participants, and composite `::view-transition-old` / `::view-transition-new`
   overlay boxes. A missing layout box or paint fill keeps an explicit warning
   and does not invent frames.
 - [x] Replace empty Error-family globals with browser-shaped `Error`,
