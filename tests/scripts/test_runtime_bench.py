@@ -237,15 +237,17 @@ class RuntimeBenchTests(unittest.TestCase):
         )
 
     def test_runner_baseline_matches_green_main_and_rejects_drift(self):
-        # ubuntu-latest main 3b46fd78, run 42737048870 job 129568708507.
-        # Same four values as the W3COS_LAYOUT_NG=0 lane on that run.
+        # ubuntu-latest runner baseline. Layout values are from main 3b46fd78,
+        # run 42737048870 job 129568708507. Pixel values are from the CPU
+        # canvas-background fix on PR #765 head b3f73280, run 53094178611
+        # job 164412334691. Same four values as the W3COS_LAYOUT_NG=0 lane.
         self.assertEqual(
             gate.RUNNER_LEGACY_BASELINE_CHECKSUMS,
             (
                 (("style_layout", "layout_checksum"), 18321946508132),
                 (("startup", "child", "layout_checksum"), 31632136300),
-                (("startup", "child", "checksum"), 153009029),
-                (("paint_scroll", "checksum"), 1818266327),
+                (("startup", "child", "checksum"), 398514753),
+                (("paint_scroll", "checksum"), 3637539297),
             ),
         )
         self.assertNotEqual(
@@ -259,9 +261,9 @@ class RuntimeBenchTests(unittest.TestCase):
         report["style_layout"]["layout_checksum"] = 18321946508132
         report["startup"] = {
             "wall_us": 10,
-            "child": {"layout_checksum": 31632136300, "checksum": 153009029},
+            "child": {"layout_checksum": 31632136300, "checksum": 398514753},
         }
-        report["paint_scroll"]["checksum"] = 1818266327
+        report["paint_scroll"]["checksum"] = 3637539297
         report["paint_scroll"]["checksum_frames"] = 3
         gate.validate_report(report)
         gate.expect_runner_legacy_baseline(report)
@@ -278,8 +280,8 @@ class RuntimeBenchTests(unittest.TestCase):
         for path, replacement in (
             (("style_layout", "layout_checksum"), 18321946508133),
             (("startup", "child", "layout_checksum"), 31632136301),
-            (("startup", "child", "checksum"), 153009030),
-            (("paint_scroll", "checksum"), 1818266328),
+            (("startup", "child", "checksum"), 398514754),
+            (("paint_scroll", "checksum"), 3637539298),
         ):
             drifted = json.loads(json.dumps(report))
             cursor = drifted
