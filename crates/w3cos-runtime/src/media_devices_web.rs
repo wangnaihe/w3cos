@@ -3718,6 +3718,8 @@ mod tests {
         crate::jsdom::reset_bridge();
         reset();
         crate::capability_gate::reset();
+        crate::audio_input::reset_tracks();
+        crate::audio_input::reset_overrides();
         let mic = fixture_mic("media-test:audio-el", "Element Microphone", true);
         crate::audio_input::set_microphone_override(Some(vec![mic.clone()]));
         crate::audio_input::push_microphone_samples(&mic.device_key, &[0.25, -0.5, 0.125, -0.125]);
@@ -3761,6 +3763,8 @@ mod tests {
             .call_method("getAudioTracks", vec![])
             .get_property("0")
             .call_method("stop", vec![]);
+        crate::audio_input::reset_tracks();
+        crate::audio_input::reset_overrides();
         crate::capability_gate::reset();
         reset();
     }
@@ -3770,6 +3774,8 @@ mod tests {
         crate::dom::reset_document();
         crate::jsdom::reset_bridge();
         reset();
+        crate::audio_input::reset_tracks();
+        crate::audio_input::reset_overrides();
         let context = w3cos_core::class::construct(
             &crate::audio_web::class_for("OfflineAudioContext"),
             vec![Value::Number(1.0), Value::Number(4.0), Value::Number(8.0)],
@@ -3845,6 +3851,8 @@ mod tests {
             play_error.get_property("name").to_js_string(),
             "NotSupportedError"
         );
+        crate::audio_input::reset_tracks();
+        crate::audio_input::reset_overrides();
         crate::capability_gate::reset();
         reset();
     }
