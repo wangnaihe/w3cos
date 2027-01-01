@@ -1105,6 +1105,7 @@ fn known_expando(key: &str) -> Option<u8> {
         "style" => 2,
         "dataset" => 3,
         "__w3cos_force_async" => 4,
+        "classList" => 5,
         _ => return None,
     })
 }
@@ -1472,6 +1473,7 @@ fn fast_imm_computed_get(node: u32, key: &str) -> Option<Value> {
         // SVG elements return an SVGAnimatedString object, not a string.
         "className" if is_svg_node(node) => return None,
         "className" => class_name_value(node),
+        "classList" => class_list_value(node),
         "childNodes" => child_nodes_value(node),
         "nodeType" => Value::Number(dom::node_type(node) as f64),
         _ => return None,
@@ -1801,6 +1803,9 @@ fn try_fast_dom_method(receiver: &Value, key: &str, args: &[Value]) -> Option<Va
     if matches!(key, "createElement" | "createTextNode") {
         return try_fast_document_create(receiver, key, args);
     }
+    if let Some(value) = try_fast_class_list_method(receiver, key, args) {
+        return Some(value);
+    }
     if fast_dom_method_slot(key).is_none() {
         return None;
     }
@@ -2127,12 +2132,7 @@ fn query_selector_on(node: u32, args: &[Value]) -> Value {
 
 fn query_selector_all_on(node: u32, args: &[Value]) -> Value {
     let sel = query_selector_argument(args, node);
-    node_list(
-        query_selector_all_scoped(Some(node), &sel)
-            .into_iter()
-            .map(dom_handle)
-            .collect(),
-    )
+    node_list_ids(query_selector_all_scoped(Some(node), &sel))
 }
 
 fn replace_children_on(node: u32, args: &[Value]) -> Value {
@@ -3513,6 +3513,11 @@ fn html_collection_nodes(ids: impl Fn() -> Vec<u32> + 'static) -> Value {
     )
 }
 
+fn node_list_ids(ids: Vec<u32>) -> Value {
+    let ids = Rc::new(ids);
+    live_node_list_nodes(move || ids.as_ref().clone())
+}
+
 fn live_node_list_nodes(ids: impl Fn() -> Vec<u32> + 'static) -> Value {
     let ids = Rc::new(ids);
     let count_ids = ids.clone();
@@ -4480,6 +4485,137 @@ fn cached_subtree_id_matches(root: u32, include_root: bool, id: &str) -> Vec<u32
     })
 }
 
+fn simple_class_query(selector: &str) -> Option<&str> {
+    let class = selector.strip_prefix('.')?;
+    (!class.is_empty()
+        && class
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
+    .then_some(class)
+}
+
+fn simple_attr_eq_query(selector: &str) -> Option<(&str, &str)> {
+    let inner = selector.strip_prefix('[')?.strip_suffix(']')?;
+    let (name, raw_value) = inner.split_once('=')?;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    let value = if let Some(quoted) = raw_value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+    {
+        quoted
+    } else if let Some(quoted) = raw_value
+        .strip_prefix('\'')
+        .and_then(|value| value.strip_suffix('\''))
+    {
+        quoted
+    } else if !raw_value.is_empty()
+        && raw_value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        raw_value
+    } else {
+        return None;
+    };
+    if value
+        .bytes()
+        .any(|byte| matches!(byte, b'"' | b'\'' | b']'))
+    {
+        return None;
+    }
+    Some((name, value))
+}
+
+fn query_simple_class(scope: Option<u32>, class: &str, limit: usize) -> Vec<u32> {
+    let atom = w3cos_dom::atom::Atom::intern(class);
+    query_walk_scoped_doc(scope, limit, |doc, node| {
+        doc.get_node(w3cos_dom::NodeId::from_u32(node))
+            .class_list
+            .contains(&atom)
+    })
+}
+
+fn query_simple_attr_eq(scope: Option<u32>, name: &str, value: &str, limit: usize) -> Vec<u32> {
+    query_walk_scoped_doc(scope, limit, |doc, node| {
+        let html_document = doc.is_html_document();
+        let element = doc.get_node(w3cos_dom::NodeId::from_u32(node));
+        let html_element = html_document && element.is_html_element;
+        element.attributes.iter().any(|(actual_name, actual)| {
+            let names_equal = if html_element {
+                actual_name.as_static().eq_ignore_ascii_case(name)
+            } else {
+                actual_name.as_static() == name
+            };
+            names_equal && actual.as_str() == value
+        })
+    })
+}
+
+fn query_walk_scoped_doc(
+    scope: Option<u32>,
+    limit: usize,
+    mut pred: impl FnMut(&w3cos_dom::Document, u32) -> bool,
+) -> Vec<u32> {
+    let mut matches = Vec::new();
+    if limit == 0 {
+        return matches;
+    }
+    let (root, include_root) = match scope {
+        Some(scope) => (scope, false),
+        None => (document_element_id(), true),
+    };
+    dom::with_document(|doc| {
+        if include_root
+            && doc.get_node(w3cos_dom::NodeId::from_u32(root)).node_type
+                == w3cos_dom::node::NodeType::Element
+            && pred(doc, root)
+        {
+            matches.push(root);
+            if matches.len() >= limit {
+                return;
+            }
+        }
+        let next_in_subtree = |node: u32| -> Option<u32> {
+            let current = doc.get_node(w3cos_dom::NodeId::from_u32(node));
+            if let Some(child) = current.first_child {
+                return Some(child.as_u32());
+            }
+            let mut cursor = node;
+            while cursor != root {
+                let current = doc.get_node(w3cos_dom::NodeId::from_u32(cursor));
+                if let Some(next) = w3cos_dom::node::sib(current.next_sibling) {
+                    return Some(next.as_u32());
+                }
+                cursor = current.parent?.as_u32();
+            }
+            None
+        };
+        let mut cursor = doc
+            .get_node(w3cos_dom::NodeId::from_u32(root))
+            .first_child
+            .map(|id| id.as_u32());
+        while let Some(node) = cursor {
+            if doc.get_node(w3cos_dom::NodeId::from_u32(node)).node_type
+                == w3cos_dom::node::NodeType::Element
+                && pred(doc, node)
+            {
+                matches.push(node);
+                if matches.len() >= limit {
+                    break;
+                }
+            }
+            cursor = next_in_subtree(node);
+        }
+    });
+    matches
+}
+
 fn query_selector_all_scoped(scope: Option<u32>, selector: &str) -> Vec<u32> {
     query_selector_scoped(scope, selector, usize::MAX)
 }
@@ -4497,6 +4633,12 @@ fn query_selector_scoped(scope: Option<u32>, selector: &str, limit: usize) -> Ve
         let mut matches = cached_subtree_id_matches(root, scope.is_none(), &id);
         matches.truncate(limit);
         return matches;
+    }
+    if let Some(class) = simple_class_query(selector) {
+        return query_simple_class(scope, class, limit);
+    }
+    if let Some((name, value)) = simple_attr_eq_query(selector) {
+        return query_simple_attr_eq(scope, name, value, limit);
     }
     // The selector text is the same for every candidate: classify it once.
     let runtime_parts =
@@ -4762,6 +4904,9 @@ fn pin_element_wrapper(node: u32) {
 }
 
 fn release_element_subtree(root: u32) {
+    if ELEMENT_VALUES.with(|cache| cache.borrow().is_empty()) {
+        return;
+    }
     walk_subtree(root, &mut release_element_wrapper);
 }
 
@@ -6156,6 +6301,9 @@ fn fresh_simple_element(parent: u32, child: u32) -> bool {
 }
 
 fn subtree_has_element_memo(root: u32) -> bool {
+    if ELEMENT_VALUES.with(|cache| cache.borrow().is_empty()) {
+        return false;
+    }
     let mut found = false;
     walk_subtree(root, &mut |node| {
         if !found {
@@ -6897,7 +7045,7 @@ fn parsed_document_value(
                 matches.push(root);
             }
             matches.extend(query_selector_all_scoped(Some(root), &selector));
-            node_list(matches.into_iter().map(dom_handle).collect())
+            node_list_ids(matches)
         }),
     );
     props.insert(
@@ -14340,6 +14488,143 @@ fn write_class_value(node: u32, value: &str) {
     start_changed_transitions(node, &before, &after);
 }
 
+fn finish_class_list_mutation(
+    node: u32,
+    before: Vec<TransitionSnapshot>,
+    old_value: Option<String>,
+) {
+    crate::observers_web::notify_attribute(node, "class", old_value.as_deref());
+    let after = capture_transition_snapshots(node);
+    start_changed_transitions(node, &before, &after);
+}
+
+fn class_list_add_tokens(node: u32, additions: &[String]) {
+    let before = capture_transition_snapshots(node);
+    let old_value = dom::get_attribute(node, "class");
+    for addition in additions {
+        dom::with_document_mut(|doc| {
+            w3cos_dom::Element::new(w3cos_dom::NodeId::from_u32(node))
+                .class_list_add(doc, addition);
+        });
+    }
+    let has_tokens = dom::with_document(|doc| {
+        !doc.get_node(w3cos_dom::NodeId::from_u32(node))
+            .class_list
+            .is_empty()
+    });
+    if old_value.is_some() || has_tokens {
+        // DOMTokenList update steps rewrite the attribute from the token set,
+        // including a duplicate add that only normalizes whitespace.
+        dom::reflect_class_attribute(node);
+    }
+    finish_class_list_mutation(node, before, old_value);
+}
+
+fn class_list_remove_tokens(node: u32, removals: &[String]) {
+    if !dom::has_class_attribute(node) {
+        return;
+    }
+    let before = capture_transition_snapshots(node);
+    let old_value = dom::get_attribute(node, "class");
+    for removal in removals {
+        dom::with_document_mut(|doc| {
+            w3cos_dom::Element::new(w3cos_dom::NodeId::from_u32(node))
+                .class_list_remove(doc, removal);
+        });
+    }
+    dom::reflect_class_attribute(node);
+    finish_class_list_mutation(node, before, old_value);
+}
+
+fn live_class_list_node(this: &Value) -> Option<u32> {
+    let object = this.object_ref_raw()?;
+    let stored = {
+        let object = object.borrow();
+        if !object.has_own_property("__w3cos_class_list_node") {
+            return None;
+        }
+        object.get_direct("__w3cos_class_list_node")
+    };
+    if !stored.is_number() {
+        return None;
+    }
+    let node = stored.to_u32();
+    if let Some(live) = get_expando(node, "classList")
+        && live.object_identity_bits() != this.object_identity_bits()
+    {
+        return None;
+    }
+    Some(node)
+}
+
+fn class_list_method_slot(key: &str) -> Option<u8> {
+    Some(match key {
+        "add" => 0,
+        "remove" => 1,
+        "toggle" => 2,
+        "contains" => 3,
+        _ => return None,
+    })
+}
+
+fn class_list_method_is_builtin(this: &Value, key: &str, slot: u8) -> bool {
+    let Some(object) = this.as_object() else {
+        return false;
+    };
+    object
+        .borrow()
+        .own_data(key)
+        .is_some_and(|method| method.strict_eq(&shared_class_list_method(slot)))
+}
+
+fn try_fast_class_list_method(receiver: &Value, key: &str, args: &[Value]) -> Option<Value> {
+    let slot = class_list_method_slot(key)?;
+    let node = live_class_list_node(receiver)?;
+    if !class_list_method_is_builtin(receiver, key, slot) {
+        return None;
+    }
+    Some(match slot {
+        0 => {
+            let additions = validated_class_tokens(args);
+            class_list_add_tokens(node, &additions);
+            Value::Undefined
+        }
+        1 => {
+            let removals = validated_class_tokens(args);
+            class_list_remove_tokens(node, &removals);
+            Value::Undefined
+        }
+        2 => {
+            let token = arg(args, 0).to_js_string();
+            validate_class_token(&token);
+            class_list_toggle_token(node, &token, &arg(args, 1))
+        }
+        _ => Value::Bool(dom::class_list_contains(node, &arg(args, 0).to_js_string())),
+    })
+}
+
+fn class_list_toggle_token(node: u32, token: &str, force: &Value) -> Value {
+    let contains = dom::class_list_contains(node, token);
+    if !force.is_undefined() && force.to_bool() == contains {
+        return Value::Bool(contains);
+    }
+    let before = capture_transition_snapshots(node);
+    let old_value = dom::get_attribute(node, "class");
+    if contains {
+        dom::with_document_mut(|doc| {
+            w3cos_dom::Element::new(w3cos_dom::NodeId::from_u32(node))
+                .class_list_remove(doc, token);
+        });
+    } else {
+        dom::with_document_mut(|doc| {
+            w3cos_dom::Element::new(w3cos_dom::NodeId::from_u32(node)).class_list_add(doc, token);
+        });
+    }
+    dom::reflect_class_attribute(node);
+    finish_class_list_mutation(node, before, old_value);
+    Value::Bool(!contains)
+}
+
 fn class_list_receiver(this: &Value) -> u32 {
     let Some(object) = this.object_ref_raw() else {
         type_error("Illegal invocation");
@@ -14381,44 +14666,20 @@ fn shared_class_list_method(slot: u8) -> Value {
             0 => func(|this, args| {
                 let node = class_list_receiver(&this);
                 let additions = validated_class_tokens(&args);
-                let mut tokens = class_token_strings(node);
-                for addition in additions {
-                    if !tokens.contains(&addition) {
-                        tokens.push(addition);
-                    }
-                }
-                if dom::get_attribute(node, "class").is_some() || !tokens.is_empty() {
-                    write_class_tokens(node, &tokens);
-                }
+                class_list_add_tokens(node, &additions);
                 Value::Undefined
             }),
             1 => func(|this, args| {
                 let node = class_list_receiver(&this);
                 let removals = validated_class_tokens(&args);
-                if dom::get_attribute(node, "class").is_some() {
-                    let mut tokens = class_token_strings(node);
-                    tokens.retain(|token| !removals.contains(token));
-                    write_class_tokens(node, &tokens);
-                }
+                class_list_remove_tokens(node, &removals);
                 Value::Undefined
             }),
             2 => func(|this, args| {
                 let node = class_list_receiver(&this);
                 let token = arg(&args, 0).to_js_string();
                 validate_class_token(&token);
-                let force = arg(&args, 1);
-                let mut tokens = class_token_strings(node);
-                let contains = tokens.contains(&token);
-                if !force.is_undefined() && force.to_bool() == contains {
-                    return Value::Bool(contains);
-                }
-                if contains {
-                    tokens.retain(|candidate| candidate != &token);
-                } else {
-                    tokens.push(token);
-                }
-                write_class_tokens(node, &tokens);
-                Value::Bool(!contains)
+                class_list_toggle_token(node, &token, &arg(&args, 1))
             }),
             3 => func(|this, args| {
                 let node = class_list_receiver(&this);
@@ -20310,12 +20571,7 @@ fn build_document_value() -> Value {
         func(|_, args| {
             let root = document_element_id();
             let sel = query_selector_argument(&args, root);
-            node_list(
-                query_live_document_all(&sel)
-                    .into_iter()
-                    .map(dom_handle)
-                    .collect(),
-            )
+            node_list_ids(query_live_document_all(&sel))
         }),
     );
     props.insert(
@@ -30513,6 +30769,24 @@ mod tests {
             })],
         );
         assert_eq!(visited.borrow().as_slice(), ["bar"]);
+        div.get_property("classList")
+            .call_method("add", vec![Value::string("bar")]);
+        assert_eq!(
+            div.call_method("getAttribute", vec![Value::string("class")])
+                .to_js_string(),
+            "bar"
+        );
+        assert!(
+            div.call_method("querySelector", vec![Value::string(".bar")])
+                .is_null()
+        );
+        assert_eq!(
+            document_value()
+                .call_method("querySelector", vec![Value::string(".bar")])
+                .get_property("className")
+                .to_js_string(),
+            "bar"
+        );
     }
 
     #[test]
@@ -30544,6 +30818,23 @@ mod tests {
             first.get_property("className").to_js_string(),
             "one two three"
         );
+
+        first_list.set_property(
+            "toggle",
+            func({
+                let first = first.clone();
+                move |_, _| {
+                    first.set_property("className", Value::string("overridden"));
+                    Value::Bool(true)
+                }
+            }),
+        );
+        assert!(
+            first_list
+                .call_method("toggle", vec![Value::string("one")])
+                .to_bool()
+        );
+        assert_eq!(first.get_property("className").to_js_string(), "overridden");
 
         let wrong = w3cos_core::catch_js(|| {
             add.call(Value::object(HashMap::new()), vec![Value::string("")])
@@ -30988,6 +31279,18 @@ mod tests {
         assert!(
             host.call_method("querySelector", vec![Value::string(".missing")])
                 .is_null()
+        );
+        assert_eq!(
+            host.call_method("querySelectorAll", vec![Value::string(".y")])
+                .get_property("length")
+                .to_number(),
+            3.0
+        );
+        assert_eq!(
+            host.call_method("querySelector", vec![Value::string("[data-i=\"2\"]")])
+                .get_property("tagName")
+                .to_js_string(),
+            "B"
         );
     }
 
