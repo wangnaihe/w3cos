@@ -6,9 +6,10 @@
 //! and opening a device fails, so `getUserMedia` rejects instead of pretending
 //! a microphone exists.
 //!
-//! Captured PCM lives in a [`PcmQueue`] the audio renderer reads by cursor.
-//! Several `MediaStreamTrack` clones can hear the same samples. The `cpal`
-//! stream is not `Send`, so it stays on a dedicated thread.
+//! Captured PCM lives in a [`PcmQueue`] the audio renderer and
+//! `MediaStreamTrackProcessor` read by independent cursors. Several
+//! `MediaStreamTrack` clones can hear the same samples. The `cpal` stream is
+//! not `Send`, so it stays on a dedicated thread.
 //!
 //! Unit tests never open a device. [`set_microphone_override`] installs a
 //! software microphone and [`push_microphone_samples`] feeds it. Hardware
@@ -288,6 +289,11 @@ impl PcmQueue {
         }
     }
 
+    /// Copies every frame still buffered after `cursor` and advances it.
+    pub fn read_available(&self, cursor: &mut u64) -> Vec<f32> {
+        self.read_frames(cursor, usize::MAX / 8)
+    }
+
     /// Copies `frames` interleaved frames starting at `cursor` and advances
     /// it. A cursor that fell off the cap skips forward. A cursor at the live
     /// edge returns a short buffer and stays there.
@@ -472,31 +478,51 @@ thread_local! {
         std::cell::RefCell::new(HashMap::new());
 }
 
-fn live_queues() -> &'static Mutex<HashMap<String, Vec<Arc<PcmQueue>>>> {
-    static LIVE: std::sync::OnceLock<Mutex<HashMap<String, Vec<Arc<PcmQueue>>>>> =
-        std::sync::OnceLock::new();
-    LIVE.get_or_init(|| Mutex::new(HashMap::new()))
+fn with_live_queues<R>(f: impl FnOnce(&mut HashMap<String, Vec<Arc<PcmQueue>>>) -> R) -> R {
+    // Tests share a process-wide thread pool. A process-global map would let
+    // `push_microphone_samples` fan out into another test's capture of the
+    // same `device_key`. Production still broadcasts across threads so clones
+    // of one device hear the same PCM.
+    #[cfg(test)]
+    {
+        thread_local! {
+            static LIVE: Mutex<HashMap<String, Vec<Arc<PcmQueue>>>> =
+                Mutex::new(HashMap::new());
+        }
+        LIVE.with(|live| {
+            let mut live = live.lock().unwrap_or_else(|poison| poison.into_inner());
+            f(&mut live)
+        })
+    }
+    #[cfg(not(test))]
+    {
+        static LIVE: std::sync::OnceLock<Mutex<HashMap<String, Vec<Arc<PcmQueue>>>>> =
+            std::sync::OnceLock::new();
+        let mut live = LIVE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        f(&mut live)
+    }
 }
 
 fn register_queue(device_key: &str, queue: &Arc<PcmQueue>) {
-    let mut live = live_queues()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    live.entry(device_key.to_string())
-        .or_default()
-        .push(Arc::clone(queue));
+    with_live_queues(|live| {
+        live.entry(device_key.to_string())
+            .or_default()
+            .push(Arc::clone(queue));
+    });
 }
 
 fn unregister_queue(device_key: &str, queue: &Arc<PcmQueue>) {
-    let mut live = live_queues()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    if let Some(queues) = live.get_mut(device_key) {
-        queues.retain(|existing| !Arc::ptr_eq(existing, queue));
-        if queues.is_empty() {
-            live.remove(device_key);
+    with_live_queues(|live| {
+        if let Some(queues) = live.get_mut(device_key) {
+            queues.retain(|existing| !Arc::ptr_eq(existing, queue));
+            if queues.is_empty() {
+                live.remove(device_key);
+            }
         }
-    }
+    });
 }
 
 /// Input devices from the platform adapter, or the test override when one
@@ -516,12 +542,7 @@ pub fn set_microphone_override(mics: Option<Vec<MicrophoneInfo>>) {
 /// device is opened are delivered when it opens. Samples pushed while it is
 /// open reach every live capture of that device.
 pub fn push_microphone_samples(device_key: &str, samples: &[f32]) {
-    let queues = live_queues()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(device_key)
-        .cloned()
-        .unwrap_or_default();
+    let queues = with_live_queues(|live| live.get(device_key).cloned().unwrap_or_default());
     if queues.is_empty() {
         PENDING.with(|pending| {
             pending
@@ -660,6 +681,41 @@ pub fn source_for_track(track_id: &str) -> Option<RenderSource> {
             .borrow()
             .get(track_id)
             .map(|binding| binding.source.clone())
+    })
+}
+
+pub fn has_track(track_id: &str) -> bool {
+    TRACKS.with(|tracks| tracks.borrow().contains_key(track_id))
+}
+
+/// Interleaved PCM drained for `MediaStreamTrackProcessor`. Missing tracks
+/// and empty queues yield `None`; this never invents silence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeliveredAudio {
+    pub samples: Vec<f32>,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub timestamp_us: f64,
+}
+
+/// Copies newly written PCM for `track_id` into `cursor`. The first call
+/// starts at [`PcmQueue::start_cursor`]; later calls continue from there.
+pub fn drain_pcm(track_id: &str, cursor: &mut Option<u64>) -> Option<DeliveredAudio> {
+    let source = source_for_track(track_id)?;
+    let channels = source.channels.max(1) as usize;
+    let mut pos = cursor.unwrap_or_else(|| source.queue.start_cursor());
+    let start = pos;
+    let samples = source.queue.read_available(&mut pos);
+    *cursor = Some(pos);
+    let frames = samples.len() / channels;
+    if frames == 0 {
+        return None;
+    }
+    Some(DeliveredAudio {
+        samples,
+        channels: source.channels,
+        sample_rate: source.sample_rate,
+        timestamp_us: start as f64 * 1_000_000.0 / f64::from(source.sample_rate.max(1)),
     })
 }
 
@@ -1074,10 +1130,14 @@ mod tests {
     use super::*;
 
     fn mono_8k() -> MicrophoneInfo {
+        fixture_mic("fixture:mic")
+    }
+
+    fn fixture_mic(device_key: &str) -> MicrophoneInfo {
         MicrophoneInfo {
             label: "Fixture Mic".into(),
-            device_key: "fixture:mic".into(),
-            group_key: "fixture:group".into(),
+            device_key: device_key.into(),
+            group_key: format!("group:{device_key}"),
             sample_rate: 8_000,
             channels: 1,
             is_default: true,
@@ -1134,7 +1194,7 @@ mod tests {
         assert_eq!(queue.read_frames(&mut second, 4), vec![1.0, 2.0, 3.0, 4.0]);
         assert!(queue.read_frames(&mut second, 1).is_empty());
         queue.push_interleaved(&[5.0]);
-        assert_eq!(queue.read_frames(&mut first, 4), vec![3.0, 4.0, 5.0]);
+        assert_eq!(queue.read_available(&mut first), vec![3.0, 4.0, 5.0]);
 
         let capped = PcmQueue::new(1, 4);
         capped.push_interleaved(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
@@ -1147,7 +1207,7 @@ mod tests {
     fn override_microphone_delivers_samples_pushed_before_open() {
         reset_overrides();
         reset_tracks();
-        let mic = mono_8k();
+        let mic = fixture_mic("fixture:mic-before-open");
         set_microphone_override(Some(vec![mic.clone()]));
         push_microphone_samples(&mic.device_key, &[0.25, -0.5]);
         let opened = open_microphone(&mic, &CapturePrefs::default()).unwrap();
@@ -1157,6 +1217,42 @@ mod tests {
         assert_eq!(opened.queue.read_frames(&mut cursor, 2), vec![0.25, -0.5]);
         push_microphone_samples(&mic.device_key, &[0.125]);
         assert_eq!(opened.queue.read_frames(&mut cursor, 1), vec![0.125]);
+        reset_tracks();
+        reset_overrides();
+    }
+
+    #[test]
+    fn drain_pcm_copies_real_samples_and_stays_empty_without_a_track() {
+        reset_overrides();
+        reset_tracks();
+        let mic = fixture_mic("fixture:mic-drain-pcm");
+        set_microphone_override(Some(vec![mic.clone()]));
+        push_microphone_samples(&mic.device_key, &[0.25, -0.5, 0.125]);
+        let opened = open_microphone(&mic, &CapturePrefs::default()).unwrap();
+        bind_track("proc-1", opened, String::new(), String::new());
+        assert!(has_track("proc-1"));
+        let mut cursor = None;
+        let first = drain_pcm("proc-1", &mut cursor).expect("pcm");
+        assert_eq!(first.channels, 1);
+        assert_eq!(first.sample_rate, 8_000);
+        assert_eq!(first.samples, vec![0.25, -0.5, 0.125]);
+        assert_eq!(first.timestamp_us, 0.0);
+        assert!(drain_pcm("proc-1", &mut cursor).is_none());
+        push_microphone_samples(&mic.device_key, &[0.5]);
+        let second = drain_pcm("proc-1", &mut cursor).expect("more pcm");
+        assert_eq!(second.samples, vec![0.5]);
+        assert_eq!(second.timestamp_us, 3.0 * 1_000_000.0 / 8_000.0);
+        assert!(drain_pcm("missing", &mut None).is_none());
+        reset_tracks();
+        assert!(!has_track("proc-1"));
+        assert!(drain_pcm("proc-1", &mut cursor).is_none());
+
+        let (queue, _) = bind_graph_destination("dest-1", 1, 8);
+        queue.push_interleaved(&[0.5, -0.25]);
+        let mut dest_cursor = None;
+        let dest = drain_pcm("dest-1", &mut dest_cursor).expect("destination pcm");
+        assert_eq!(dest.samples, vec![0.5, -0.25]);
+        assert_eq!(dest.sample_rate, 8);
         reset_tracks();
         reset_overrides();
     }

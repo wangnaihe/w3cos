@@ -258,8 +258,10 @@ suite is red.
   `VideoFrame` geometry, plane-copy Promise, metadata, clone and close.
 - [x] Connect `MediaStreamTrackGenerator` writable streams to
   `MediaStreamTrackProcessor` readable streams for local AudioData/VideoFrame
-  flow, with live total/discarded counters and an explicit warning-backed empty
-  stream for native capture tracks lacking a decoded-frame adapter.
+  flow, with live total/discarded counters. Desktop live audio tracks with PCM
+  (cpal microphone and `MediaStreamAudioDestinationNode`) deliver real
+  `AudioData` on that readable stream. Native capture tracks without a
+  decoded-frame or PCM adapter still expose a warning-backed empty stream.
 - [x] Implement IndexedDB `getAllRecords()` for object stores and indexes with
   branded `IDBRecord` key/primaryKey/value results, count filtering and
   forward/reverse ordering.
@@ -793,6 +795,8 @@ precede ecosystem breadth or migration tooling.
   `sampleRate` and `channelCount`, and opens a live cpal input stream.
   `MediaStreamAudioSourceNode` pulls those samples into an `AudioContext` or
   `OfflineAudioContext` (linear resampling when the rates differ).
+  `MediaStreamTrackProcessor` delivers the same PCM as interleaved `f32`
+  `AudioData` on `readable`.
   `echoCancellation`, `noiseSuppression` and `autoGainControl` with
   `exact: true` reject `OverconstrainedError` because the adapter does not
   apply them. Host-registered `audioinput` devices still take precedence and
@@ -805,9 +809,15 @@ precede ecosystem breadth or migration tooling.
   must include `NSCameraUsageDescription` or the system will not grant the
   camera. Linux keeps the ioctl adapter and does not compile or link nokhwa.
 - [ ] Android (Camera2) and iOS camera adapters.
-- [ ] `MediaStreamTrackProcessor` audio and `<audio>` element playback of
-  microphone PCM. Camera frames already reach `<video>` preview and
-  uncompressed AVI `MediaRecorder`.
+- [x] `MediaStreamTrackProcessor` audio PCM on desktop: live microphone and
+  `MediaStreamAudioDestinationNode` tracks enqueue real `AudioData`; a
+  non-audio track or a source without PCM keeps the empty stream and warning.
+- [x] `<audio>` element playback of microphone PCM on desktop: a live audio
+  `MediaStreamTrack` with PCM (cpal microphone or
+  `MediaStreamAudioDestinationNode`) plays through the existing cpal output
+  path. A track without PCM or a missing output adapter keeps an explicit
+  warning and does not invent samples. Camera frames already reach `<video>`
+  preview and uncompressed AVI `MediaRecorder`.
 - [ ] Add photo/evidence capture without product-specific native modules.
 - [ ] Validate camera/microphone denial and interruption on physical devices.
 
@@ -1166,9 +1176,11 @@ APIs. Work is ordered by common npm usage, not by number of Rust modules.
   standard identities and a host launch injection entry point.
 - [x] Add View Transition API lifecycle (`document.startViewTransition`,
   active transition, transition/type-set identities, page reveal/swap events,
-  update/ready/finished promises, `waitUntil()` and `skipTransition()`), with a
-  compatibility warning while renderer snapshot capture and pseudo-element
-  compositing remain pending.
+  update/ready/finished promises, `waitUntil()` and `skipTransition()`).
+- [x] Capture old/new View Transition snapshots from layout geometry and
+  paint fills of the first element child of `document.body`, and composite
+  `::view-transition-old` / `::view-transition-new` overlay boxes. A missing
+  layout box or paint fill keeps an explicit warning and does not invent frames.
 - [x] Replace empty Error-family globals with browser-shaped `Error`,
   `TypeError`, `SyntaxError`, `RangeError`, `ReferenceError`, `EvalError`,
   `URIError`, and `AggregateError` constructors, subclass prototype chains,
