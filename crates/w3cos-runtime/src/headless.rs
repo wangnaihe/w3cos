@@ -311,6 +311,22 @@ struct OffscreenSkipState {
     unique: bool,
     rgba: Vec<u8>,
     checksum: u64,
+    /// The kept pixels are the retained CPU pixmap itself, so `rgba` is left
+    /// empty instead of holding a second full-frame copy. A skip then copies
+    /// the pixmap, but only while its checksum still equals `checksum`.
+    from_cpu_pixmap: bool,
+}
+
+/// True when the retained CPU pixmap has this size and checksum.
+#[cfg(feature = "cpu-render")]
+fn cpu_pixmap_matches(width: u32, height: u32, checksum: u64) -> bool {
+    CPU_PIXMAP.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|pixmap| {
+            pixmap.width() == width
+                && pixmap.height() == height
+                && frame_byte_checksum(pixmap.data()) == checksum
+        })
+    })
 }
 
 thread_local! {
@@ -1612,8 +1628,17 @@ fn try_skip_offscreen_paint(
             || previous.height != height
             || previous.window_scroll != window_scroll
             || previous.scrollers != scrollers
-            || previous.rgba.is_empty() && !CHECKSUM_ONLY.with(Cell::get)
+            || previous.rgba.is_empty()
+                && !previous.from_cpu_pixmap
+                && !CHECKSUM_ONLY.with(Cell::get)
         {
+            return false;
+        }
+        #[cfg(feature = "cpu-render")]
+        if previous.from_cpu_pixmap
+            && !cpu_pixmap_matches(previous.width, previous.height, previous.checksum)
+        {
+            // The pixmap moved on since the snapshot: repaint instead.
             return false;
         }
         crate::incremental_layout::with_paint_host_ids(|node_ids| {
@@ -1644,7 +1669,29 @@ fn try_skip_offscreen_paint(
     let (rgba, checksum) = OFFSCREEN_SKIP_STATE.with(|slot| {
         let slot = slot.borrow();
         let previous = slot.as_ref().expect("skip state");
-        (previous.rgba.clone(), previous.checksum)
+        let rgba = if previous.from_cpu_pixmap {
+            #[cfg(feature = "cpu-render")]
+            {
+                if CHECKSUM_ONLY.with(Cell::get) {
+                    Vec::new()
+                } else {
+                    CPU_PIXMAP.with(|pixmap| {
+                        pixmap
+                            .borrow()
+                            .as_ref()
+                            .map(|pixmap| pixmap.data().to_vec())
+                            .unwrap_or_default()
+                    })
+                }
+            }
+            #[cfg(not(feature = "cpu-render"))]
+            {
+                Vec::new()
+            }
+        } else {
+            previous.rgba.clone()
+        };
+        (rgba, previous.checksum)
     });
     LAST_FRAME_CHECKSUM.with(|cell| cell.set(checksum));
     if CHECKSUM_ONLY.with(Cell::get) {
@@ -1670,8 +1717,23 @@ fn verify_resize_band_skip(frame: &HeadlessFrame) {
     w3cos_dom::verify_hit!("W3COS_OFFSCREEN_SKIP_RESIZE_BAND");
     let same = OFFSCREEN_SKIP_STATE.with(|slot| {
         slot.borrow().as_ref().and_then(|previous| {
-            (!previous.rgba.is_empty() && !frame.rgba.is_empty())
-                .then(|| previous.rgba == frame.rgba)
+            if previous.from_cpu_pixmap {
+                #[cfg(feature = "cpu-render")]
+                {
+                    CPU_PIXMAP.with(|pixmap| {
+                        pixmap.borrow().as_ref().and_then(|pixmap| {
+                            (!frame.rgba.is_empty()).then(|| pixmap.data() == frame.rgba.as_slice())
+                        })
+                    })
+                }
+                #[cfg(not(feature = "cpu-render"))]
+                {
+                    None
+                }
+            } else {
+                (!previous.rgba.is_empty() && !frame.rgba.is_empty())
+                    .then(|| previous.rgba == frame.rgba)
+            }
         })
     });
     let stats = RESIZE_BAND_VERIFY_STATS.with(|cell| {
@@ -1726,6 +1788,19 @@ fn remember_offscreen_skip_state(
             Vec::new()
         }
     };
+    // Drop the duplicate copy when the retained CPU pixmap already holds
+    // exactly these pixels; the skip path reads them back from the pixmap.
+    #[cfg(feature = "cpu-render")]
+    let from_cpu_pixmap = !rgba.is_empty()
+        && CPU_PIXMAP.with(|slot| {
+            slot.borrow().as_ref().is_some_and(|pixmap| {
+                pixmap.width() == width
+                    && pixmap.height() == height
+                    && pixmap.data() == rgba.as_slice()
+            })
+        });
+    #[cfg(not(feature = "cpu-render"))]
+    let from_cpu_pixmap = false;
     let checksum = if LAST_FRAME_CHECKSUM_FRESH.with(Cell::get) {
         LAST_FRAME_CHECKSUM.with(Cell::get)
     } else if rgba.is_empty() {
@@ -1733,6 +1808,9 @@ fn remember_offscreen_skip_state(
     } else {
         frame_byte_checksum(&rgba)
     };
+    // Release the duplicate only after its checksum is known.
+    #[cfg(feature = "cpu-render")]
+    let rgba = if from_cpu_pixmap { Vec::new() } else { rgba };
     LAST_FRAME_CHECKSUM.with(|cell| cell.set(checksum));
     LAST_FRAME_CHECKSUM_FRESH.with(|cell| cell.set(true));
     let (boxes, unique) = snapshot_skip_boxes(width, height, root, layout_results, known_flat);
@@ -1746,6 +1824,7 @@ fn remember_offscreen_skip_state(
             unique,
             rgba,
             checksum,
+            from_cpu_pixmap,
         });
     });
 }
@@ -8007,6 +8086,64 @@ mod offscreen_paint_skip_tests {
         assert_eq!(
             revealed.rgba, fresh.rgba,
             "scroll-into-view after an offscreen text skip must match a full paint"
+        );
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
+    /// The kept snapshot reuses the retained CPU pixmap instead of a second
+    /// copy, a skip reads the pixels back from it, and a pixmap that changed
+    /// since the snapshot (checksum mismatch) forces a repaint.
+    #[test]
+    fn offscreen_skip_reuses_cpu_pixmap_and_repaints_on_checksum_mismatch() {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        let (_scroller, tail_text) = tall_scroller();
+        let first = render_document_rgba_cpu(200, 120).expect("first frame");
+        let snapshot = || {
+            OFFSCREEN_SKIP_STATE.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map(|previous| (previous.from_cpu_pixmap, previous.rgba.len()))
+            })
+        };
+        assert_eq!(
+            snapshot(),
+            Some((true, 0)),
+            "the snapshot must reuse the retained CPU pixmap without a second copy"
+        );
+
+        let skips0 = offscreen_paint_skip_count();
+        crate::dom::set_text_content(tail_text, "tail mutated offscreen");
+        let skipped = render_document_rgba_cpu(200, 120).expect("offscreen frame");
+        assert!(
+            offscreen_paint_skip_count() > skips0,
+            "an offscreen mutation should skip"
+        );
+        assert_eq!(
+            skipped.rgba, first.rgba,
+            "a skip must read the kept pixels back from the CPU pixmap"
+        );
+        assert_eq!(snapshot(), Some((true, 0)));
+
+        // Change the retained pixmap behind the snapshot's back.
+        CPU_PIXMAP.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let pixmap = slot.as_mut().expect("retained CPU pixmap");
+            pixmap.data_mut()[0] ^= 0xff;
+        });
+        assert!(
+            !cpu_pixmap_matches(200, 120, frame_byte_checksum(&first.rgba)),
+            "the changed pixmap must no longer match the snapshot"
+        );
+        let skips1 = offscreen_paint_skip_count();
+        crate::dom::set_text_content(tail_text, "tail mutated offscreen again");
+        let repainted = render_document_rgba_cpu(200, 120).expect("fallback frame");
+        assert_eq!(
+            offscreen_paint_skip_count(),
+            skips1,
+            "a pixmap that no longer matches the snapshot must not be skipped"
+        );
+        assert_eq!(
+            repainted.rgba, first.rgba,
+            "the fallback repaint must return the current pixels, not the stale pixmap"
         );
         OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
     }
