@@ -812,8 +812,12 @@ precede ecosystem breadth or migration tooling.
 - [x] `MediaStreamTrackProcessor` audio PCM on desktop: live microphone and
   `MediaStreamAudioDestinationNode` tracks enqueue real `AudioData`; a
   non-audio track or a source without PCM keeps the empty stream and warning.
-- [ ] `<audio>` element playback of microphone PCM. Camera frames already
-  reach `<video>` preview and uncompressed AVI `MediaRecorder`.
+- [x] `<audio>` element playback of microphone PCM on desktop: a live audio
+  `MediaStreamTrack` with PCM (cpal microphone or
+  `MediaStreamAudioDestinationNode`) plays through the existing cpal output
+  path. A track without PCM or a missing output adapter keeps an explicit
+  warning and does not invent samples. Camera frames already reach `<video>`
+  preview and uncompressed AVI `MediaRecorder`.
 - [ ] Add photo/evidence capture without product-specific native modules.
 - [ ] Validate camera/microphone denial and interruption on physical devices.
 
