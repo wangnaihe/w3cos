@@ -11,7 +11,8 @@
 //! microphones come from [`crate::audio_input`] (cpal on desktop):
 //! `enumerateDevices()` hides labels until the `microphone` capability is
 //! granted, and `getUserMedia({audio})` opens a live input stream whose PCM
-//! feeds `MediaStreamAudioSourceNode`. When the host has registered no
+//! feeds `MediaStreamAudioSourceNode` and `MediaStreamTrackProcessor` /
+//! `AudioData`. When the host has registered no
 //! `audiooutput`, speakers come from [`crate::audio_device`]: labels stay empty
 //! until `speaker-selection` or `microphone` is granted, and
 //! `AudioContext.setSinkId` uses the hashed ids. `devicechange` fires when
@@ -450,6 +451,7 @@ fn media_stream_track_processor_value(options: Value) -> Value {
     )]));
     let id = track.get_property("id").to_js_string();
     let camera_track = crate::camera::has_track(&id);
+    let audio_track = crate::audio_input::has_track(&id);
     if camera_track {
         let pull_id = id.clone();
         let pull_state = Rc::clone(&state);
@@ -472,6 +474,32 @@ fn media_stream_track_processor_value(options: Value) -> Value {
                 Value::Undefined
             }),
         );
+    } else if audio_track {
+        let pull_id = id.clone();
+        let pull_state = Rc::clone(&state);
+        let cursor = Rc::new(Cell::new(None::<u64>));
+        source.set_property(
+            "pull",
+            realm_media_function(move |_, args| {
+                let controller = args.first().cloned().unwrap_or(Value::Undefined);
+                let mut pos = cursor.get();
+                let frame = crate::audio_input::drain_pcm(&pull_id, &mut pos);
+                cursor.set(pos);
+                if let Some(frame) = frame {
+                    if controller.is_undefined() {
+                        pull_state
+                            .discarded_frames
+                            .set(pull_state.discarded_frames.get().saturating_add(1));
+                    } else {
+                        controller.call_method("enqueue", vec![audio_data_from_pcm(&frame)]);
+                        pull_state
+                            .total_frames
+                            .set(pull_state.total_frames.get().saturating_add(1));
+                    }
+                }
+                Value::Undefined
+            }),
+        );
     }
     let readable =
         w3cos_core::class::construct(&crate::streams_web::readable_stream_class(), vec![source]);
@@ -484,12 +512,12 @@ fn media_stream_track_processor_value(options: Value) -> Value {
             false
         }
     });
-    if !registered && !camera_track {
+    if !registered && !camera_track && !audio_track {
         static WARNING: Once = Once::new();
         WARNING.call_once(|| {
             eprintln!(
                 "[w3cos] warning: MediaStreamTrackProcessor exposes an empty readable stream for \
-                 host capture tracks until a native decoded-frame adapter is connected"
+                 host capture tracks until a native decoded-frame or PCM adapter is connected"
             );
         });
     }
@@ -913,6 +941,33 @@ fn video_frame_from_camera(frame: &crate::camera::DeliveredFrame) -> Value {
     w3cos_core::class::construct(
         &crate::webcodecs_web::class_for("VideoFrame"),
         vec![buffer, init],
+    )
+}
+
+fn audio_data_from_pcm(frame: &crate::audio_input::DeliveredAudio) -> Value {
+    let channels = frame.channels.max(1) as usize;
+    let frames = frame.samples.len() / channels;
+    let bytes: Vec<u8> = frame
+        .samples
+        .iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect();
+    w3cos_core::class::construct(
+        &crate::webcodecs_web::class_for("AudioData"),
+        vec![Value::object(HashMap::from([
+            ("data".into(), w3cos_core::binary::array_buffer_value(bytes)),
+            ("format".into(), Value::string("f32")),
+            (
+                "numberOfChannels".into(),
+                Value::Number(f64::from(frame.channels.max(1))),
+            ),
+            ("numberOfFrames".into(), Value::Number(frames as f64)),
+            (
+                "sampleRate".into(),
+                Value::Number(f64::from(frame.sample_rate.max(1))),
+            ),
+            ("timestamp".into(), Value::Number(frame.timestamp_us)),
+        ]))],
     )
 }
 
@@ -2346,6 +2401,132 @@ mod tests {
                 .to_number(),
             1.0
         );
+    }
+
+    fn pcm_from_audio_data(audio: &Value) -> Vec<f32> {
+        let size = audio.call_method("allocationSize", vec![]).to_number() as usize;
+        let destination =
+            w3cos_core::binary::typed_array_value((0..size).map(|_| Value::Number(0.0)).collect());
+        audio.call_method("copyTo", vec![destination.clone()]);
+        w3cos_core::binary::bytes_of(&destination)
+            .unwrap()
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect()
+    }
+
+    fn processor_for_track(track: Value) -> Value {
+        w3cos_core::class::construct(
+            &media_stream_track_processor_class(),
+            vec![Value::object(HashMap::from([("track".into(), track)]))],
+        )
+    }
+
+    #[test]
+    fn microphone_pcm_reaches_track_processor_as_audio_data() {
+        reset();
+        crate::capability_gate::reset();
+        let mic = fixture_mic("media-test:processor", "Processor Microphone", true);
+        crate::audio_input::set_microphone_override(Some(vec![mic.clone()]));
+        crate::audio_input::push_microphone_samples(&mic.device_key, &[0.25, -0.5, 0.125, -0.125]);
+        crate::capability_gate::grant("microphone");
+        let (ok, stream) = settle(media_devices_value().call_method(
+            "getUserMedia",
+            vec![Value::object(HashMap::from([(
+                "audio".into(),
+                Value::Bool(true),
+            )]))],
+        ));
+        assert!(ok, "{}", stream.get_property("message").to_js_string());
+        let track = stream
+            .call_method("getAudioTracks", vec![])
+            .get_property("0");
+        let processor = processor_for_track(track.clone());
+        let reader = processor
+            .get_property("readable")
+            .call_method("getReader", vec![]);
+        let (ok, read) = settle(reader.call_method("read", vec![]));
+        assert!(ok, "{}", read.get_property("message").to_js_string());
+        let audio = read.get_property("value");
+        assert!(w3cos_core::class::instance_of(
+            &audio,
+            &crate::webcodecs_web::class_for("AudioData")
+        ));
+        assert_eq!(audio.get_property("format").to_js_string(), "f32");
+        assert_eq!(audio.get_property("numberOfChannels").to_number(), 1.0);
+        assert_eq!(audio.get_property("numberOfFrames").to_number(), 4.0);
+        assert_eq!(audio.get_property("sampleRate").to_number(), 8_000.0);
+        assert_eq!(audio.get_property("timestamp").to_number(), 0.0);
+        assert_eq!(pcm_from_audio_data(&audio), vec![0.25, -0.5, 0.125, -0.125]);
+        assert_eq!(processor.get_property("totalFrames").to_number(), 1.0);
+        assert_eq!(processor.get_property("discardedFrames").to_number(), 0.0);
+        crate::audio_input::push_microphone_samples(&mic.device_key, &[0.5]);
+        let (ok, next) = settle(reader.call_method("read", vec![]));
+        assert!(ok, "{}", next.get_property("message").to_js_string());
+        assert_eq!(pcm_from_audio_data(&next.get_property("value")), vec![0.5]);
+        assert_eq!(processor.get_property("totalFrames").to_number(), 2.0);
+        track.call_method("stop", vec![]);
+        crate::capability_gate::reset();
+        reset();
+    }
+
+    #[test]
+    fn track_processor_does_not_invent_audio_without_pcm() {
+        reset();
+        crate::capability_gate::reset();
+        let video = processor_for_track(track_value("video", "no camera"));
+        let settled = Rc::new(Cell::new(false));
+        let settled_for_callback = Rc::clone(&settled);
+        video
+            .get_property("readable")
+            .call_method("getReader", vec![])
+            .call_method("read", vec![])
+            .call_method(
+                "then",
+                vec![Value::function(move |_, _| {
+                    settled_for_callback.set(true);
+                    Value::Undefined
+                })],
+            );
+        crate::jsdom::drain_microtasks();
+        assert!(!settled.get());
+        assert_eq!(video.get_property("totalFrames").to_number(), 0.0);
+
+        set_devices(devices());
+        crate::capability_gate::grant("microphone");
+        let (ok, stream) = settle(media_devices_value().call_method(
+            "getUserMedia",
+            vec![Value::object(HashMap::from([(
+                "audio".into(),
+                Value::Bool(true),
+            )]))],
+        ));
+        assert!(ok, "{}", stream.get_property("message").to_js_string());
+        let host_track = stream
+            .call_method("getAudioTracks", vec![])
+            .get_property("0");
+        assert!(
+            crate::audio_input::source_for_track(&host_track.get_property("id").to_js_string())
+                .is_none()
+        );
+        let host = processor_for_track(host_track);
+        let host_settled = Rc::new(Cell::new(false));
+        let host_settled_for_callback = Rc::clone(&host_settled);
+        host.get_property("readable")
+            .call_method("getReader", vec![])
+            .call_method("read", vec![])
+            .call_method(
+                "then",
+                vec![Value::function(move |_, _| {
+                    host_settled_for_callback.set(true);
+                    Value::Undefined
+                })],
+            );
+        crate::jsdom::drain_microtasks();
+        assert!(!host_settled.get());
+        assert_eq!(host.get_property("totalFrames").to_number(), 0.0);
+        crate::capability_gate::reset();
+        reset();
     }
 
     #[test]

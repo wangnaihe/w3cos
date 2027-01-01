@@ -6,9 +6,10 @@
 //! and opening a device fails, so `getUserMedia` rejects instead of pretending
 //! a microphone exists.
 //!
-//! Captured PCM lives in a [`PcmQueue`] the audio renderer reads by cursor.
-//! Several `MediaStreamTrack` clones can hear the same samples. The `cpal`
-//! stream is not `Send`, so it stays on a dedicated thread.
+//! Captured PCM lives in a [`PcmQueue`] the audio renderer and
+//! `MediaStreamTrackProcessor` read by independent cursors. Several
+//! `MediaStreamTrack` clones can hear the same samples. The `cpal` stream is
+//! not `Send`, so it stays on a dedicated thread.
 //!
 //! Unit tests never open a device. [`set_microphone_override`] installs a
 //! software microphone and [`push_microphone_samples`] feeds it. Hardware
@@ -286,6 +287,11 @@ impl PcmQueue {
         } else {
             inner.written.saturating_sub(256).max(available)
         }
+    }
+
+    /// Copies every frame still buffered after `cursor` and advances it.
+    pub fn read_available(&self, cursor: &mut u64) -> Vec<f32> {
+        self.read_frames(cursor, usize::MAX / 8)
     }
 
     /// Copies `frames` interleaved frames starting at `cursor` and advances
@@ -660,6 +666,41 @@ pub fn source_for_track(track_id: &str) -> Option<RenderSource> {
             .borrow()
             .get(track_id)
             .map(|binding| binding.source.clone())
+    })
+}
+
+pub fn has_track(track_id: &str) -> bool {
+    TRACKS.with(|tracks| tracks.borrow().contains_key(track_id))
+}
+
+/// Interleaved PCM drained for `MediaStreamTrackProcessor`. Missing tracks
+/// and empty queues yield `None`; this never invents silence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeliveredAudio {
+    pub samples: Vec<f32>,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub timestamp_us: f64,
+}
+
+/// Copies newly written PCM for `track_id` into `cursor`. The first call
+/// starts at [`PcmQueue::start_cursor`]; later calls continue from there.
+pub fn drain_pcm(track_id: &str, cursor: &mut Option<u64>) -> Option<DeliveredAudio> {
+    let source = source_for_track(track_id)?;
+    let channels = source.channels.max(1) as usize;
+    let mut pos = cursor.unwrap_or_else(|| source.queue.start_cursor());
+    let start = pos;
+    let samples = source.queue.read_available(&mut pos);
+    *cursor = Some(pos);
+    let frames = samples.len() / channels;
+    if frames == 0 {
+        return None;
+    }
+    Some(DeliveredAudio {
+        samples,
+        channels: source.channels,
+        sample_rate: source.sample_rate,
+        timestamp_us: start as f64 * 1_000_000.0 / f64::from(source.sample_rate.max(1)),
     })
 }
 
@@ -1134,7 +1175,7 @@ mod tests {
         assert_eq!(queue.read_frames(&mut second, 4), vec![1.0, 2.0, 3.0, 4.0]);
         assert!(queue.read_frames(&mut second, 1).is_empty());
         queue.push_interleaved(&[5.0]);
-        assert_eq!(queue.read_frames(&mut first, 4), vec![3.0, 4.0, 5.0]);
+        assert_eq!(queue.read_available(&mut first), vec![3.0, 4.0, 5.0]);
 
         let capped = PcmQueue::new(1, 4);
         capped.push_interleaved(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
@@ -1157,6 +1198,42 @@ mod tests {
         assert_eq!(opened.queue.read_frames(&mut cursor, 2), vec![0.25, -0.5]);
         push_microphone_samples(&mic.device_key, &[0.125]);
         assert_eq!(opened.queue.read_frames(&mut cursor, 1), vec![0.125]);
+        reset_tracks();
+        reset_overrides();
+    }
+
+    #[test]
+    fn drain_pcm_copies_real_samples_and_stays_empty_without_a_track() {
+        reset_overrides();
+        reset_tracks();
+        let mic = mono_8k();
+        set_microphone_override(Some(vec![mic.clone()]));
+        push_microphone_samples(&mic.device_key, &[0.25, -0.5, 0.125]);
+        let opened = open_microphone(&mic, &CapturePrefs::default()).unwrap();
+        bind_track("proc-1", opened, String::new(), String::new());
+        assert!(has_track("proc-1"));
+        let mut cursor = None;
+        let first = drain_pcm("proc-1", &mut cursor).expect("pcm");
+        assert_eq!(first.channels, 1);
+        assert_eq!(first.sample_rate, 8_000);
+        assert_eq!(first.samples, vec![0.25, -0.5, 0.125]);
+        assert_eq!(first.timestamp_us, 0.0);
+        assert!(drain_pcm("proc-1", &mut cursor).is_none());
+        push_microphone_samples(&mic.device_key, &[0.5]);
+        let second = drain_pcm("proc-1", &mut cursor).expect("more pcm");
+        assert_eq!(second.samples, vec![0.5]);
+        assert_eq!(second.timestamp_us, 3.0 * 1_000_000.0 / 8_000.0);
+        assert!(drain_pcm("missing", &mut None).is_none());
+        reset_tracks();
+        assert!(!has_track("proc-1"));
+        assert!(drain_pcm("proc-1", &mut cursor).is_none());
+
+        let (queue, _) = bind_graph_destination("dest-1", 1, 8);
+        queue.push_interleaved(&[0.5, -0.25]);
+        let mut dest_cursor = None;
+        let dest = drain_pcm("dest-1", &mut dest_cursor).expect("destination pcm");
+        assert_eq!(dest.samples, vec![0.5, -0.25]);
+        assert_eq!(dest.sample_rate, 8);
         reset_tracks();
         reset_overrides();
     }
