@@ -731,6 +731,9 @@ thread_local! {
     /// True after any node stores `namespaceURI` or `localName`. HTML-only
     /// documents skip those probes when choosing a cached prototype.
     static CUSTOM_DOM_NAME: Cell<bool> = const { Cell::new(false) };
+    /// True after any node stores a `parentNode` expando. Ordinary tree
+    /// mutations never do this, so pooled append/remove can skip the map.
+    static PARENT_NODE_EXPANDO: Cell<bool> = const { Cell::new(false) };
 }
 
 thread_local! {
@@ -1139,6 +1142,9 @@ fn element_prop_count() -> usize {
 }
 
 fn get_expando(node: u32, key: &str) -> Option<Value> {
+    if key == "parentNode" && !PARENT_NODE_EXPANDO.with(Cell::get) {
+        return None;
+    }
     if let Some(id) = known_expando(key) {
         return KNOWN_EXPANDS.with(|props| props.borrow().get(&(node, id)).cloned());
     }
@@ -1168,6 +1174,9 @@ fn set_expando(node: u32, key: &str, value: Value) {
     }
     if matches!(key, "namespaceURI" | "localName") {
         CUSTOM_DOM_NAME.with(|flag| flag.set(true));
+    }
+    if key == "parentNode" {
+        PARENT_NODE_EXPANDO.with(|flag| flag.set(true));
     }
     if let Some(id) = known_expando(key) {
         KNOWN_EXPANDS.with(|props| props.borrow_mut().insert((node, id), value));
@@ -1408,15 +1417,30 @@ fn dom_imm_get(node: u32, key: &str) -> Value {
     if let Some(wrapper) = memoized_element(node) {
         return wrapper.get_property(key);
     }
+    // Warmed ordinary `parentNode` reads skip the generic expando/prototype
+    // walk. Overrides still win: a wrapper, a stored expando, or a shape-epoch
+    // change drops this proof and falls through to the full lookup.
+    if key == "parentNode"
+        && !PARENT_NODE_EXPANDO.with(Cell::get)
+        && prototype_lookup_cached_miss(&cached_node_prototype(node), "parentNode")
+    {
+        return computed_parent_node(node);
+    }
     // Own accessors and prototype data win over the builtin surface. An
     // undefined prototype placeholder still falls through to the computed
     // property, matching the element wrapper.
     if let Some(value) = get_expando(node, key) {
         return value;
     }
-    let receiver = Value::dom_node(node, realm_generation());
-    if let Some(inherited) = inherited_prototype_value(node, key, &receiver) {
-        return inherited;
+    let prototype = cached_node_prototype(node);
+    if prototype_lookup_cached_miss(&prototype, key) {
+        // The miss proof already watched this chain. A later override bumps
+        // the shape epoch and falls through to the receiver-based walk.
+    } else {
+        let receiver = Value::dom_node(node, realm_generation());
+        if let Some(inherited) = inherited_prototype_value_from(&prototype, key, &receiver) {
+            return inherited;
+        }
     }
     if let Some(cached) = cached_tree_method(node, key) {
         return cached;
@@ -1488,11 +1512,15 @@ fn fast_imm_computed_set(node: u32, key: &str, value: &Value) -> bool {
     true
 }
 
-fn parent_node_value(node: u32) -> Value {
-    get_expando(node, "parentNode").unwrap_or_else(|| match dom::parent_node(node) {
+fn computed_parent_node(node: u32) -> Value {
+    match dom::parent_node(node) {
         Some(0) => document_value(),
         parent => element_or_null(parent),
-    })
+    }
+}
+
+fn parent_node_value(node: u32) -> Value {
+    get_expando(node, "parentNode").unwrap_or_else(|| computed_parent_node(node))
 }
 
 fn dom_accessor_key<'a>(
@@ -4907,6 +4935,13 @@ fn release_element_subtree(root: u32) {
     if ELEMENT_VALUES.with(|cache| cache.borrow().is_empty()) {
         return;
     }
+    // A detached leaf with no memo cannot hide a descendant wrapper. Skip the
+    // subtree walk that pooled append/remove would otherwise repeat per node.
+    if dom::first_child(root).is_none()
+        && !ELEMENT_VALUES.with(|cache| cache.borrow().contains_key(&root))
+    {
+        return;
+    }
     walk_subtree(root, &mut release_element_wrapper);
 }
 
@@ -6304,6 +6339,12 @@ fn subtree_has_element_memo(root: u32) -> bool {
     if ELEMENT_VALUES.with(|cache| cache.borrow().is_empty()) {
         return false;
     }
+    if ELEMENT_VALUES.with(|cache| cache.borrow().contains_key(&root)) {
+        return true;
+    }
+    if dom::first_child(root).is_none() {
+        return false;
+    }
     let mut found = false;
     walk_subtree(root, &mut |node| {
         if !found {
@@ -6386,9 +6427,41 @@ fn subtree_has_authored_lifecycle_state(root: u32) -> bool {
 /// neither, so removal can avoid materializing every node just to discover
 /// that there is no callback to run.
 fn disconnected_lifecycle_may_be_observable(root: u32) -> bool {
-    crate::custom_elements_web::has_definitions()
-        || subtree_has_element_memo(root)
-        || subtree_has_authored_lifecycle_state(root)
+    if crate::custom_elements_web::has_definitions() {
+        return true;
+    }
+    if subtree_has_element_memo(root) {
+        return true;
+    }
+    // Leaf immediates with a clean builtin prototype cannot run
+    // disconnectedCallback. Authored expandos or a dirty prototype still
+    // take the subtree scan so a later override remains observable.
+    if !LIFECYCLE_EXPANDO_AUTHORED.with(Cell::get)
+        && dom::first_child(root).is_none()
+        && !lifecycle_prototype_observable(root)
+    {
+        return false;
+    }
+    subtree_has_authored_lifecycle_state(root)
+}
+
+fn lifecycle_prototype_observable(node: u32) -> bool {
+    let prototype = cached_node_prototype(node);
+    let identity = prototype.identity_hash();
+    let generation = realm_generation();
+    let epoch = w3cos_core::intrinsics::dom_shape_epoch();
+    LIFECYCLE_PROTOTYPE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != generation || cache.1 != epoch {
+            cache.0 = generation;
+            cache.1 = epoch;
+            cache.2.clear();
+        }
+        *cache
+            .2
+            .entry(identity)
+            .or_insert_with(|| prototype_chain_has_authored_lifecycle(prototype))
+    })
 }
 
 fn insert_child_or_fragment(parent: u32, child: u32, reference: Option<u32>) {
@@ -24825,6 +24898,7 @@ pub fn reset_bridge() {
     LENGTH_SHADOWS.with(|shadows| shadows.borrow_mut().clear());
     ELEMENT_PROPS.with(|c| c.borrow_mut().clear());
     CUSTOM_DOM_NAME.with(|flag| flag.set(false));
+    PARENT_NODE_EXPANDO.with(|flag| flag.set(false));
     LIFECYCLE_EXPANDO_AUTHORED.with(|authored| authored.set(false));
     LIFECYCLE_PROTOTYPE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
