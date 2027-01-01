@@ -3667,6 +3667,8 @@ fn paint_retained_artifact(
         &headless_scroll_shift::ScrollShiftContext,
     >,
 ) -> Result<HeadlessFrame> {
+    #[cfg(feature = "cpu-render")]
+    let _canvas_clear = crate::render_cpu::CanvasClearGuard::enter(artifact.canvas_background);
     let skip_culled = culled_paint_nodes(&artifact);
     let nodes = artifact
         .rect_by_index
@@ -3854,6 +3856,8 @@ fn rasterize_prepared_frame(
     artifact: &PaintArtifact,
     force_cpu: bool,
 ) -> Result<Vec<u8>> {
+    #[cfg(feature = "cpu-render")]
+    let _canvas_clear = crate::render_cpu::CanvasClearGuard::enter(artifact.canvas_background);
     // Only a Skia raster replaces the pixels the streaming snapshot describes.
     #[cfg(all(feature = "cpu-render", feature = "skia"))]
     if !force_cpu {
@@ -8152,5 +8156,31 @@ mod offscreen_skip_resize_band_tests {
         );
         OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(|value| value.set(None));
         OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
+}
+
+#[cfg(all(test, feature = "cpu-render"))]
+mod cpu_canvas_background_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_raster_paints_propagated_canvas_background() {
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::incremental_layout::invalidate();
+        invalidate_retained_frame();
+        crate::jsdom::set_viewport(64.0, 32.0);
+        crate::dom::set_style_property(crate::dom::body_id(), "margin", "0");
+        crate::dom::set_style_property(crate::dom::body_id(), "background", "#0f0f1a");
+
+        let frame = render_document_rgba_cpu(64, 32).expect("CPU frame");
+        assert_eq!(&frame.rgba[0..4], &[15, 15, 26, 255]);
+        assert!(
+            frame
+                .rgba
+                .chunks_exact(4)
+                .all(|pixel| pixel != [11, 18, 32, 255]),
+            "CPU raster must not keep the historical debug clear after canvas propagation"
+        );
     }
 }

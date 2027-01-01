@@ -16,7 +16,10 @@ import time
 import zlib
 
 FIRST_FRAME = b"[W3C OS] first frame presented"
-EXPECTED_COLORS = {(15, 15, 26), (22, 33, 62), (233, 69, 96)}
+# Hello TSX fixture palette from examples/hello-tsx/app.tsx:
+# root background #0f0f1a, secondary button #1a1a2e, accent #e94560.
+# (22, 33, 62) is #16213e from examples/hello/app.json, not this fixture.
+EXPECTED_COLORS = {(15, 15, 26), (26, 26, 46), (233, 69, 96)}
 
 
 def file_record(path):

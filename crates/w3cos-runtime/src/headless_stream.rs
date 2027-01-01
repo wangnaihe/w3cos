@@ -946,6 +946,7 @@ pub(super) fn try_render_early(
     artifact: &PaintArtifact,
     changes: Option<&crate::incremental_layout::PaintChanges>,
 ) -> Result<EarlyRender> {
+    let _canvas_clear = crate::render_cpu::CanvasClearGuard::enter(artifact.canvas_background);
     let previous = take();
     let cpu_raster = force_cpu || cfg!(not(feature = "skia"));
     let state = if cpu_raster {
@@ -1063,6 +1064,7 @@ pub(super) fn render(
     artifact: &PaintArtifact,
     changes: Option<&crate::incremental_layout::PaintChanges>,
 ) -> Result<Vec<u8>> {
+    let _canvas_clear = crate::render_cpu::CanvasClearGuard::enter(artifact.canvas_background);
     let previous = take();
     // Headless checksum frames call render_document_rgba (force_cpu=false);
     // without Skia they still rasterize with the CPU pixmap.

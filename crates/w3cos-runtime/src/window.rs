@@ -4699,6 +4699,8 @@ impl App {
         let now = Instant::now();
         let flat = self.paint_artifact.nodes.as_slice();
         let canvas_background = self.paint_artifact.canvas_background;
+        #[cfg(feature = "cpu-render")]
+        let _canvas_clear = render_cpu::CanvasClearGuard::enter(canvas_background);
 
         let mut style_overrides = animated_style_overrides(flat, &self.animations, now);
         if !direct_skia_present && let Some(hover_idx) = self.hovered_index {
