@@ -1510,27 +1510,25 @@ fn next_artifact_serial() -> u64 {
     SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `W3COS_STREAM_ARTIFACT_INCREMENTAL` (`=0|1|verify`, default `0`): on
+/// `W3COS_STREAM_ARTIFACT_INCREMENTAL` (`=0|1|verify`, default `1`): on
 /// stream frames, allow append-reuse and persistent-node plans to keep an
 /// aligned prefix when the flat tree only grew a dirty suffix (Plan A).
-/// `=verify` also builds the equal-length-only path's neighbor checks more
-/// strictly via the existing append/persist verify hooks where present.
+/// Explicit `=0`/`false`/`no` disables. `=verify` also builds the
+/// equal-length-only path's neighbor checks more strictly via the existing
+/// append/persist verify hooks where present.
 pub(crate) fn stream_artifact_incremental_mode() -> u8 {
     #[cfg(test)]
     if let Some(mode) = STREAM_ARTIFACT_INCREMENTAL_OVERRIDE.with(std::cell::Cell::get) {
         return mode;
     }
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        match std::env::var("W3COS_STREAM_ARTIFACT_INCREMENTAL")
-            .ok()
-            .as_deref()
-        {
-            Some("1" | "true" | "yes") => 1,
-            Some("verify") => 2,
-            _ => 0,
-        }
-    })
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_STREAM_ARTIFACT_INCREMENTAL").as_deref() {
+            Ok("0" | "false" | "no") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        },
+    )
 }
 
 #[cfg(test)]
