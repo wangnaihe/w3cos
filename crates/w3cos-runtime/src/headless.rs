@@ -1874,7 +1874,7 @@ thread_local! {
     /// With `RECYCLED_KINDS`: the box count and the changed ranges of the
     /// frame that replaced their artifact, when that frame used a touched set
     /// (`W3COS_PAINT_KIND_KEEP`).
-    static RECYCLED_CHANGED: RefCell<Option<(usize, Vec<(u32, u32)>)>> = const { RefCell::new(None) };
+    static RECYCLED_CHANGED: RefCell<Option<(usize, Vec<(u32, u32)>, bool)>> = const { RefCell::new(None) };
     /// `W3COS_PAINT_PERSIST_INPLACE`: the whole nodes of the artifact the
     /// last frame replaced (instead of `RECYCLED_KINDS`), and its trimmed
     /// boxes.
@@ -2208,6 +2208,7 @@ fn finish_headless_frame(
     #[cfg_attr(not(feature = "skia"), allow(unused_variables))]
     let changes = crate::incremental_layout::take_paint_changes();
     let mut frame_changed: Option<Vec<(u32, u32)>> = None;
+    let mut frame_no_shift = false;
     let touched_on = crate::paint_artifact::paint_touched_mode() != 0;
     if touched_on {
         // Paint-only UA boxes come after every layout box; a set that does
@@ -2225,6 +2226,9 @@ fn finish_headless_frame(
             .filter(|changes| changes.generation == now && base.map(|base| base + 1) == Some(now))
             .filter(|changes| changes.len == flat.len())
             .cloned();
+        frame_no_shift = touched
+            .as_ref()
+            .is_some_and(|touched| touched.segments.iter().all(|&(_, offset)| offset == 0));
         frame_changed = touched.as_ref().map(|touched| touched.changed.clone());
         crate::paint_artifact::set_paint_touched(touched);
     }
@@ -2251,11 +2255,15 @@ fn finish_headless_frame(
         recycled.len()
     };
     let previous_changed = RECYCLED_CHANGED.with(|slot| slot.borrow_mut().take());
+    let both_no_shift = frame_no_shift
+        && previous_changed
+            .as_ref()
+            .is_some_and(|(_, _, prev_no_shift)| *prev_no_shift);
     // Boxes either of the last two splices touched; the rest keep their kind.
     let dirty = (keep_mode != 0 && recycled_len == frame_len)
         .then_some(())
         .and_then(|()| {
-            let (len, previous) = previous_changed.as_ref()?;
+            let (len, previous, _) = previous_changed.as_ref()?;
             let now = frame_changed.as_ref()?;
             (*len == frame_len).then(|| {
                 let mut dirty = previous.clone();
@@ -2280,10 +2288,15 @@ fn finish_headless_frame(
             {
                 let mut moved = moved.borrow_mut();
                 moved.fill(true);
-                for (slot, node) in nodes.iter_mut().zip(flat) {
-                    slot.parent = node.parent;
-                    slot.sticky_counter_signal = node.sticky_counter_signal;
-                    slot.source_run = node.text_source_run().map(std::sync::Arc::<str>::from);
+                if !both_no_shift {
+                    for (slot, node) in nodes.iter_mut().zip(flat) {
+                        slot.parent = node.parent;
+                        slot.sticky_counter_signal = node.sticky_counter_signal;
+                        let run = node.text_source_run();
+                        if slot.source_run.as_deref() != run {
+                            slot.source_run = run.map(std::sync::Arc::<str>::from);
+                        }
+                    }
                 }
                 for &(start, end) in ranges {
                     for index in start as usize..(end as usize).min(frame_len) {
@@ -2293,6 +2306,12 @@ fn finish_headless_frame(
                         let slot = &mut nodes[index];
                         let kind =
                             crate::paint_artifact::refill_kind(Some(&mut slot.kind), node.kind);
+                        let run = node.text_source_run();
+                        let source_run = if slot.source_run.as_deref() == run {
+                            slot.source_run.take()
+                        } else {
+                            run.map(std::sync::Arc::<str>::from)
+                        };
                         *slot = PaintNode {
                             kind,
                             style: crate::paint_artifact::shared_paint_style(
@@ -2301,7 +2320,7 @@ fn finish_headless_frame(
                             ),
                             parent: node.parent,
                             sticky_counter_signal: node.sticky_counter_signal,
-                            source_run: node.text_source_run().map(std::sync::Arc::<str>::from),
+                            source_run,
                         };
                     }
                 }
@@ -2328,6 +2347,17 @@ fn finish_headless_frame(
                             "[paint-nodes-splice-verify] mismatch: box {index} keep {keep} spliced {}",
                             moved[index]
                         );
+                    }
+                    if keep && both_no_shift {
+                        let slot = &nodes[index];
+                        let node = &flat[index];
+                        if slot.parent != node.parent
+                            || slot.sticky_counter_signal != node.sticky_counter_signal
+                            || slot.source_run.as_deref() != node.text_source_run()
+                        {
+                            mismatched += 1;
+                            eprintln!("[paint-nodes-splice-verify] metadata mismatch: box {index}");
+                        }
                     }
                 }
             }
@@ -2376,7 +2406,10 @@ fn finish_headless_frame(
                 moved.borrow_mut()[index] = true;
                 recycled.parent = node.parent;
                 recycled.sticky_counter_signal = node.sticky_counter_signal;
-                recycled.source_run = node.text_source_run().map(std::sync::Arc::<str>::from);
+                let run = node.text_source_run();
+                if recycled.source_run.as_deref() != run {
+                    recycled.source_run = run.map(std::sync::Arc::<str>::from);
+                }
                 return recycled;
             }
             copied += 1;
@@ -2476,6 +2509,7 @@ fn finish_headless_frame(
                     raw: &raw,
                     stale_trimmed: stale_trimmed.clone(),
                     spliced: spliced_path,
+                    no_paint_only: true,
                 }),
             )
         })
@@ -2930,7 +2964,12 @@ fn finish_headless_frame(
     });
     if let Some(replaced) = replaced {
         let mut old_artifact = replaced.artifact;
-        let old_nodes = std::mem::take(&mut old_artifact.nodes);
+        let mut old_nodes = std::mem::take(&mut old_artifact.nodes);
+        if old_artifact.has_paint_only {
+            old_nodes.retain(|node| !node.is_paint_only());
+        }
+        let old_rects = std::mem::take(&mut old_artifact.rect_by_index);
+        crate::paint_artifact::recycle_rect_by_index(old_rects);
         if splice_mode != 0 {
             let trimmed = old_artifact.persist_trimmed.clone();
             RECYCLED_NODE_VEC.with(|slot| *slot.borrow_mut() = old_nodes);
@@ -2950,7 +2989,8 @@ fn finish_headless_frame(
         if keep_mode != 0
             && let Some(changed) = frame_changed
         {
-            RECYCLED_CHANGED.with(|slot| *slot.borrow_mut() = Some((frame_len, changed)));
+            RECYCLED_CHANGED
+                .with(|slot| *slot.borrow_mut() = Some((frame_len, changed, frame_no_shift)));
         }
     }
 

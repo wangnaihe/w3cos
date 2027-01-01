@@ -1,6 +1,9 @@
 use super::*;
 
-pub(super) fn append(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Option<LayoutRect>>) {
+pub(super) fn append_video_controls(
+    nodes: &mut Vec<PaintNode>,
+    rects: &mut Vec<Option<LayoutRect>>,
+) {
     let hosts = nodes.len();
     for host in 0..hosts {
         let node = &nodes[host];
@@ -34,6 +37,9 @@ pub(super) fn append(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Option<LayoutRe
         });
         rects.push(Some(rect));
     }
+}
+
+pub(super) fn append_overlays(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Option<LayoutRect>>) {
     crate::highlight_web::append_paint_nodes(nodes, rects);
     crate::view_transition_web::append_paint_nodes(nodes, rects);
 }
