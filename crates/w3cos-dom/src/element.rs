@@ -398,26 +398,10 @@ impl Element {
             node.clear_attribute_namespace(index);
         }
         let old_classes = std::mem::replace(&mut node.class_list, new_classes);
-        // Preserve entries shared by the old and new values. Class-name
-        // updates commonly replace one state token while retaining structural
-        // tokens, so removing and re-adding every entry needlessly churns the
-        // selector index. Read the live list in place instead of cloning it.
-        for class in &old_classes {
-            if !doc.get_node(self.id).class_list.contains(class) {
-                doc.remove_from_class_index(self.id, class);
-            }
-        }
-        let current_len = doc.get_node(self.id).class_list.len();
-        for index in 0..current_len {
-            let class = *doc
-                .get_node(self.id)
-                .class_list
-                .get(index)
-                .expect("class list index");
-            if !old_classes.contains(&class) {
-                doc.add_to_class_index(self.id, &class);
-            }
-        }
+        // Class-name writes often swap one token across a large pool. Drop the
+        // class index instead of scanning each old token's id list; the next
+        // class query rebuilds from the live token lists.
+        doc.invalidate_class_index();
         let node = doc.get_node_mut(self.id);
         let value = crate::node::AttrValue::from_atom(whole);
         let index = node
