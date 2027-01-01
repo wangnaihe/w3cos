@@ -35,6 +35,7 @@ pub(super) fn append(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Option<LayoutRe
         rects.push(Some(rect));
     }
     crate::highlight_web::append_paint_nodes(nodes, rects);
+    crate::view_transition_web::append_paint_nodes(nodes, rects);
 }
 
 #[cfg(test)]
