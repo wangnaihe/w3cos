@@ -1358,6 +1358,7 @@ fn persistent_nodes_plan<'a>(
     let tables_all_clean = !tables.is_empty()
         && moved_from.is_none()
         && !table_passes::verify_enabled()
+        && table_pass_spans_mode() != 2
         && previous.persist_tables.as_deref() == Some(&tables)
         && tables.iter().all(|&index| {
             let i = index as usize;
