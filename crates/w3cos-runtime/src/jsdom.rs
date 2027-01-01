@@ -11456,22 +11456,24 @@ fn element_computed_get(node: u32, key: &str) -> Value {
                 } else {
                     Value::Number(1.0)
                 }
+            } else if crate::media_devices_web::element_has_live_audio(node) {
+                Value::Number(4.0)
             } else {
                 get_expando(node, "readyState").unwrap_or(Value::Number(0.0))
             }
         }
         "paused" if matches!(dom::tag_name(node).as_str(), "audio" | "video") => {
             get_expando(node, "paused").unwrap_or_else(|| {
-                Value::Bool(!crate::media_devices_web::element_has_live_preview(node))
+                Value::Bool(!crate::media_devices_web::element_has_live_src_object(node))
             })
         }
         "play" if matches!(dom::tag_name(node).as_str(), "audio" | "video") => func(move |_, _| {
-            if crate::media_devices_web::element_has_live_preview(node) {
+            if crate::media_devices_web::element_has_live_src_object(node) {
                 set_expando(node, "paused", Value::Bool(false));
                 return w3cos_core::promise::resolve(vec![Value::Undefined]);
             }
             w3cos_core::promise::reject(vec![w3cos_core::web::dom_exception_instance(
-                "HTMLMediaElement.play() requires a live camera MediaStream srcObject",
+                "HTMLMediaElement.play() requires a live camera or PCM audio MediaStream srcObject",
                 "NotSupportedError",
             )])
         }),
