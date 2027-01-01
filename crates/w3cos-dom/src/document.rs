@@ -6840,6 +6840,14 @@ impl Document {
         self.with_computed_style_shared_for(id, std::sync::Arc::clone)
     }
 
+    /// Serialize one computed CSS property from the epoch memo without cloning
+    /// the shared `Style`.
+    pub fn computed_style_property(&self, id: NodeId, property: &str) -> String {
+        self.with_computed_style_for(id, |style| {
+            crate::css_style::get_property_from_style(style, property)
+        })
+    }
+
     /// Epoch used by CSSOM computed-style caches. Any cascade, stylesheet, or
     /// inline-style write moves one of these clocks.
     pub fn computed_style_query_epoch(&self) -> (u64, u64, u64) {
