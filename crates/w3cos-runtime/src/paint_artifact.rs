@@ -6422,8 +6422,9 @@ impl PaintArtifact {
         runs: &mut Vec<[u32; 4]>,
         cull_spans: &mut Vec<CullSpan>,
         pending: &mut Option<PendingAppend>,
+        cull_boundary: Option<&[(u32, u32)]>,
     ) -> usize {
-        let end = self.aligned_run_end(start, previous, record, same);
+        let end = self.aligned_run_end(start, previous, record, same, cull_boundary);
         if end == start {
             return start;
         }
@@ -6489,6 +6490,7 @@ impl PaintArtifact {
         previous: &PaintArtifact,
         record: &AppendRecord,
         same: &[bool],
+        cull_boundary: Option<&[(u32, u32)]>,
     ) -> usize {
         let len = self.nodes.len();
         // Past the shared prefix on a growing tree: caller appends freshly.
@@ -6522,13 +6524,25 @@ impl PaintArtifact {
         // Boxes in neither touched range kept their rects and inputs: jump
         // over such a gap at once when its outside parents are the same.
         while end < len {
+            if let Some(cb) = cull_boundary {
+                let pos = cb.partition_point(|&(_, b)| (b as usize) <= end);
+                if cb
+                    .get(pos)
+                    .is_some_and(|&(a, b)| end >= a as usize && end < b as usize)
+                {
+                    break;
+                }
+            }
             if self.touched_gaps
                 && let Some(touched) = self.touched.as_ref()
             {
-                let gap =
+                let mut gap =
                     crate::incremental_layout::ranges_gap_end(&touched.changed, end, len).min(
                         crate::incremental_layout::ranges_gap_end(&touched.moved, end, len),
                     );
+                if let Some(cb) = cull_boundary {
+                    gap = gap.min(crate::incremental_layout::ranges_gap_end(cb, end, len));
+                }
                 if gap > end + 1 && self.gap_parents_same(start, end, same) {
                     let verify = paint_touched_mode() == 2;
                     if !verify || self.gap_matches(start, end, gap, previous, same) {
@@ -7344,12 +7358,20 @@ impl PaintArtifact {
     #[inline(always)]
     fn append_all_reusing_with(&mut self, previous: Option<&PaintArtifact>, inplace: bool) {
         let len = self.nodes.len();
+        let mut cull_scroller_changed = false;
         let base = previous.and_then(|previous| {
             let record = previous.append_record.as_deref()?;
             let prev_len = previous.nodes.len();
+            let scroller_y_same = previous.cull_scroller_y == self.cull_scroller_y;
+            let scroller_y_incremental = !scroller_y_same
+                && self.cull_band.is_some()
+                && previous.cull_band == self.cull_band;
             let cull_ok = previous.cull_band == self.cull_band
-                && previous.cull_scroller_y == self.cull_scroller_y
+                && (scroller_y_same || scroller_y_incremental)
                 && previous.body_index == self.body_index;
+            if cull_ok && scroller_y_incremental {
+                cull_scroller_changed = true;
+            }
             let equal_ok = prev_len == len
                 && record.marks.len() == len
                 && cull_ok
@@ -7448,7 +7470,59 @@ impl PaintArtifact {
         let mut same = vec![false; len];
         let (mut copied, mut appended, mut run_copied) = (0u64, 0u64, 0u64);
         let mut cull_copied = 0u64;
-        let cull_runs = self.cull_band.is_some() && paint_cull_runs_enabled();
+        // When only overflow scroller Y offsets changed, identify the small set
+        // of nodes near the ±PAINT_CULL_EXPAND cull-band edges whose
+        // `overflow_outside_viewport` could have flipped. Aligned runs stop at
+        // these boundary nodes so `copy_append_output` re-evaluates their
+        // display-item culling while all other nodes reuse the previous record.
+        let cull_boundary: Option<Vec<(u32, u32)>> = if cull_scroller_changed
+            && let Some((previous, _)) = base
+            && let Some((top, bottom)) = self.cull_band
+        {
+            let common = len.min(previous.nodes.len());
+            let height = (bottom - top) - 2.0 * PAINT_CULL_EXPAND;
+            let window_sy = top + PAINT_CULL_EXPAND;
+            let margin = 16.0_f32;
+            let mut ranges: Vec<(u32, u32)> = Vec::new();
+            for i in 0..common {
+                let in_now = self.cull_in_scroller.get(i).copied().unwrap_or(false);
+                let in_prev = previous.cull_in_scroller.get(i).copied().unwrap_or(false);
+                if !in_now && !in_prev {
+                    continue;
+                }
+                let old_shift = previous.cull_shift_y.get(i).copied().unwrap_or(0.0);
+                let new_shift = self.cull_shift_y.get(i).copied().unwrap_or(0.0);
+                if in_now != in_prev {
+                    ranges.push((i as u32, i as u32 + 1));
+                    continue;
+                }
+                if old_shift == new_shift {
+                    continue;
+                }
+                let Some(rect) = self.rect_by_index[i] else {
+                    continue;
+                };
+                let old_top = rect.y - old_shift - window_sy;
+                let old_bot = old_top + rect.height;
+                let new_top = rect.y - new_shift - window_sy;
+                let new_bot = new_top + rect.height;
+                let old_out = old_bot < -PAINT_CULL_EXPAND || old_top > height + PAINT_CULL_EXPAND;
+                let new_out = new_bot < -PAINT_CULL_EXPAND || new_top > height + PAINT_CULL_EXPAND;
+                let near_top = (old_bot + PAINT_CULL_EXPAND).abs() <= margin
+                    || (new_bot + PAINT_CULL_EXPAND).abs() <= margin;
+                let near_bot = (old_top - (height + PAINT_CULL_EXPAND)).abs() <= margin
+                    || (new_top - (height + PAINT_CULL_EXPAND)).abs() <= margin;
+                if old_out != new_out || near_top || near_bot {
+                    ranges.push((i as u32, i as u32 + 1));
+                }
+            }
+            crate::incremental_layout::normalize_ranges(&mut ranges);
+            Some(ranges)
+        } else {
+            None
+        };
+        let cull_runs =
+            self.cull_band.is_some() && paint_cull_runs_enabled() && !cull_scroller_changed;
         // Volatile boxes, for the sparse paint diff: a copied run takes the
         // previous build's entries in its range (same inputs, same answer).
         let record_volatile = crate::retained_layers::paint_diff_sparse_mode() != 0;
@@ -7480,6 +7554,7 @@ impl PaintArtifact {
                     &mut runs,
                     &mut cull_spans,
                     &mut pending,
+                    cull_boundary.as_deref(),
                 );
                 if end > index {
                     if volatile_ok && let Some(old) = previous_volatile {

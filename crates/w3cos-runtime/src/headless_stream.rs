@@ -33,7 +33,7 @@ pub(super) fn reuse_stats() -> (u64, u64) {
     REUSE_STATS.with(Cell::get)
 }
 
-/// `W3COS_STREAM_DAMAGE_RELAX` (`=0|1|verify`, default `0`): local damage
+/// `W3COS_STREAM_DAMAGE_RELAX` (`=0|1|verify`, default `1`): local damage
 /// relax on top of stream retained reuse.
 /// - When a scroll shift would fail for a nonuniform backdrop behind the
 ///   scroller, keep pixels outside the scroller clip untouched and repaint
@@ -52,9 +52,9 @@ pub(super) fn stream_damage_relax_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_STREAM_DAMAGE_RELAX").as_deref() {
-            Ok("1" | "true" | "yes") => 1,
+            Ok("0" | "false" | "no") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
