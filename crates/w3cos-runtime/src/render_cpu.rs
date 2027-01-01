@@ -689,9 +689,43 @@ pub(crate) fn render_stream_damage(
     scroll_info: &[Option<(f32, f32, LayoutRect)>],
     rows: (usize, usize),
     scroll: Option<(LayoutRect, f32)>,
+    overlays: &[LayoutRect],
 ) {
+    let mut saved_overlays: Vec<(usize, usize, usize, usize, Vec<u8>)> = Vec::new();
+    if !overlays.is_empty() {
+        let width = pixmap.width() as usize;
+        let height = pixmap.height() as usize;
+        let data = pixmap.data();
+        for rect in overlays {
+            let x0 = (rect.x.floor() as i32).clamp(0, width as i32) as usize;
+            let x1 = ((rect.x + rect.width).ceil() as i32).clamp(0, width as i32) as usize;
+            let y0 = (rect.y.floor() as i32).clamp(0, height as i32) as usize;
+            let y1 = ((rect.y + rect.height).ceil() as i32).clamp(0, height as i32) as usize;
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            let mut bytes = Vec::with_capacity((y1 - y0) * (x1 - x0) * 4);
+            for y in y0..y1 {
+                let start = (y * width + x0) * 4;
+                let end = (y * width + x1) * 4;
+                bytes.extend_from_slice(&data[start..end]);
+            }
+            saved_overlays.push((x0, y0, x1, y1, bytes));
+        }
+    }
     if let Some((rect, delta)) = scroll {
         let _ = shift_scroll_raster(pixmap, rect, delta);
+    }
+    if !saved_overlays.is_empty() {
+        let width = pixmap.width() as usize;
+        let data = pixmap.data_mut();
+        for (x0, y0, x1, y1, bytes) in saved_overlays {
+            let row_bytes = (x1 - x0) * 4;
+            for (row, y) in bytes.chunks_exact(row_bytes).zip(y0..y1) {
+                let start = (y * width + x0) * 4;
+                data[start..start + row_bytes].copy_from_slice(row);
+            }
+        }
     }
     let (top, bottom) = rows;
     if top >= bottom {

@@ -33,12 +33,13 @@ pub(super) fn reuse_stats() -> (u64, u64) {
     REUSE_STATS.with(Cell::get)
 }
 
-/// `W3COS_STREAM_DAMAGE_RELAX` (`=0|1|verify`, default `0`): Plan B on top
-/// of stream retained reuse.
+/// `W3COS_STREAM_DAMAGE_RELAX` (`=0|1|verify`, default `0`): local damage
+/// relax on top of stream retained reuse.
 /// - When a scroll shift would fail for a nonuniform backdrop behind the
 ///   scroller, keep pixels outside the scroller clip untouched and repaint
 ///   the full scroller clip without shifting (safe when the backdrop is not
-///   guaranteed uniform).
+///   guaranteed uniform). Prefer [`stream_interior_shift_mode`] when an
+///   interior shift is acceptable.
 /// - When a journaled box's container style or parent changed locally inside
 ///   the scroller, expand the damage band with old+new ranges instead of
 ///   falling back to a full raster.
@@ -61,6 +62,37 @@ pub(super) fn stream_damage_relax_mode() -> u8 {
 #[cfg(test)]
 thread_local! {
     static DAMAGE_RELAX_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+/// `W3COS_STREAM_INTERIOR_SHIFT` (`=0|1|verify`, default `0`): when a scroll
+/// shift would fail only because the backdrop behind a non-opaque scroller is
+/// nonuniform, still shift pixels **inside** the scroller clip and repaint
+/// only the damage / newly exposed band. Static overlays painted after
+/// the scroller are saved and restored around the shift. Pixels outside the clip stay
+/// untouched. Does **not** zero `shift_delta` or expand to a full-clip
+/// repaint the way [`stream_damage_relax_mode`] soft-nonuniform does.
+///
+/// Default off: incorrect when see-through imaged/rounded backdrop must stay
+/// fixed while content scrolls. `=verify` records a hit and relies on the
+/// retained-reuse pixel compare. Explicit `=1`/`true`/`yes` enables.
+pub(super) fn stream_interior_shift_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = INTERIOR_SHIFT_OVERRIDE.with(Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_STREAM_INTERIOR_SHIFT").as_deref() {
+            Ok("1" | "true" | "yes") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static INTERIOR_SHIFT_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
 }
 
 pub(super) fn prepared_list_reuse_mode() -> u8 {
@@ -584,6 +616,7 @@ fn rasterize_stream_damage(
     top: usize,
     bottom: usize,
     delta: f32,
+    overlays: &[LayoutRect],
 ) -> std::result::Result<(usize, usize), &'static str> {
     let c = state.clip;
     CPU_PIXMAP.with(|slot| {
@@ -612,6 +645,7 @@ fn rasterize_stream_damage(
                 scroll_info,
                 (top, bottom),
                 (delta != 0.0).then_some((c, delta)),
+                overlays,
             );
             Ok::<(), &'static str>(())
         })?;
@@ -698,14 +732,26 @@ fn try_render(
                 return Err("fixed, sticky or translucent scrolled content");
             }
             if !inside && on_screen && intersects(expanded, c) {
-                check_scroll_overlay_or_bg(
+                if let Err(reason) = check_scroll_overlay_or_bg(
                     kind,
                     style,
                     visual,
                     after_scroller,
                     scroller_opaque,
                     c,
-                )?;
+                ) {
+                    // Interior shift: allow nonuniform backdrop and keep delta.
+                    // Soft full-clip DAMAGE_RELAX lives in try_render_early_inner.
+                    if reason == "nonuniform background behind scroller"
+                        && stream_interior_shift_mode() != 0
+                    {
+                        if stream_interior_shift_mode() == 2 {
+                            w3cos_dom::verify_hit!("W3COS_STREAM_INTERIOR_SHIFT");
+                        }
+                    } else {
+                        return Err(reason);
+                    }
+                }
             }
         }
         if top < bottom && y0 < bottom as f32 && y1 > top as f32 && on_screen {
@@ -716,7 +762,7 @@ fn try_render(
         check_decorated_scroller(state, artifact)?;
     }
 
-    rasterize_stream_damage(state, &selected, scroll_info, top, bottom, delta)
+    rasterize_stream_damage(state, &selected, scroll_info, top, bottom, delta, &[])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -746,17 +792,23 @@ fn try_render_early_inner(
         .is_some_and(|n| n.style.as_style().background.a == 255);
     let mut shift_delta = delta;
     let mut soft_nonuniform = false;
+    let mut interior_shift_nonuniform = false;
+    let mut interior_overlays: Vec<LayoutRect> = Vec::new();
     let scroller_key = (shift_delta != 0.0).then(|| artifact.paint_order_key(state.scroller));
 
     let mut band_candidates: Vec<Node<'_>> = Vec::new();
     let mut touched_tables: Vec<usize> = Vec::new();
-    // Plan B: if a nonuniform backdrop blocks shifting, keep pixels outside
-    // the scroller clip and repaint the whole clip without a shift.
+    // Soft nonuniform (DAMAGE_RELAX): keep pixels outside the scroller clip and
+    // repaint the whole clip without a shift.
+    // Interior shift (INTERIOR_SHIFT): keep the scroll shift inside the clip
+    // and only repaint the damage / exposed band.
     let mut pass = 0;
     loop {
         band_candidates.clear();
         touched_tables.clear();
         soft_nonuniform = false;
+        interior_shift_nonuniform = false;
+        interior_overlays.clear();
         for (idx, rect) in artifact.rect_by_index.iter().enumerate() {
             let Some(rect) = *rect else {
                 continue;
@@ -801,6 +853,33 @@ fn try_render_early_inner(
                         scroller_opaque,
                         c,
                     ) {
+                        if pass == 0 && stream_interior_shift_mode() != 0 {
+                            if reason == "nonuniform background behind scroller" {
+                                // Only ignore a solid full-cover backdrop. A
+                                // background-image / text / rounded fill behind a
+                                // transparent scroller is not shift-invariant.
+                                let cover = visual.x <= c.x
+                                    && visual.y <= c.y
+                                    && visual.x + visual.width >= c.x + c.width
+                                    && visual.y + visual.height >= c.y + c.height;
+                                let solid = !matches!(kind, ComponentKind::Text { .. })
+                                    && style.background_image().is_none()
+                                    && style.border_radius() <= 0.0
+                                    && style.background.a == 255
+                                    && cover;
+                                if solid {
+                                    interior_shift_nonuniform = true;
+                                    continue;
+                                }
+                            }
+                            if reason == "overlay over scrolled content" {
+                                // Keep shifting under static overlays; pixels are
+                                // saved/restored around the clip shift below.
+                                interior_shift_nonuniform = true;
+                                interior_overlays.push(visual);
+                                continue;
+                            }
+                        }
                         if reason == "nonuniform background behind scroller"
                             && stream_damage_relax_mode() != 0
                             && pass == 0
@@ -837,11 +916,24 @@ fn try_render_early_inner(
             pass = 1;
             continue;
         }
+        if interior_shift_nonuniform {
+            if stream_interior_shift_mode() == 2 {
+                w3cos_dom::verify_hit!("W3COS_STREAM_INTERIOR_SHIFT");
+            }
+        }
         break;
     }
 
     if top >= bottom || band_candidates.is_empty() {
-        return rasterize_stream_damage(state, &[], scroll_info, top, bottom, delta);
+        return rasterize_stream_damage(
+            state,
+            &[],
+            scroll_info,
+            top,
+            bottom,
+            delta,
+            &interior_overlays,
+        );
     }
 
     // If any collapsed table intersects the damage band, include all members of
@@ -905,7 +997,15 @@ fn try_render_early_inner(
                 (y0 < bottom as f32 && y1 > top as f32 && on_screen).then_some(item)
             })
             .collect();
-        rasterize_stream_damage(state, &selected, scroll_info, top, bottom, delta)
+        rasterize_stream_damage(
+            state,
+            &selected,
+            scroll_info,
+            top,
+            bottom,
+            delta,
+            &interior_overlays,
+        )
     } else {
         let bidi_replay = crate::bidi_paint::replay(&band_candidates, artifact);
         let selected: Vec<Node<'_>> = bidi_replay
@@ -919,7 +1019,15 @@ fn try_render_early_inner(
                 )
             })
             .collect();
-        rasterize_stream_damage(state, &selected, scroll_info, top, bottom, delta)
+        rasterize_stream_damage(
+            state,
+            &selected,
+            scroll_info,
+            top,
+            bottom,
+            delta,
+            &interior_overlays,
+        )
     }
 }
 
@@ -954,7 +1062,10 @@ pub(super) fn try_render_early(
     } else {
         None
     };
-    let verify = mode() == 2 || prepared_list_reuse_mode() == 2;
+    let verify = mode() == 2
+        || prepared_list_reuse_mode() == 2
+        || stream_damage_relax_mode() == 2
+        || stream_interior_shift_mode() == 2;
     if let (Some(previous), Some(state)) = (previous, state) {
         match try_render_early_inner(
             previous,
