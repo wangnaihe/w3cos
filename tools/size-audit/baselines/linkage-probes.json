@@ -10,11 +10,11 @@
       "features": [],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 12018672,
-          "text_bytes": 7835304,
-          "data_bytes": 3504458,
-          "readonly_data_bytes": 2899897,
-          "gzip_bytes": 5404734,
+          "total_bytes": 12041480,
+          "text_bytes": 7850280,
+          "data_bytes": 3509970,
+          "readonly_data_bytes": 2906913,
+          "gzip_bytes": 5414580,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -31,7 +31,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "Owner-approved baseline refresh after qualified merges: main head e038a43e (through #756). Measured by CI run 52958884620 (artifact 18331385859 size-audit-linkage-probes, zip SHA-256 6a8d6126643a6e37c0b156b2b97c5f09425fd240a620f17cd4ff0a3feb5640d1) on e038a43e, x86_64-unknown-linux-gnu, release-size. Stripped AOT probe 12018672 bytes (+181272 vs previous baseline 11837400). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
+          "note": "Owner-approved baseline refresh after qualified merges: main head 4fa2672e (through #762). Measured by CI run 53020537632 (artifact 18355410971 size-audit-linkage-probes, zip SHA-256 ea1c3b47d28c55850eb42271e524e0dee0a8046f0d6c51b67a186eac5ab739b2) on 4fa2672e, x86_64-unknown-linux-gnu, release-size. Stripped AOT probe 12041480 bytes (+204080 vs previous baseline 11837400). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     },
@@ -42,11 +42,11 @@
       ],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 15452144,
-          "text_bytes": 10014424,
-          "data_bytes": 4561990,
-          "readonly_data_bytes": 3780409,
-          "gzip_bytes": 6959906,
+          "total_bytes": 15471376,
+          "text_bytes": 10029656,
+          "data_bytes": 4563170,
+          "readonly_data_bytes": 3783541,
+          "gzip_bytes": 6970436,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -63,7 +63,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "Owner-approved baseline refresh after qualified merges: main head e038a43e (through #756). Measured by CI run 52958884620 (artifact 18331385859 size-audit-linkage-probes, zip SHA-256 6a8d6126643a6e37c0b156b2b97c5f09425fd240a620f17cd4ff0a3feb5640d1) on e038a43e, x86_64-unknown-linux-gnu, release-size. Stripped dynamic-browser probe 15452144 bytes (+156416 vs previous baseline 15295728). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
+          "note": "Owner-approved baseline refresh after qualified merges: main head 4fa2672e (through #762). Measured by CI run 53020537632 (artifact 18355410971 size-audit-linkage-probes, zip SHA-256 ea1c3b47d28c55850eb42271e524e0dee0a8046f0d6c51b67a186eac5ab739b2) on 4fa2672e, x86_64-unknown-linux-gnu, release-size. Stripped dynamic-browser probe 15471376 bytes (+175648 vs previous baseline 15295728). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     }
