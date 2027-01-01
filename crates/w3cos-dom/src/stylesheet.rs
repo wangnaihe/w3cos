@@ -1612,6 +1612,15 @@ pub fn selector_matches_node_with_target(
     // attributes/functions take the existing group-aware path, while a true
     // selector list still preserves its parsing and short-circuit semantics.
     if !selector.contains(',') {
+        // Simple `.class` selectors skip the parse-cache lookup and compare
+        // interned tokens. Anything that is not a plain ASCII class ident
+        // still goes through the cached parser so invalid selectors keep
+        // their SyntaxError behavior.
+        if let Some(class) = simple_ascii_class_selector(selector) {
+            let atom = crate::atom::Atom::intern(class);
+            let node = document.get_node(node);
+            return Ok(node.node_type == NodeType::Element && node.class_list.contains(&atom));
+        }
         let parsed = parse_selector_chain_cached(selector).ok_or(())?;
         if let Some(class) = single_class_selector(&parsed.chain, &parsed.combinators) {
             let node = document.get_node(node);
@@ -2774,6 +2783,24 @@ fn split_selector_group_cached(selector: &str) -> Rc<[Box<str>]> {
     selector_parse_cache::get_or_split(selector, split_selector_group)
 }
 
+/// `.class` with a plain ASCII ident. Leading digits and non-ident bytes stay
+/// on the parser path so `matches(".")` / `matches(".123")` still fail.
+fn simple_ascii_class_selector(selector: &str) -> Option<&str> {
+    let class = selector.strip_prefix('.')?;
+    let bytes = class.as_bytes();
+    let first = *bytes.first()?;
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'-') {
+        return None;
+    }
+    if first == b'-' && bytes.get(1).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    bytes
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        .then_some(class)
+}
+
 fn single_class_selector<'a>(
     chain: &'a [CompoundSelector],
     combinators: &[Combinator],
@@ -3714,6 +3741,12 @@ mod tests {
         assert_eq!(
             selector_matches_node(".inactive", &document, target.id),
             Ok(true)
+        );
+        assert_eq!(selector_matches_node(".", &document, target.id), Err(()));
+        assert_eq!(selector_matches_node(".123", &document, target.id), Err(()));
+        assert_eq!(
+            selector_matches_node(".inactive.extra", &document, target.id),
+            Ok(false)
         );
         target.set_attribute(&mut document, "data-state", "ready");
         assert_eq!(

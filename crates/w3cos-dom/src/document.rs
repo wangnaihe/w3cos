@@ -2894,6 +2894,16 @@ impl Document {
         index.insert(new_id, node_id);
     }
 
+    /// Drop the live class index so the next class query rebuilds it.
+    ///
+    /// `className` replacement commonly swaps one token on every node. Walking
+    /// the old token's id list on each write is quadratic in a uniform pool;
+    /// a later `getElementsByClassName` / `querySelector(".class")` rebuilds
+    /// once from the live token lists.
+    pub(crate) fn invalidate_class_index(&self) {
+        self.class_index_ready.set(false);
+    }
+
     pub(crate) fn add_to_class_index(&mut self, node_id: NodeId, class: &Atom) {
         if !self.class_index_ready.get() {
             return;

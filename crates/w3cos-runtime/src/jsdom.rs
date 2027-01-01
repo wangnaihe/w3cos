@@ -734,6 +734,10 @@ thread_local! {
     /// True after any node stores a `parentNode` expando. Ordinary tree
     /// mutations never do this, so pooled append/remove can skip the map.
     static PARENT_NODE_EXPANDO: Cell<bool> = const { Cell::new(false) };
+    /// True after any unknown-key expando is stored. Ordinary class/matches
+    /// loops never do this, so `className` / `namespaceURI` probes can skip
+    /// the nested map.
+    static ELEMENT_PROPS_USED: Cell<bool> = const { Cell::new(false) };
 }
 
 thread_local! {
@@ -1137,6 +1141,24 @@ fn class_name_value(node: u32) -> Value {
     value
 }
 
+fn remember_class_name_value(node: u32, value: Value) {
+    CLASS_NAME_CACHE.with(|cache| {
+        cache.borrow_mut().insert(node, value);
+    });
+}
+
+/// Apply an HTML `className` assignment and reuse the assigned string when it
+/// is already the serialized token list. The paired class-matches loop writes
+/// `"bench active"` / `"bench inactive"` and immediately reads `className`.
+fn set_html_class_name(node: u32, value: &Value) {
+    with_value_text(value, |text| {
+        dom::set_attribute(node, "class", text);
+        if value.as_js_string().is_some() && dom::class_name(node) == text {
+            remember_class_name_value(node, value.clone());
+        }
+    });
+}
+
 fn element_prop_count() -> usize {
     ELEMENT_PROPS.with(|props| props.borrow().values().map(|entries| entries.len()).sum())
 }
@@ -1147,6 +1169,9 @@ fn get_expando(node: u32, key: &str) -> Option<Value> {
     }
     if let Some(id) = known_expando(key) {
         return KNOWN_EXPANDS.with(|props| props.borrow().get(&(node, id)).cloned());
+    }
+    if !ELEMENT_PROPS_USED.with(Cell::get) {
+        return None;
     }
     ELEMENT_PROPS.with(|props| {
         props
@@ -1182,6 +1207,7 @@ fn set_expando(node: u32, key: &str, value: Value) {
         KNOWN_EXPANDS.with(|props| props.borrow_mut().insert((node, id), value));
         return;
     }
+    ELEMENT_PROPS_USED.with(|flag| flag.set(true));
     ELEMENT_PROPS.with(|props| {
         props
             .borrow_mut()
@@ -1426,6 +1452,15 @@ fn dom_imm_get(node: u32, key: &str) -> Value {
     {
         return computed_parent_node(node);
     }
+    // Warmed ordinary HTML `className` reads skip the generic expando/SVG
+    // probe. A wrapper, stored override, custom namespace, or shape-epoch
+    // change drops this proof and falls through to the full lookup.
+    if key == "className"
+        && !CUSTOM_DOM_NAME.with(Cell::get)
+        && prototype_lookup_cached_miss(&cached_node_prototype(node), "className")
+    {
+        return class_name_value(node);
+    }
     // Own accessors and prototype data win over the builtin surface. An
     // undefined prototype placeholder still falls through to the computed
     // property, matching the element wrapper.
@@ -1473,6 +1508,15 @@ fn dom_imm_set(node: u32, key: &str, value: Value) -> bool {
         wrapper.set_property(key, value);
         return true;
     }
+    // Warmed ordinary HTML `className` writes skip the setter-key walk when
+    // the prototype chain has already proven that setter is absent.
+    if key == "className"
+        && !CUSTOM_DOM_NAME.with(Cell::get)
+        && prototype_lookup_cached_miss(&cached_node_prototype(node), "__w3cos_setter_className")
+    {
+        set_html_class_name(node, &value);
+        return true;
+    }
     let mut setter_buf = [0u8; 96];
     let setter_key = dom_accessor_key(&mut setter_buf, "__w3cos_setter_", key);
     let receiver = Value::dom_node(node, realm_generation());
@@ -1508,7 +1552,7 @@ fn fast_imm_computed_set(node: u32, key: &str, value: &Value) -> bool {
     if key != "className" {
         return false;
     }
-    with_value_text(value, |text| dom::set_attribute(node, "class", text));
+    set_html_class_name(node, value);
     true
 }
 
@@ -1675,6 +1719,7 @@ thread_local! {
 fn cached_node_prototype(node: u32) -> Value {
     thread_local! {
         static DIV_PROTO: RefCell<Option<(u32, Value)>> = const { RefCell::new(None) };
+        static SPAN_PROTO: RefCell<Option<(u32, Value)>> = const { RefCell::new(None) };
         static OTHER: RefCell<(u32, HashMap<(u16, &'static str), Value>)> =
             RefCell::new((0, HashMap::new()));
     }
@@ -1687,7 +1732,12 @@ fn cached_node_prototype(node: u32) -> Value {
     }
     let generation = realm_generation();
     let node_type = dom::node_type(node);
-    if node_type == 1 && dom::tag_is(node, "div") {
+    let tag = if node_type == 1 {
+        dom::tag_static(node)
+    } else {
+        ""
+    };
+    if tag == "div" {
         return DIV_PROTO.with(|slot| {
             if let Some((owner, prototype)) = slot.borrow().as_ref()
                 && *owner == generation
@@ -1699,11 +1749,18 @@ fn cached_node_prototype(node: u32) -> Value {
             prototype
         });
     }
-    let tag = if node_type == 1 {
-        dom::tag_static(node)
-    } else {
-        ""
-    };
+    if tag == "span" {
+        return SPAN_PROTO.with(|slot| {
+            if let Some((owner, prototype)) = slot.borrow().as_ref()
+                && *owner == generation
+            {
+                return prototype.clone();
+            }
+            let prototype = element_prototype(node);
+            *slot.borrow_mut() = Some((generation, prototype.clone()));
+            prototype
+        });
+    }
     let key = (node_type, tag);
     OTHER.with(|cache| {
         {
@@ -2390,7 +2447,10 @@ fn fast_default_location_hash(owner_document: &Value) -> Option<Value> {
 
 fn matches_on_selector_hash(node: u32, args: &[Value], sel: &str, hash: &str) -> Value {
     let target_id = hash.strip_prefix('#').filter(|target| !target.is_empty());
-    if sel.contains(":popover-open") || sel.contains(":modal") || sel.contains(":focus") {
+    // Simple class selectors have no colon, so skip the runtime-state scans.
+    if sel.contains(':')
+        && (sel.contains(":popover-open") || sel.contains(":modal") || sel.contains(":focus"))
+    {
         let parts = selector_chain_parts(sel);
         if parts.is_empty() {
             dom_exception("Invalid selector", "SyntaxError");
@@ -3151,7 +3211,12 @@ fn fast_set_data_str(object: &Value, name: &str, text: &str) -> bool {
     };
     match name {
         "id" => dom::set_attribute(node, "id", text),
-        "className" => dom::set_attribute(node, "class", text),
+        "className" => {
+            dom::set_attribute(node, "class", text);
+            if dom::class_name(node) == text {
+                remember_class_name_value(node, Value::string(text));
+            }
+        }
         "textContent" => apply_text_content(node, text),
         _ => return false,
     }
@@ -10317,8 +10382,9 @@ fn caret_position_from_point(x: f32, y: f32) -> Value {
 }
 
 fn is_svg_node(node: u32) -> bool {
-    get_expando(node, "namespaceURI")
-        .is_some_and(|namespace| namespace.to_js_string() == "http://www.w3.org/2000/svg")
+    CUSTOM_DOM_NAME.with(Cell::get)
+        && get_expando(node, "namespaceURI")
+            .is_some_and(|namespace| namespace.to_js_string() == "http://www.w3.org/2000/svg")
 }
 
 fn svg_number_attribute(node: u32, name: &str, default: f64) -> f64 {
@@ -13681,7 +13747,7 @@ fn element_computed_set(node: u32, key: &str, value: Value) -> bool {
         "name" if dom::tag_name(node) == "slot" => {
             dom::set_attribute(node, "name", &value.to_js_string())
         }
-        "className" => with_value_text(&value, |text| dom::set_attribute(node, "class", text)),
+        "className" => set_html_class_name(node, &value),
         "style" => apply_html_attribute(node, "style", &value.to_js_string()),
         // Web IDL exposes Element.classList as a readonly [SameObject]
         // attribute. Assignment is ignored rather than replacing the live
@@ -24984,6 +25050,7 @@ pub fn reset_bridge() {
     COLLECTION_ROOTS.with(|roots| roots.borrow_mut().clear());
     LENGTH_SHADOWS.with(|shadows| shadows.borrow_mut().clear());
     ELEMENT_PROPS.with(|c| c.borrow_mut().clear());
+    ELEMENT_PROPS_USED.with(|flag| flag.set(false));
     CUSTOM_DOM_NAME.with(|flag| flag.set(false));
     PARENT_NODE_EXPANDO.with(|flag| flag.set(false));
     LIFECYCLE_EXPANDO_AUTHORED.with(|authored| authored.set(false));
@@ -29553,6 +29620,15 @@ mod tests {
             "even simple selectors must retain observable property reads"
         );
 
+        let invalid =
+            w3cos_core::catch_js(|| element.call_method("matches", vec![Value::string(".123")]))
+                .unwrap_err();
+        assert_eq!(invalid.get_property("name"), Value::string("SyntaxError"));
+        let dotted =
+            w3cos_core::catch_js(|| element.call_method("matches", vec![Value::string(".")]))
+                .unwrap_err();
+        assert_eq!(dotted.get_property("name"), Value::string("SyntaxError"));
+
         let order = Rc::new(RefCell::new(Vec::new()));
         let observed = Rc::clone(&order);
         document.set_property(
@@ -29851,6 +29927,19 @@ mod tests {
             .get_property("attributes")
             .call_method("removeNamedItem", vec![Value::string("class")]);
         assert_eq!(element.get_property("className").to_js_string(), "");
+
+        let assigned = Value::string("bench active");
+        element.set_property("className", assigned.clone());
+        assert!(
+            element.get_property("className").strict_eq(&assigned),
+            "a normalized className assignment should reuse the interned string"
+        );
+        element.set_property("className", Value::string("bench  active"));
+        assert_eq!(
+            element.get_property("className").to_js_string(),
+            "bench active",
+            "className getter still serializes collapsed whitespace"
+        );
     }
 
     #[test]
