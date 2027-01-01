@@ -1126,6 +1126,13 @@ APIs. Work is ordered by common npm usage, not by number of Rust modules.
 - [x] Make unavailable host window/dialog controls, deprecated
   `document.execCommand()`, beacon, and vibration APIs emit one-time warnings
   while preserving browser-compatible fallback return shapes.
+- [x] Desktop `window.alert` / `window.confirm` / `window.prompt` through
+  `host-window-dialogs` (Linux zenity/kdialog, macOS `NSAlert`, Windows
+  `MessageBoxW` / Win32 prompt) return the user's actual choice or entered
+  text. A missing adapter, display, or dialog tool keeps the existing
+  warning/fallback and does not invent a confirmation or prompt result.
+  Host injection remains for tests. Window controls, `sendBeacon`, and
+  `vibrate` remain warning fallbacks.
 - [x] Replace simplified Web API thenables with the shared Promise engine so
   async DOM APIs preserve microtask scheduling and chainable
   `then()`/`catch()`/`finally()` results.

@@ -8,7 +8,7 @@ description = "W3C OS native runtime — layout engine, renderer, window manager
 autobins = false
 
 [features]
-default = ["gpu", "cpu-render", "skia", "web-graphics-advanced", "web-media-advanced", "web-gamepad", "web-device-access", "web-sensors", "web-serial", "web-midi", "web-geolocation", "web-bluetooth", "host-tray", "host-keyring", "host-file-picker", "host-speech-synthesis", "host-eyedropper", "host-badging", "host-web-share", "host-media-session", "host-permissions", "webnn-extended", "image-png", "image-jpeg", "image-webp", "image-gif", "image-bmp", "image-ico"]
+default = ["gpu", "cpu-render", "skia", "web-graphics-advanced", "web-media-advanced", "web-gamepad", "web-device-access", "web-sensors", "web-serial", "web-midi", "web-geolocation", "web-bluetooth", "host-tray", "host-keyring", "host-file-picker", "host-speech-synthesis", "host-eyedropper", "host-badging", "host-web-share", "host-media-session", "host-permissions", "host-window-dialogs", "webnn-extended", "image-png", "image-jpeg", "image-webp", "image-gif", "image-bmp", "image-ico"]
 gpu = ["dep:vello", "dep:skrifa", "dep:pollster", "dep:bytemuck"]
 cpu-render = ["dep:tiny-skia", "dep:softbuffer"]
 skia = ["dep:skia-safe", "skia-safe/svg", "dep:rustybuzz", "dep:unicode-ccc"]
@@ -104,6 +104,12 @@ host-permissions = [
     "dep:objc2-core-location",
     "dep:windows",
 ]
+# Desktop `window.alert` / `window.confirm` / `window.prompt`. Linux talks to
+# zenity/kdialog as a process (no GTK, no extra crates). macOS uses NSAlert
+# (objc2 + AppKit). Windows uses MessageBoxW and a small Win32 prompt.
+# Ordinary AOT linkage leaves this off. The crate `default` set and
+# `w3cos-shell` turn it back on.
+host-window-dialogs = ["dep:objc2_06", "dep:objc2-foundation"]
 # CPU `reshape` / `softmax` / `gemm` / `conv2d` on the existing WebNN backend.
 # Ordinary AOT linkage leaves this off. The crate `default` set and
 # `w3cos-shell` turn it on. A `default-features = false` build, including a

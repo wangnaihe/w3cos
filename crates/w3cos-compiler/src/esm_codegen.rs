@@ -4666,6 +4666,7 @@ mod tests {
         assert!(!manifest.contains("host-web-share"));
         assert!(!manifest.contains("host-media-session"));
         assert!(!manifest.contains("host-permissions"));
+        assert!(!manifest.contains("host-window-dialogs"));
         assert!(!manifest.contains("host-tray"));
         assert!(!manifest.contains("host-keyring"));
         assert!(!manifest.contains("webnn-extended"));
@@ -9501,6 +9502,16 @@ export function hostFallbackShape() {
     typeof window.alert("x") + ":" + window.confirm("x") + ":" +
     (window.prompt("x") === null);
 }
+export function hostWindowDialogsAlertShape() {
+  return typeof window.alert("shown");
+}
+export function hostWindowDialogsConfirmShape() {
+  return window.confirm("ok?");
+}
+export function hostWindowDialogsPromptShape() {
+  const value = window.prompt("name", "Ada");
+  return value === null ? "null" : String(value);
+}
 export function unsupportedShape() {
   const exception = new DOMException("stopped", "AbortError");
   const cloned = structuredClone(exception);
@@ -11152,6 +11163,44 @@ fn main() {
         matches_js_string!(&r, s, s == "false:false:false:false:undefined:false:true"),
         "host APIs preserve browser-compatible popup and unavailable-adapter fallback shapes: {r:?}"
     );
+    w3cos_runtime::window_dialogs_host::reset();
+    w3cos_runtime::window_dialogs_host::install_alert_ok();
+    let r = m0::m0_hostWindowDialogsAlertShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "undefined"),
+        "window.alert host injection shows the dialog: {r:?}"
+    );
+    w3cos_runtime::window_dialogs_host::install_confirm(true);
+    let r = m0::m0_hostWindowDialogsConfirmShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "true"),
+        "window.confirm host injection returns the user's answer: {r:?}"
+    );
+    w3cos_runtime::window_dialogs_host::install_prompt(Some("Ada Lovelace"));
+    let r = m0::m0_hostWindowDialogsPromptShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "Ada Lovelace"),
+        "window.prompt host injection returns the entered text: {r:?}"
+    );
+    w3cos_runtime::window_dialogs_host::install_confirm(false);
+    let r = m0::m0_hostWindowDialogsConfirmShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "false"),
+        "window.confirm host-injected cancel is false: {r:?}"
+    );
+    w3cos_runtime::window_dialogs_host::install_prompt(None);
+    let r = m0::m0_hostWindowDialogsPromptShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "null"),
+        "window.prompt host-injected cancel is null: {r:?}"
+    );
+    w3cos_runtime::window_dialogs_host::install_unavailable();
+    let r = m0::m0_hostWindowDialogsConfirmShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "false"),
+        "window.confirm without a host adapter keeps the false fallback: {r:?}"
+    );
+    w3cos_runtime::window_dialogs_host::reset();
     let r = m0::m0_unsupportedShape(vec![]);
     assert!(
         matches_js_string!(&r, s, s == "function:true:AbortError:stopped:20:AbortError: stopped:20:20:true:20:function:undefined"),

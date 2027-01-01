@@ -5,7 +5,8 @@
         feature = "host-speech-synthesis",
         feature = "host-web-share",
         feature = "host-media-session",
-        feature = "host-permissions"
+        feature = "host-permissions",
+        feature = "host-window-dialogs"
     )
 ))]
 extern crate objc2_06 as objc2;
@@ -271,6 +272,7 @@ pub mod webnn_web;
 pub mod webrtc_web;
 pub mod websocket;
 pub mod webxr_web;
+pub mod window_dialogs_host;
 pub mod worker;
 #[cfg(feature = "dynamic-js")]
 pub(crate) mod worker_realm;
