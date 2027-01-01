@@ -140,13 +140,29 @@ pub(super) struct State {
     clip_only: u64,
 }
 
+struct ScanCache {
+    generation: u64,
+    len: usize,
+    width: u32,
+    height: u32,
+    scroller: usize,
+    host: u32,
+    offset: (f32, f32),
+    clip: LayoutRect,
+    window_scroll: (f32, f32),
+    clip_only: u64,
+    on_screen: Vec<usize>,
+}
+
 thread_local! {
     static STATE: Cell<Option<State>> = const { Cell::new(None) };
     static SCRATCH: RefCell<Option<tiny_skia::Pixmap>> = const { RefCell::new(None) };
+    static SCAN_CACHE: RefCell<Option<ScanCache>> = const { RefCell::new(None) };
 }
 
 pub(super) fn clear() {
     STATE.with(|s| s.set(None));
+    SCAN_CACHE.with(|c| *c.borrow_mut() = None);
 }
 
 pub(super) fn restore(state: Option<State>) {
@@ -860,20 +876,49 @@ fn try_render_early_inner(
 
     let mut band_candidates: Vec<Node<'_>> = Vec::new();
     let mut touched_tables: Vec<usize> = Vec::new();
-    // Soft nonuniform (DAMAGE_RELAX): keep pixels outside the scroller clip and
-    // repaint the whole clip without a shift.
-    // Interior shift (INTERIOR_SHIFT): keep the scroll shift inside the clip
-    // and only repaint the damage / exposed band.
-    let mut pass = 0;
-    loop {
-        band_candidates.clear();
-        touched_tables.clear();
-        soft_nonuniform = false;
-        interior_shift_nonuniform = false;
-        interior_overlays.clear();
-        glyph_patches.clear();
-        for (idx, rect) in artifact.rect_by_index.iter().enumerate() {
-            let Some(rect) = *rect else {
+    let mut next_on_screen: Vec<usize> = Vec::new();
+    // Fast path for steady no-scroll frames: reuse the previous frame's
+    // on-screen node index list and only re-check journaled dirty/moved/tail
+    // nodes plus the ~50-200 on-screen nodes instead of scanning all ~24k.
+    let cached_on_screen = if shift_delta == 0.0 {
+        changes.and_then(|ch| {
+            SCAN_CACHE.with(|slot| {
+                let borrow = slot.borrow();
+                let cache = borrow.as_ref()?;
+                (cache.generation == previous.generation
+                    && cache.len == ch.base_len
+                    && cache.width == state.width
+                    && cache.height == state.height
+                    && cache.scroller == state.scroller
+                    && cache.host == state.host
+                    && cache.offset == state.offset
+                    && cache.clip == state.clip
+                    && cache.window_scroll == state.window_scroll
+                    && cache.clip_only == state.clip_only)
+                    .then(|| cache.on_screen.clone())
+            })
+        })
+    } else {
+        None
+    };
+    if let (Some(mut cached), Some(ch)) = (cached_on_screen, changes) {
+        let len = artifact.nodes.len();
+        cached.retain(|&i| i < len);
+        let mut dirty_indices: Vec<usize> = ch
+            .changed
+            .iter()
+            .chain(&ch.moved)
+            .flat_map(|&(a, b)| a as usize..(b as usize).min(len))
+            .collect();
+        if len > ch.base_len {
+            dirty_indices.extend(ch.base_len..len);
+        }
+        dirty_indices.sort_unstable();
+        dirty_indices.dedup();
+        // Check dirty nodes for plain/simple and update on_screen membership.
+        let mut dirty_on_screen: Vec<usize> = Vec::new();
+        for &idx in &dirty_indices {
+            let Some(rect) = artifact.rect_by_index.get(idx).copied().flatten() else {
                 continue;
             };
             let Some(node) = artifact.nodes.get(idx) else {
@@ -884,104 +929,38 @@ fn try_render_early_inner(
             if !plain(kind) {
                 return Err("dynamic or replaced paint content");
             }
-            let (visual, expanded, y0, y1, on_screen) =
+            let (_visual, _expanded, _y0, _y1, on_screen) =
                 node_visual_bounds(idx, rect, style, state, scroll_info, artifact);
-            if on_screen && !simple(style) {
-                return Err("visible paint effect");
+            if on_screen {
+                if !simple(style) {
+                    return Err("visible paint effect");
+                }
+                dirty_on_screen.push(idx);
             }
-            if shift_delta != 0.0 && idx != state.scroller {
-                let inside = scrolled_by(layout_results, idx, state.scroller)?;
-                if inside
-                    && (matches!(style.position, Position::Fixed | Position::Sticky)
-                        || style.opacity < 0.999)
-                {
-                    return Err("fixed, sticky or translucent scrolled content");
-                }
-                // Cross-zero glyph rounding: fontdue rounds halves away from zero,
-                // so a glyph whose origin crosses y=0 when shifted by integer delta
-                // can differ by 1px from a full raster. Repaint that small strip.
-                if inside && on_screen && matches!(kind, ComponentKind::Text { .. }) {
-                    let band_h = (style.font_size * 1.5).max(16.0);
-                    let (gy0, gy1) = if shift_delta > 0.0 {
-                        (0.0f32, band_h)
-                    } else {
-                        (-shift_delta, -shift_delta + band_h)
-                    };
-                    let vy0 = visual.y;
-                    let vy1 = visual.y + visual.height.max(style.font_size);
-                    if vy0 < gy1 && vy1 > gy0 && vy0 < gy0 + style.font_size {
-                        let rx0 = (visual.x - 2.0).max(c.x);
-                        let rx1 = (visual.x + visual.width + 2.0).min(c.x + c.width);
-                        let ry0 = (vy0 - 2.0).max(gy0).max(c.y);
-                        let ry1 = (vy1 + 2.0).min(gy1).min(c.y + c.height);
-                        if rx0 < rx1 && ry0 < ry1 {
-                            glyph_patches.push(LayoutRect {
-                                x: rx0,
-                                y: ry0,
-                                width: rx1 - rx0,
-                                height: ry1 - ry0,
-                            });
-                        }
-                    }
-                }
-                if !inside && on_screen && intersects(expanded, c) {
-                    if style.border_collapse()
-                        && crate::table_paint::owner(artifact, idx, style).is_some()
-                    {
-                        return Err("collapsed table outside scroller");
-                    }
-                    let key = artifact.paint_order_key(idx);
-                    let scroller_key = scroller_key.unwrap_or(&[]);
-                    let after_scroller =
-                        key > scroller_key || (key == scroller_key && idx > state.scroller);
-                    if let Err(reason) = check_scroll_overlay_or_bg(
-                        kind,
-                        style,
-                        visual,
-                        after_scroller,
-                        scroller_opaque,
-                        c,
-                    ) {
-                        let mut handled = false;
-                        if pass == 0 && stream_interior_shift_mode() != 0 {
-                            if reason == "nonuniform background behind scroller" {
-                                // Only ignore a solid full-cover backdrop. A
-                                // background-image / text / rounded fill behind a
-                                // transparent scroller is not shift-invariant.
-                                let cover = visual.x <= c.x
-                                    && visual.y <= c.y
-                                    && visual.x + visual.width >= c.x + c.width
-                                    && visual.y + visual.height >= c.y + c.height;
-                                let solid = !matches!(kind, ComponentKind::Text { .. })
-                                    && !has_background_image(style)
-                                    && style.border_radius() <= 0.0
-                                    && style.background.a == 255
-                                    && cover;
-                                if solid {
-                                    interior_shift_nonuniform = true;
-                                    handled = true;
-                                }
-                            } else if reason == "overlay over scrolled content" {
-                                // Keep shifting under static overlays; repaint the
-                                // overlay rect and its shifted ghost locally.
-                                interior_shift_nonuniform = true;
-                                interior_overlays.push(visual);
-                                handled = true;
-                            }
-                        }
-                        if !handled {
-                            if reason == "nonuniform background behind scroller"
-                                && stream_damage_relax_mode() != 0
-                                && pass == 0
-                            {
-                                soft_nonuniform = true;
-                                break;
-                            }
-                            return Err(reason);
-                        }
-                    }
-                }
+        }
+        // Merge unchanged cached on_screen indices with newly on_screen dirty indices.
+        next_on_screen.reserve(cached.len() + dirty_on_screen.len());
+        for &idx in &cached {
+            if dirty_indices.binary_search(&idx).is_err() {
+                next_on_screen.push(idx);
             }
+        }
+        for &idx in &dirty_on_screen {
+            next_on_screen.push(idx);
+        }
+        next_on_screen.sort_unstable();
+        next_on_screen.dedup();
+        for &idx in &next_on_screen {
+            let Some(rect) = artifact.rect_by_index.get(idx).copied().flatten() else {
+                continue;
+            };
+            let Some(node) = artifact.nodes.get(idx) else {
+                continue;
+            };
+            let kind = &node.kind;
+            let style = node.style.as_style();
+            let (_visual, _expanded, y0, y1, on_screen) =
+                node_visual_bounds(idx, rect, style, state, scroll_info, artifact);
             if top < bottom && y0 < bottom as f32 && y1 > top as f32 && on_screen {
                 band_candidates.push((idx, rect, kind, style));
                 if style.border_collapse() {
@@ -993,27 +972,181 @@ fn try_render_early_inner(
                 }
             }
         }
-        if soft_nonuniform {
-            shift_delta = 0.0;
-            delta = 0.0;
-            let clip_top = (c.y.floor().max(0.0) as usize).min(state.height as usize);
-            let clip_bottom =
-                ((c.y + c.height).ceil().max(0.0) as usize).min(state.height as usize);
-            top = clip_top;
-            bottom = clip_bottom;
-            if stream_damage_relax_mode() == 2 {
-                w3cos_dom::verify_hit!("W3COS_STREAM_DAMAGE_RELAX");
+    } else {
+        // Soft nonuniform (DAMAGE_RELAX): keep pixels outside the scroller clip and
+        // repaint the whole clip without a shift.
+        // Interior shift (INTERIOR_SHIFT): keep the scroll shift inside the clip
+        // and only repaint the damage / exposed band.
+        let mut pass = 0;
+        loop {
+            band_candidates.clear();
+            touched_tables.clear();
+            next_on_screen.clear();
+            soft_nonuniform = false;
+            interior_shift_nonuniform = false;
+            interior_overlays.clear();
+            glyph_patches.clear();
+            for (idx, rect) in artifact.rect_by_index.iter().enumerate() {
+                let Some(rect) = *rect else {
+                    continue;
+                };
+                let Some(node) = artifact.nodes.get(idx) else {
+                    continue;
+                };
+                let kind = &node.kind;
+                let style = node.style.as_style();
+                if !plain(kind) {
+                    return Err("dynamic or replaced paint content");
+                }
+                let (visual, expanded, y0, y1, on_screen) =
+                    node_visual_bounds(idx, rect, style, state, scroll_info, artifact);
+                if on_screen {
+                    if !simple(style) {
+                        return Err("visible paint effect");
+                    }
+                    next_on_screen.push(idx);
+                }
+                if shift_delta != 0.0 && idx != state.scroller {
+                    let inside = scrolled_by(layout_results, idx, state.scroller)?;
+                    if inside
+                        && (matches!(style.position, Position::Fixed | Position::Sticky)
+                            || style.opacity < 0.999)
+                    {
+                        return Err("fixed, sticky or translucent scrolled content");
+                    }
+                    // Cross-zero glyph rounding: fontdue rounds halves away from zero,
+                    // so a glyph whose origin crosses y=0 when shifted by integer delta
+                    // can differ by 1px from a full raster. Repaint that small strip.
+                    if inside && on_screen && matches!(kind, ComponentKind::Text { .. }) {
+                        let band_h = (style.font_size * 1.5).max(16.0);
+                        let (gy0, gy1) = if shift_delta > 0.0 {
+                            (0.0f32, band_h)
+                        } else {
+                            (-shift_delta, -shift_delta + band_h)
+                        };
+                        let vy0 = visual.y;
+                        let vy1 = visual.y + visual.height.max(style.font_size);
+                        if vy0 < gy1 && vy1 > gy0 && vy0 < gy0 + style.font_size {
+                            let rx0 = (visual.x - 2.0).max(c.x);
+                            let rx1 = (visual.x + visual.width + 2.0).min(c.x + c.width);
+                            let ry0 = (vy0 - 2.0).max(gy0).max(c.y);
+                            let ry1 = (vy1 + 2.0).min(gy1).min(c.y + c.height);
+                            if rx0 < rx1 && ry0 < ry1 {
+                                glyph_patches.push(LayoutRect {
+                                    x: rx0,
+                                    y: ry0,
+                                    width: rx1 - rx0,
+                                    height: ry1 - ry0,
+                                });
+                            }
+                        }
+                    }
+                    if !inside && on_screen && intersects(expanded, c) {
+                        if style.border_collapse()
+                            && crate::table_paint::owner(artifact, idx, style).is_some()
+                        {
+                            return Err("collapsed table outside scroller");
+                        }
+                        let key = artifact.paint_order_key(idx);
+                        let scroller_key = scroller_key.unwrap_or(&[]);
+                        let after_scroller =
+                            key > scroller_key || (key == scroller_key && idx > state.scroller);
+                        if let Err(reason) = check_scroll_overlay_or_bg(
+                            kind,
+                            style,
+                            visual,
+                            after_scroller,
+                            scroller_opaque,
+                            c,
+                        ) {
+                            let mut handled = false;
+                            if pass == 0 && stream_interior_shift_mode() != 0 {
+                                if reason == "nonuniform background behind scroller" {
+                                    // Only ignore a solid full-cover backdrop. A
+                                    // background-image / text / rounded fill behind a
+                                    // transparent scroller is not shift-invariant.
+                                    let cover = visual.x <= c.x
+                                        && visual.y <= c.y
+                                        && visual.x + visual.width >= c.x + c.width
+                                        && visual.y + visual.height >= c.y + c.height;
+                                    let solid = !matches!(kind, ComponentKind::Text { .. })
+                                        && !has_background_image(style)
+                                        && style.border_radius() <= 0.0
+                                        && style.background.a == 255
+                                        && cover;
+                                    if solid {
+                                        interior_shift_nonuniform = true;
+                                        handled = true;
+                                    }
+                                } else if reason == "overlay over scrolled content" {
+                                    // Keep shifting under static overlays; repaint the
+                                    // overlay rect and its shifted ghost locally.
+                                    interior_shift_nonuniform = true;
+                                    interior_overlays.push(visual);
+                                    handled = true;
+                                }
+                            }
+                            if !handled {
+                                if reason == "nonuniform background behind scroller"
+                                    && stream_damage_relax_mode() != 0
+                                    && pass == 0
+                                {
+                                    soft_nonuniform = true;
+                                    break;
+                                }
+                                return Err(reason);
+                            }
+                        }
+                    }
+                }
+                if top < bottom && y0 < bottom as f32 && y1 > top as f32 && on_screen {
+                    band_candidates.push((idx, rect, kind, style));
+                    if style.border_collapse() {
+                        if let Some(owner) = crate::table_paint::owner(artifact, idx, style) {
+                            if !touched_tables.contains(&owner) {
+                                touched_tables.push(owner);
+                            }
+                        }
+                    }
+                }
             }
-            pass = 1;
-            continue;
-        }
-        if interior_shift_nonuniform {
-            if stream_interior_shift_mode() == 2 {
-                w3cos_dom::verify_hit!("W3COS_STREAM_INTERIOR_SHIFT");
+            if soft_nonuniform {
+                shift_delta = 0.0;
+                delta = 0.0;
+                let clip_top = (c.y.floor().max(0.0) as usize).min(state.height as usize);
+                let clip_bottom =
+                    ((c.y + c.height).ceil().max(0.0) as usize).min(state.height as usize);
+                top = clip_top;
+                bottom = clip_bottom;
+                if stream_damage_relax_mode() == 2 {
+                    w3cos_dom::verify_hit!("W3COS_STREAM_DAMAGE_RELAX");
+                }
+                pass = 1;
+                continue;
             }
+            if interior_shift_nonuniform {
+                if stream_interior_shift_mode() == 2 {
+                    w3cos_dom::verify_hit!("W3COS_STREAM_INTERIOR_SHIFT");
+                }
+            }
+            break;
         }
-        break;
     }
+    SCAN_CACHE.with(|slot| {
+        *slot.borrow_mut() = Some(ScanCache {
+            generation: state.generation,
+            len: artifact.nodes.len(),
+            width: state.width,
+            height: state.height,
+            scroller: state.scroller,
+            host: state.host,
+            offset: state.offset,
+            clip: state.clip,
+            window_scroll: state.window_scroll,
+            clip_only: state.clip_only,
+            on_screen: next_on_screen,
+        });
+    });
 
     // Build local patch rects for static overlays (overlay rect + shifted ghost)
     // and cross-zero glyph-rounding text strips.
