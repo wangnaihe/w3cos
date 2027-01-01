@@ -709,10 +709,7 @@ pub fn computed_style_query_epoch() -> (u64, u64, u64) {
 }
 
 pub fn computed_style_property(node: u32, property: &str) -> String {
-    with_document(|doc| {
-        let style = doc.computed_style_shared_for(NodeId::from_u32(node));
-        w3cos_dom::css_style::get_property_from_style(&style, property)
-    })
+    with_document(|doc| doc.computed_style_property(NodeId::from_u32(node), property))
 }
 
 pub fn computed_pseudo_style_property(node: u32, pseudo: &str, property: &str) -> String {

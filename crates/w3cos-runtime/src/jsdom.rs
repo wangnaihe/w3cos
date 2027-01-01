@@ -3820,12 +3820,22 @@ fn node_text_content(node: u32) -> Value {
 
 /// camelCase CSS property → kebab-case (`fontSize` → `font-size`).
 fn camel_to_kebab(s: &str) -> String {
+    camel_to_kebab_cow(s).into_owned()
+}
+
+/// Borrow lowercase CSSOM names (`color`, `width`) and allocate only when a
+/// camelCase identifier actually needs rewriting.
+fn camel_to_kebab_cow(s: &str) -> std::borrow::Cow<'_, str> {
     if s == "cssFloat" {
-        return "float".to_string();
+        return std::borrow::Cow::Borrowed("float");
     }
     if !s.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        return s.to_string();
+        return std::borrow::Cow::Borrowed(s);
     }
+    std::borrow::Cow::Owned(camel_to_kebab_owned(s))
+}
+
+fn camel_to_kebab_owned(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
     for (i, c) in s.chars().enumerate() {
         if c.is_ascii_uppercase() {
@@ -15952,7 +15962,7 @@ struct ComputedValueCache {
     epoch: (u32, u64, u64, u64),
     names: Vec<String>,
     ids: HashMap<String, u32>,
-    values: HashMap<(u32, u32), String>,
+    values: HashMap<(u32, u32), Value>,
 }
 
 impl ComputedValueCache {
@@ -15985,6 +15995,10 @@ fn computed_value_cache_allowed(pseudo: Option<&str>, property: &str) -> bool {
 }
 
 fn computed_style_property_value(node: u32, pseudo: Option<&str>, property: &str) -> String {
+    computed_style_property_js_value(node, pseudo, property).to_js_string()
+}
+
+fn computed_style_property_js_value(node: u32, pseudo: Option<&str>, property: &str) -> Value {
     if computed_value_cache_allowed(pseudo, property) {
         let epoch = {
             let style = dom::computed_style_query_epoch();
@@ -16001,7 +16015,9 @@ fn computed_style_property_value(node: u32, pseudo: Option<&str>, property: &str
         }) {
             return value;
         }
-        let value = computed_style_property_value_uncached(node, pseudo, property);
+        let value = Value::string(&computed_style_property_value_uncached(
+            node, pseudo, property,
+        ));
         COMPUTED_VALUE_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             if cache.values.len() >= COMPUTED_VALUE_CACHE_LIMIT {
@@ -16012,7 +16028,9 @@ fn computed_style_property_value(node: u32, pseudo: Option<&str>, property: &str
         });
         return value;
     }
-    computed_style_property_value_uncached(node, pseudo, property)
+    Value::string(&computed_style_property_value_uncached(
+        node, pseudo, property,
+    ))
 }
 
 fn computed_style_property_value_uncached(
@@ -16234,17 +16252,79 @@ fn computed_style_value(node: u32, pseudo: Option<String>) -> Value {
     value
 }
 
-fn build_computed_style_value(node: u32, pseudo: Option<String>) -> Value {
+const COMPUTED_STYLE_NODE: &str = "__w3cos_cs_node";
+const COMPUTED_STYLE_GENERATION: &str = "__w3cos_realm_generation";
+const COMPUTED_STYLE_PSEUDO: &str = "__w3cos_cs_pseudo";
+
+fn computed_style_binding(target: &Value) -> Option<(u32, Option<String>)> {
+    let object = target.as_object()?;
+    let object = object.borrow();
+    let generation = object.own_data(COMPUTED_STYLE_GENERATION)?;
+    if !generation.is_number() || !bridge_realm_is_current(generation.to_u32()) {
+        return None;
+    }
+    let node = object.own_data(COMPUTED_STYLE_NODE)?;
+    if !node.is_number() {
+        return None;
+    }
+    let pseudo = object.own_data(COMPUTED_STYLE_PSEUDO).and_then(|value| {
+        value
+            .as_js_string()
+            .map(|text| text.as_str().to_string())
+            .filter(|text| !text.is_empty())
+    });
+    Some((node.to_u32(), pseudo))
+}
+
+fn computed_style_methods() -> (Value, Value) {
+    thread_local! {
+        static METHODS: RefCell<Option<(u32, Value, Value)>> = const { RefCell::new(None) };
+    }
     let generation = realm_generation();
-    let getter_pseudo = pseudo.clone();
-    let handler = ProxyBuilder::new()
+    METHODS.with(|slot| {
+        if let Some((cached_generation, get_property_value, get_property_priority)) =
+            slot.borrow().clone()
+            && cached_generation == generation
+        {
+            return (get_property_value, get_property_priority);
+        }
+        let get_property_value = func(|this, args| {
+            let Some((node, pseudo)) = computed_style_binding(&this) else {
+                return Value::string("");
+            };
+            let name = arg(&args, 0).to_js_string();
+            let property = camel_to_kebab_cow(&name);
+            computed_style_property_js_value(node, pseudo.as_deref(), property.as_ref())
+        });
+        let get_property_priority = func(|_, _| Value::string(""));
+        *slot.borrow_mut() = Some((
+            generation,
+            get_property_value.clone(),
+            get_property_priority.clone(),
+        ));
+        (get_property_value, get_property_priority)
+    })
+}
+
+fn shared_computed_style_proxy() -> w3cos_core::ProxyHandler {
+    thread_local! {
+        static PROXY: RefCell<Option<w3cos_core::ProxyHandler>> = const { RefCell::new(None) };
+    }
+    PROXY.with(|slot| {
+        if slot.borrow().is_none() {
+            *slot.borrow_mut() = Some(build_computed_style_proxy());
+        }
+        slot.borrow().clone().expect("computed style proxy")
+    })
+}
+
+fn build_computed_style_proxy() -> w3cos_core::ProxyHandler {
+    ProxyBuilder::new()
         .live_target()
-        .get(move |target, key, _| {
-            if !bridge_realm_is_current(generation) {
-                return Value::Undefined;
-            }
-            // Own methods live on the proxy target. Read them directly so a
-            // computed-style property access does not clone the target.
+        .get(|target, key, _| {
+            // Own methods and expandos live on the proxy target. Read them
+            // directly so a computed-style property access does not clone
+            // the target.
             let stored = target
                 .as_object()
                 .map(|object| object.borrow().get_direct(key))
@@ -16252,39 +16332,46 @@ fn build_computed_style_value(node: u32, pseudo: Option<String>) -> Value {
             if !stored.is_undefined() {
                 return stored;
             }
-            let property = camel_to_kebab(key);
-            Value::string(&computed_style_property_value(
-                node,
-                getter_pseudo.as_deref(),
-                &property,
-            ))
+            let Some((node, pseudo)) = computed_style_binding(target) else {
+                return Value::Undefined;
+            };
+            let property = camel_to_kebab_cow(key);
+            computed_style_property_js_value(node, pseudo.as_deref(), property.as_ref())
         })
-        .has(move |target, key| {
+        .has(|target, key| {
             target
                 .as_object()
                 .is_some_and(|object| object.borrow().has_direct(key))
                 || css_property_supported(&camel_to_kebab(key), "initial")
         })
-        .build();
-    let method_pseudo = pseudo;
-    let target = HashMap::from([
-        (
-            "getPropertyValue".to_string(),
-            func(move |_, args| {
-                let property = camel_to_kebab(&arg(&args, 0).to_js_string());
-                Value::string(&computed_style_property_value(
-                    node,
-                    method_pseudo.as_deref(),
-                    &property,
-                ))
-            }),
-        ),
-        (
-            "getPropertyPriority".to_string(),
-            func(|_, _| Value::string("")),
-        ),
-    ]);
-    let value = Value::Object(Rc::new(RefCell::new(JsObject::with_proxy(target, handler))));
+        .build()
+}
+
+fn build_computed_style_value(node: u32, pseudo: Option<String>) -> Value {
+    let generation = realm_generation();
+    let (get_property_value, get_property_priority) = computed_style_methods();
+    let value = if let Some(pseudo) = pseudo.as_deref() {
+        Value::proxied_host_object(
+            &[
+                (COMPUTED_STYLE_NODE, Value::Number(node as f64)),
+                (COMPUTED_STYLE_GENERATION, Value::Number(generation as f64)),
+                (COMPUTED_STYLE_PSEUDO, Value::string(pseudo)),
+                ("getPropertyValue", get_property_value),
+                ("getPropertyPriority", get_property_priority),
+            ],
+            shared_computed_style_proxy(),
+        )
+    } else {
+        Value::proxied_host_object(
+            &[
+                (COMPUTED_STYLE_NODE, Value::Number(node as f64)),
+                (COMPUTED_STYLE_GENERATION, Value::Number(generation as f64)),
+                ("getPropertyValue", get_property_value),
+                ("getPropertyPriority", get_property_priority),
+            ],
+            shared_computed_style_proxy(),
+        )
+    };
     w3cos_core::class::set_prototype_of(
         &value,
         &css_style_declaration_class().get_property("prototype"),
@@ -38822,6 +38909,65 @@ try {
         assert!(!third.strict_eq(&first));
         let before = win.call_method("getComputedStyle", vec![div, Value::string("::before")]);
         assert!(!before.strict_eq(&first));
+        assert_eq!(
+            first
+                .call_method("getPropertyValue", vec![Value::string("width")])
+                .to_js_string(),
+            "7px"
+        );
+        assert_eq!(
+            before
+                .call_method("getPropertyValue", vec![Value::string("width")])
+                .to_js_string()
+                .is_empty(),
+            false
+        );
+    }
+
+    #[test]
+    fn get_computed_style_stays_live_across_class_attribute_and_stylesheet_changes() {
+        setup();
+        set_viewport(800.0, 600.0);
+        let document = document_value();
+        let sheet = document.call_method("createElement", vec![Value::string("style")]);
+        sheet.set_property(
+            "textContent",
+            Value::string(
+                ".live-a{width:11px;color:rgb(1, 2, 3)}.live-b{width:22px;color:rgb(4, 5, 6)}",
+            ),
+        );
+        document
+            .get_property("head")
+            .call_method("appendChild", vec![sheet.clone()]);
+        let div = create_in_body("div");
+        div.set_property("className", Value::string("live-a"));
+        let computed = window_value().call_method("getComputedStyle", vec![div.clone()]);
+        assert_eq!(computed.get_property("width").to_js_string(), "11px");
+        assert_eq!(
+            computed.get_property("color").to_js_string(),
+            "rgb(1, 2, 3)"
+        );
+        div.set_property("className", Value::string("live-b"));
+        assert_eq!(computed.get_property("width").to_js_string(), "22px");
+        assert_eq!(
+            computed.get_property("color").to_js_string(),
+            "rgb(4, 5, 6)"
+        );
+        div.call_method(
+            "setAttribute",
+            vec![Value::string("style"), Value::string("width: 33px")],
+        );
+        assert_eq!(computed.get_property("width").to_js_string(), "33px");
+        sheet.set_property(
+            "textContent",
+            Value::string(".live-b{width:44px;color:rgb(7, 8, 9)}"),
+        );
+        div.call_method("removeAttribute", vec![Value::string("style")]);
+        assert_eq!(computed.get_property("width").to_js_string(), "44px");
+        assert_eq!(
+            computed.get_property("color").to_js_string(),
+            "rgb(7, 8, 9)"
+        );
     }
 
     #[test]
