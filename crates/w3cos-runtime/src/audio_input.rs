@@ -832,8 +832,8 @@ mod native {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
     use super::{
-        register_queue, select_format, CapturePrefs, DeviceSlot, MicError, MicrophoneInfo,
-        OpenedMic, PcmQueue, RateWindow,
+        CapturePrefs, DeviceSlot, MicError, MicrophoneInfo, OpenedMic, PcmQueue, RateWindow,
+        register_queue, select_format,
     };
 
     struct NativeMode {
