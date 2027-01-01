@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -488,8 +488,43 @@ mod rect_fast {
     }
 }
 
+/// Historical CPU debug clear. Direct `render_frame` tests still see this
+/// unless a production paint installs the document canvas color.
+const HISTORICAL_PAGE_BG: [u8; 4] = [11, 18, 32, 255];
+
+thread_local! {
+    /// CSS canvas background for the current CPU raster. Paint-artifact
+    /// construction copies the root/body background here and clears the
+    /// source node's own fill, so the CPU pixmap must start from this color
+    /// rather than the historical debug clear.
+    static CANVAS_CLEAR: Cell<[u8; 4]> = const { Cell::new(HISTORICAL_PAGE_BG) };
+}
+
+/// Install `PaintArtifact::canvas_background` for the current CPU paint.
+pub(crate) struct CanvasClearGuard {
+    previous: [u8; 4],
+}
+
+impl CanvasClearGuard {
+    pub(crate) fn enter(color: Color) -> Self {
+        let previous = CANVAS_CLEAR.with(|cell| cell.replace([color.r, color.g, color.b, color.a]));
+        Self { previous }
+    }
+}
+
+impl Drop for CanvasClearGuard {
+    fn drop(&mut self) {
+        CANVAS_CLEAR.with(|cell| cell.set(self.previous));
+    }
+}
+
+fn page_bg_rgba() -> [u8; 4] {
+    CANVAS_CLEAR.with(Cell::get)
+}
+
 fn page_bg() -> SkColor {
-    SkColor::from_rgba8(11, 18, 32, 255)
+    let [r, g, b, a] = page_bg_rgba();
+    SkColor::from_rgba8(r, g, b, a)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -665,8 +700,8 @@ pub(crate) fn render_stream_damage(
     let scratch = scratch.expect("stream damage scratch");
     let stride = pixmap.width() as usize * 4;
     let range = top * stride..bottom * stride;
-    // page_bg is opaque rgb(11, 18, 32).
-    let bg = [11u8, 18, 32, 255];
+    // Uncovered damage rows use the current canvas clear, matching a full frame.
+    let bg = page_bg_rgba();
     for px in scratch.data_mut()[range.clone()].chunks_exact_mut(4) {
         px.copy_from_slice(&bg);
     }
@@ -874,7 +909,7 @@ pub(crate) fn scroll_shift_glyph_rounding_unstable(
 }
 
 /// Shift pixels inside clip_rect by delta_y and repaint only the newly
-/// exposed strip (including page_bg and any ancestors behind the scroller),
+/// exposed strip (including the canvas clear and any ancestors behind the scroller),
 /// leaving pixels outside clip_rect untouched.
 /// Returns the integer pixel bounds (x0, y0, x1, y1) of the modified scroller
 /// region, or None if the shift could not be performed.
@@ -5357,5 +5392,58 @@ mod paint_microbench {
                 checksum
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod canvas_clear_tests {
+    use super::*;
+
+    #[test]
+    fn full_frame_fill_uses_installed_canvas_background() {
+        let font = fontdue::Font::from_bytes(
+            include_bytes!("../assets/Inter-Regular.ttf") as &[u8],
+            fontdue::FontSettings::default(),
+        )
+        .unwrap();
+        let mut pixmap = Pixmap::new(8, 8).unwrap();
+        let mut masks = ClipMaskCache::default();
+        {
+            let _guard = CanvasClearGuard::enter(Color::from_hex("#0f0f1a"));
+            render_frame(
+                &mut pixmap,
+                &[],
+                &font,
+                &[],
+                &HashMap::new(),
+                None,
+                &mut masks,
+            );
+        }
+        let pixel = pixmap.pixel(0, 0).unwrap();
+        assert_eq!(
+            (pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()),
+            (15, 15, 26, 255)
+        );
+
+        render_frame(
+            &mut pixmap,
+            &[],
+            &font,
+            &[],
+            &HashMap::new(),
+            None,
+            &mut masks,
+        );
+        let restored = pixmap.pixel(0, 0).unwrap();
+        assert_eq!(
+            (
+                restored.red(),
+                restored.green(),
+                restored.blue(),
+                restored.alpha()
+            ),
+            (11, 18, 32, 255)
+        );
     }
 }
