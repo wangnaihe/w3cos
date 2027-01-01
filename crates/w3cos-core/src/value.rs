@@ -7625,9 +7625,10 @@ fn concat_js_values(left: &Value, right: &Value) -> Value {
 /// reset. See [`concat_js_values`] and `From<String> for Value`.
 pub(crate) const LONG_STRING_HEAP_BYTES: usize = 128;
 
-/// Concatenations up to this many bytes stay page-local sequential strings
-/// (dropped on reset). Longer results are heap strings, matching the previous
-/// large-concat path.
+/// Concatenations up to this many bytes are interned, so identical results
+/// share one page slot (as before #700). #700 stored them as page-local
+/// sequential strings instead, which stopped that reuse and raised retained
+/// string memory in Code-OSS. Longer results are heap strings.
 const CONCAT_PAGE_LIMIT: usize = LONG_STRING_HEAP_BYTES;
 
 fn concat_result(joined: &str) -> Value {
@@ -7638,7 +7639,7 @@ fn concat_result(joined: &str) -> Value {
     if joined.len() > CONCAT_PAGE_LIMIT {
         return Value::String(JsString::heap(joined));
     }
-    Value::from_js_string(JsString::page_seq(joined))
+    Value::from_js_string(JsString::intern(joined))
 }
 
 fn concat_owned(owned: String) -> Value {
@@ -7651,7 +7652,7 @@ fn concat_owned(owned: String) -> Value {
     if owned.len() > CONCAT_PAGE_LIMIT {
         return Value::String(JsString::heap_owned(owned));
     }
-    Value::from_js_string(JsString::page_seq(&owned))
+    Value::from_js_string(JsString::intern(&owned))
 }
 
 impl Value {
