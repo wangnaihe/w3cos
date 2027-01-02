@@ -198,15 +198,23 @@ pub fn form_data_class() -> Value {
 }
 
 pub fn serialize(value: &Value) -> Option<(String, String)> {
+    serialize_bytes(value)
+        .map(|(body, content_type)| (String::from_utf8_lossy(&body).into_owned(), content_type))
+}
+
+pub fn serialize_bytes(value: &Value) -> Option<(Vec<u8>, String)> {
     let state = state_of(value)?;
     let boundary = format!("----w3cos-form-data-{}", state.borrow().len());
-    let mut body = String::new();
+    let mut body = Vec::new();
     for entry in state.borrow().iter() {
-        body.push_str(&format!("--{boundary}\r\n"));
-        body.push_str(&format!(
-            "Content-Disposition: form-data; name=\"{}\"",
-            entry.name.replace('"', "%22")
-        ));
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!(
+                "Content-Disposition: form-data; name=\"{}\"",
+                entry.name.replace('"', "%22")
+            )
+            .as_bytes(),
+        );
         if let Some(bytes) = crate::files::blob_bytes(&entry.value) {
             let filename = entry.filename.clone().unwrap_or_else(|| {
                 let name = entry.value.get_property("name");
@@ -216,23 +224,22 @@ pub fn serialize(value: &Value) -> Option<(String, String)> {
                     name.to_js_string()
                 }
             });
-            body.push_str(&format!(
-                "; filename=\"{}\"\r\n",
-                filename.replace('"', "%22")
-            ));
+            body.extend_from_slice(
+                format!("; filename=\"{}\"\r\n", filename.replace('"', "%22")).as_bytes(),
+            );
             let content_type = entry.value.get_property("type").to_js_string();
             if !content_type.is_empty() {
-                body.push_str(&format!("Content-Type: {content_type}\r\n"));
+                body.extend_from_slice(format!("Content-Type: {content_type}\r\n").as_bytes());
             }
-            body.push_str("\r\n");
-            body.push_str(&String::from_utf8_lossy(&bytes));
+            body.extend_from_slice(b"\r\n");
+            body.extend_from_slice(&bytes);
         } else {
-            body.push_str("\r\n\r\n");
-            body.push_str(&entry.value.to_js_string());
+            body.extend_from_slice(b"\r\n\r\n");
+            body.extend_from_slice(entry.value.to_js_string().as_bytes());
         }
-        body.push_str("\r\n");
+        body.extend_from_slice(b"\r\n");
     }
-    body.push_str(&format!("--{boundary}--\r\n"));
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     Some((body, format!("multipart/form-data; boundary={boundary}")))
 }
 

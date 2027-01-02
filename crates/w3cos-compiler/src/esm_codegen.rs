@@ -9497,10 +9497,19 @@ export function errorFamilyShape() {
     aggregate.errors.length + ":" + aggregate.message;
 }
 export function hostFallbackShape() {
-  return document.execCommand("copy") + ":" + navigator.sendBeacon("/log", "x") + ":" +
+  return document.execCommand("copy") + ":" +
     navigator.vibrate(10) + ":" + (window.open("/") === null) + ":" +
     typeof window.alert("x") + ":" + window.confirm("x") + ":" +
     (window.prompt("x") === null);
+}
+export function sendBeaconShape(url, oversized) {
+  let invalid = "";
+  try { navigator.sendBeacon("not a url"); } catch (error) { invalid = error.name; }
+  let scheme = "";
+  try { navigator.sendBeacon("ftp://example.test/log"); } catch (error) { scheme = error.name; }
+  const queued = navigator.sendBeacon(url, "hello-beacon");
+  const overQuota = navigator.sendBeacon(url, oversized);
+  return invalid + ":" + scheme + ":" + queued + ":" + overQuota;
 }
 export function hostWindowDialogsAlertShape() {
   return typeof window.alert("shown");
@@ -11160,7 +11169,7 @@ fn main() {
     );
     let r = m0::m0_hostFallbackShape(vec![]);
     assert!(
-        matches_js_string!(&r, s, s == "false:false:false:false:undefined:false:true"),
+        matches_js_string!(&r, s, s == "false:false:false:undefined:false:true"),
         "host APIs preserve browser-compatible popup and unavailable-adapter fallback shapes: {r:?}"
     );
     w3cos_runtime::window_dialogs_host::reset();
@@ -11548,6 +11557,39 @@ fn main() {
         "XMLHttpRequest Fetch compatibility round trip: {r:?}"
     );
     xhr_server.join().unwrap();
+    let beacon_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let beacon_port = beacon_listener.local_addr().unwrap().port();
+    let beacon_server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut stream, _) = beacon_listener.accept().unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut request = Vec::new();
+        loop {
+            let mut chunk = [0_u8; 1024];
+            let read = stream.read(&mut chunk).unwrap();
+            if read == 0 { break; }
+            request.extend_from_slice(&chunk[..read]);
+            let text = String::from_utf8_lossy(&request);
+            if text.contains("\r\n\r\n") && text.contains("hello-beacon") { break; }
+        }
+        let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+        assert!(request.starts_with("post /beacon "), "Beacon method/path: {request}");
+        assert!(
+            request.contains("content-type: text/plain;charset=utf-8"),
+            "Beacon Content-Type: {request}"
+        );
+        assert!(request.contains("hello-beacon"), "Beacon body: {request}");
+        stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    let r = m0::m0_sendBeaconShape(vec![
+        w3cos_core::Value::from(format!("http://127.0.0.1:{beacon_port}/beacon")),
+        w3cos_core::Value::from("x".repeat(65_537)),
+    ]);
+    assert!(
+        matches_js_string!(&r, s, s == "TypeError:TypeError:true:false"),
+        "navigator.sendBeacon queues POST, rejects invalid URLs, and enforces the 64 KiB quota: {r:?}"
+    );
+    beacon_server.join().unwrap();
     let abort_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let abort_port = abort_listener.local_addr().unwrap().port();
     let abort_server = std::thread::spawn(move || {
