@@ -23,7 +23,7 @@ use std::sync::mpsc;
 use std::thread;
 
 /// File extension filter, matches Electron's `FileFilter` shape.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileFilter {
     pub name: String,
     pub extensions: Vec<String>,
