@@ -9559,7 +9559,7 @@ fn css_condition_supported(condition: &str) -> bool {
 }
 
 fn css_namespace_value() -> Value {
-    Value::object(HashMap::from([
+    let css = Value::object(HashMap::from([
         (
             "highlights".to_string(),
             crate::highlight_web::highlight_registry_value(),
@@ -9580,7 +9580,9 @@ fn css_namespace_value() -> Value {
                 Value::Bool(css_condition_supported(&arg(&args, 0).to_js_string()))
             }),
         ),
-    ]))
+    ]));
+    crate::css_typed_om_web::install_numeric_factories(&css);
+    css
 }
 
 fn css_style_declaration_class() -> Value {

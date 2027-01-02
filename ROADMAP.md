@@ -878,9 +878,12 @@ APIs. Work is ordered by common npm usage, not by number of Rust modules.
   SVGPoint/Rect/Matrix to the working DOM geometry implementation.
 - [x] Implement the data-oriented CSS Typed OM subset: keyword/unit/numeric/math,
   variable, position and transform values with parsing, arithmetic, iteration
-  and serialization; connect `attributeStyleMap`/`computedStyleMap()` to live
+  and serialization; `CSSNumericValue.to()` / `toSum()` convert compatible
+  absolute units (length, angle, time, frequency, resolution) plus number and
+  percent; connect `attributeStyleMap`/`computedStyleMap()` to live
   DOM styles; connect constructable stylesheet results to CSSRule and
   CSSStyleRule identities and expose the current CSSOM rule hierarchy.
+  Specialized at-rule mutation remains pending.
 - [x] Extend the DOM arena with real CDATA, processing-instruction and document
   type nodes, including cloning/serialization, XML document factories and a
   working `DOMImplementation` surface.
