@@ -31,6 +31,8 @@ pub enum EventType {
     FocusOut,
     Input,
     Change,
+    /// HTML `<input type="file">` cancellation (`cancel`).
+    Cancel,
     Scroll,
     Wheel,
     Resize,
@@ -95,6 +97,7 @@ impl EventType {
             "focusout" => Some(Self::FocusOut),
             "input" => Some(Self::Input),
             "change" => Some(Self::Change),
+            "cancel" => Some(Self::Cancel),
             "scroll" => Some(Self::Scroll),
             "wheel" => Some(Self::Wheel),
             "resize" => Some(Self::Resize),

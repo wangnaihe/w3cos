@@ -77,6 +77,7 @@ pub mod eventsource;
 pub mod experimental_web;
 pub mod eyedropper_host;
 pub mod fetch;
+pub mod file_input;
 pub mod file_picker_host;
 pub mod file_system_web;
 pub mod files;

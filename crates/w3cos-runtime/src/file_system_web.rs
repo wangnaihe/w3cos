@@ -707,6 +707,22 @@ pub fn set_picker_unavailable(unavailable: bool) {
     PICKER_UNAVAILABLE.with(|slot| slot.set(unavailable));
 }
 
+pub(crate) fn injected_open_files() -> Option<Vec<PathBuf>> {
+    NATIVE_OPEN_FILES.with(|slot| slot.borrow().clone())
+}
+
+pub(crate) fn injected_directory() -> Option<PathBuf> {
+    NATIVE_ROOT.with(|slot| slot.borrow().clone())
+}
+
+pub(crate) fn picker_aborted() -> bool {
+    PICKER_ABORTED.with(Cell::get)
+}
+
+pub(crate) fn picker_unavailable() -> bool {
+    PICKER_UNAVAILABLE.with(Cell::get)
+}
+
 fn require_file_system() -> Result<(), Value> {
     crate::capability_gate::require("file-system")
         .map_err(|error| w3cos_core::promise::reject(vec![error]))

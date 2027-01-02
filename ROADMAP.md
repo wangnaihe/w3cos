@@ -1136,6 +1136,13 @@ APIs. Work is ordered by common npm usage, not by number of Rust modules.
   warning/fallback and does not invent a confirmation or prompt result.
   Host injection remains for tests. Window controls and `vibrate` remain
   warning fallbacks.
+- [x] Desktop `<input type="file">` click / `showPicker()` through the existing
+  `host-file-picker` adapter (Linux XDG Desktop Portal / `rfd`/`ashpd`, macOS
+  `NSOpenPanel`, Windows `IFileDialog`). Honors `multiple`, `accept`, and
+  `webkitdirectory`; delivers real `File`/`FileList` values and `input` /
+  `change` events. Cancel leaves `files` intact and fires `cancel`. A missing
+  adapter, display, or portal warns and does not invent files. Host injection
+  remains for tests. Android chooser/permission behavior is still pending.
 - [x] Implement `navigator.sendBeacon(url, data)` per the Beacon specification:
   resolve relative URLs against the document/base URL, throw `TypeError` for
   invalid or non-HTTP(S) URLs, serialize BodyInit (`null`/`undefined`, string,
@@ -1332,6 +1339,11 @@ Rust-only modules are no longer advertised as browser APIs.
   tests.
 - [x] Route iOS `<input type="file">` activation through a native document
   picker and return selected files through the DOM `FileList` bridge.
+- [x] Route desktop `<input type="file">` click / `showPicker()` through the
+  existing `host-file-picker` adapter, including `multiple`, `accept`,
+  `webkitdirectory`, cancel, and missing-adapter fallbacks.
+- [ ] Wire Android `<input type="file">` activation through a native document
+  chooser.
 
 ### R3.4 Immersive viewport and shell
 

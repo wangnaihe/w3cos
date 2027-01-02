@@ -7291,6 +7291,218 @@ fn main() {
     }
 
     #[test]
+    fn generated_bundle_runs_file_input_picker() {
+        let root = fixture_root("w3cos_esm_codegen_file_input_picker");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/app.ts"),
+            r#"let primed = null;
+export function fileInputSelect() {
+  const input = document.createElement("input");
+  input.type = "file";
+  let log = "";
+  input.addEventListener("input", () => { log += "i"; });
+  input.addEventListener("change", () => { log += "c"; });
+  input.addEventListener("cancel", () => { log += "x"; });
+  input.click();
+  const file = input.files[0];
+  return typeof input.showPicker + ":" + log + ":" + input.files.length + ":" +
+    file.name + ":" + file.size + ":" + file.type + ":" +
+    (file.lastModified > 0) + ":" + file.text() + ":" +
+    (file instanceof File) + ":" + (input.files instanceof FileList);
+}
+export function fileInputMultiple() {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.multiple = true;
+  input.showPicker();
+  return input.files.length + ":" + input.files[0].name + ":" + input.files[1].name;
+}
+export function fileInputAccept() {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = "image/png,.json,not-a-type";
+  input.click();
+  return input.accept + ":" + input.files[0].type;
+}
+export function fileInputDirectory() {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.webkitdirectory = true;
+  input.showPicker();
+  const names = [];
+  const paths = [];
+  for (let i = 0; i < input.files.length; i++) {
+    names.push(input.files[i].name);
+    paths.push(input.files[i].webkitRelativePath);
+  }
+  return names.join(",") + ":" + paths.join(",");
+}
+export function fileInputPrime() {
+  primed = document.createElement("input");
+  primed.type = "file";
+  primed.click();
+  return primed.files[0].name;
+}
+export function fileInputCancel() {
+  let log = "";
+  primed.addEventListener("input", () => { log += "i"; });
+  primed.addEventListener("change", () => { log += "c"; });
+  primed.addEventListener("cancel", () => { log += "x"; });
+  primed.click();
+  return log + ":" + primed.files.length + ":" + primed.files[0].name;
+}
+export function fileInputDisabledAndUnavailable() {
+  let thrown = "";
+  primed.disabled = true;
+  try { primed.showPicker(); } catch (error) { thrown = error.name; }
+  primed.click();
+  primed.disabled = false;
+  primed.click();
+  return thrown + ":" + primed.files[0].name;
+}"#,
+        )
+        .unwrap();
+
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.ts"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.ts"));
+        let code = generate_with_bodies(&bundle);
+        assert!(
+            code.contains("w3cos_runtime::jsdom::window_value()"),
+            "bundle should reference the jsdom bridge: {code}"
+        );
+
+        let crate_dir = root.join("bundle_run");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let core_path = manifest_dir.join("../../crates/w3cos-core");
+        let runtime_path = manifest_dir.join("../../crates/w3cos-runtime");
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            runtime_fixture_manifest(
+                "file_input_picker_run",
+                "2021",
+                &core_path,
+                &runtime_path,
+                "",
+            ),
+        )
+        .unwrap();
+        let main_rs = format!(
+            "#![allow(dead_code, unused_imports, unused_variables, unused_mut, non_upper_case_globals, unreachable_code, clippy::all)]\n{code}\n{}",
+            r#"
+fn main() {
+    let _ = run_entry();
+    let files_root = std::env::temp_dir().join(format!(
+        "w3cos-esm-file-input-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&files_root).unwrap();
+    std::fs::write(files_root.join("one.txt"), "hello-file").unwrap();
+    std::fs::write(files_root.join("two.json"), "{\"ok\":true}").unwrap();
+    std::fs::write(files_root.join("photo.png"), [137, 80, 78, 71]).unwrap();
+    let photos = files_root.join("photos");
+    std::fs::create_dir_all(photos.join("sub")).unwrap();
+    std::fs::write(photos.join("a.txt"), "a").unwrap();
+    std::fs::write(photos.join("sub").join("b.txt"), "bb").unwrap();
+
+    w3cos_runtime::file_system_web::set_native_open_files(Some(vec![
+        files_root.join("one.txt"),
+        files_root.join("two.json"),
+    ]));
+    let r = m0::m0_fileInputSelect(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "function:ic:1:one.txt:10:text/plain:true:hello-file:true:true",
+        "single file-input selection: {r:?}"
+    );
+
+    let r = m0::m0_fileInputMultiple(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "2:one.txt:two.json",
+        "multiple file-input selection: {r:?}"
+    );
+
+    w3cos_runtime::file_system_web::set_native_open_files(Some(vec![files_root.join("photo.png")]));
+    let r = m0::m0_fileInputAccept(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "image/png,.json,not-a-type:image/png",
+        "file-input accept forwarding: {r:?}"
+    );
+
+    w3cos_runtime::file_system_web::set_native_open_files(None);
+    w3cos_runtime::file_system_web::set_native_directory(Some(photos.clone()));
+    let r = m0::m0_fileInputDirectory(vec![]);
+    let dir_name = photos.file_name().unwrap().to_string_lossy();
+    assert_eq!(
+        r.to_js_string(),
+        format!("a.txt,b.txt:{dir_name}/a.txt,{dir_name}/sub/b.txt"),
+        "webkitdirectory file-input selection: {r:?}"
+    );
+    w3cos_runtime::file_system_web::set_native_directory(None);
+
+    w3cos_runtime::file_system_web::set_native_open_files(Some(vec![files_root.join("one.txt")]));
+    let r = m0::m0_fileInputPrime(vec![]);
+    assert_eq!(r.to_js_string(), "one.txt", "primed file-input: {r:?}");
+    w3cos_runtime::file_system_web::set_picker_aborted(true);
+    let r = m0::m0_fileInputCancel(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "x:1:one.txt",
+        "file-input cancel leaves files intact: {r:?}"
+    );
+    w3cos_runtime::file_system_web::set_picker_aborted(false);
+
+    w3cos_runtime::file_system_web::set_picker_unavailable(true);
+    w3cos_runtime::file_system_web::set_native_open_files(Some(vec![files_root.join("two.json")]));
+    let r = m0::m0_fileInputDisabledAndUnavailable(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "InvalidStateError:one.txt",
+        "disabled/unavailable file-input does not invent files: {r:?}"
+    );
+    w3cos_runtime::file_system_web::set_picker_unavailable(false);
+    w3cos_runtime::file_system_web::set_native_open_files(None);
+    let _ = std::fs::remove_dir_all(&files_root);
+    println!("W3COS_FILE_INPUT_PICKER_E2E_OK");
+}
+"#
+        );
+        std::fs::write(crate_dir.join("src/main.rs"), main_rs).unwrap();
+
+        let target_dir = manifest_dir.join("../../target");
+        let output = std::process::Command::new("cargo")
+            .arg("run")
+            .arg("--offline")
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .current_dir(&crate_dir)
+            .output()
+            .expect("cargo should be available");
+
+        assert!(
+            output.status.success(),
+            "generated file-input picker bundle should build and run.\n--- code ---\n{code}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("W3COS_FILE_INPUT_PICKER_E2E_OK"),
+            "file-input picker assertions should pass: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
     fn generated_bundle_runs_jsdom_globals() {
         let root = fixture_root("w3cos_esm_codegen_globals_jsdom");
         std::fs::create_dir_all(root.join("src")).unwrap();

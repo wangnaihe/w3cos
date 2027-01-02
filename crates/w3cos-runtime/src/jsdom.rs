@@ -827,70 +827,52 @@ fn request_ios_file_picker(node: u32) {
     callback(u8::from(allows_multiple));
 }
 
-#[cfg(target_os = "ios")]
-fn mime_type_for_path(path: &std::path::Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "pdf" => "application/pdf",
-        "txt" => "text/plain",
-        "csv" => "text/csv",
-        "json" => "application/json",
-        _ => "application/octet-stream",
+fn apply_file_input_outcome(node: u32, outcome: crate::file_input::FileInputOutcome) {
+    match outcome {
+        crate::file_input::FileInputOutcome::Selected(files) => {
+            set_expando(
+                node,
+                "files",
+                crate::clipboard_web::file_list_from_files(files),
+            );
+            dispatch_sync(node, EventType::Input, EventData::None);
+            dispatch_sync(node, EventType::Change, EventData::None);
+        }
+        crate::file_input::FileInputOutcome::Cancelled => {
+            dispatch_sync(node, EventType::Cancel, EventData::None);
+        }
+        crate::file_input::FileInputOutcome::Unavailable => {
+            crate::file_input::warn_unavailable();
+        }
+        crate::file_input::FileInputOutcome::Ignored => {}
+        #[cfg(target_os = "ios")]
+        crate::file_input::FileInputOutcome::RequestIos => request_ios_file_picker(node),
     }
+}
+
+fn activate_file_input(node: u32) {
+    apply_file_input_outcome(node, crate::file_input::activate(node));
 }
 
 #[cfg(target_os = "ios")]
 #[unsafe(no_mangle)]
 pub extern "C" fn w3cos_complete_file_picker(paths_json: *const std::ffi::c_char) {
+    let Some(node) = PENDING_FILE_INPUT.with(|pending| pending.borrow_mut().take()) else {
+        return;
+    };
     if paths_json.is_null() {
-        PENDING_FILE_INPUT.with(|pending| pending.borrow_mut().take());
+        apply_file_input_outcome(node, crate::file_input::FileInputOutcome::Cancelled);
         return;
     }
     let json = unsafe { std::ffi::CStr::from_ptr(paths_json) }.to_string_lossy();
     let paths: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
     IOS_FILE_PICKER_PATHS.store(paths.len() as u64, std::sync::atomic::Ordering::Release);
-    let Some(node) = PENDING_FILE_INPUT.with(|pending| pending.borrow_mut().take()) else {
-        return;
-    };
     let files = paths
         .into_iter()
-        .filter_map(|path| {
-            let path = std::path::PathBuf::from(path);
-            let bytes = std::fs::read(&path).ok()?;
-            let name = path.file_name()?.to_string_lossy().into_owned();
-            let options = Value::object(HashMap::from([(
-                "type".to_string(),
-                Value::string(mime_type_for_path(&path)),
-            )]));
-            Some(w3cos_core::class::construct(
-                &crate::files::file_class(),
-                vec![
-                    Value::array(vec![w3cos_core::binary::array_buffer_value(bytes)]),
-                    Value::string(&name),
-                    options,
-                ],
-            ))
-        })
+        .filter_map(|path| crate::file_input::file_from_path(std::path::Path::new(&path), None))
         .collect::<Vec<_>>();
     IOS_FILE_PICKER_FILES.store(files.len() as u64, std::sync::atomic::Ordering::Release);
-    if files.is_empty() {
-        return;
-    }
-    set_expando(
-        node,
-        "files",
-        crate::clipboard_web::file_list_from_files(files),
-    );
-    let change = event_type_for("change");
+    let change = EventType::Change;
     let listener_count = LISTENERS.with(|listeners| {
         let chain = shadow_event_chain(node, true);
         listeners
@@ -901,7 +883,11 @@ pub extern "C" fn w3cos_complete_file_picker(paths_json: *const std::ffi::c_char
     });
     IOS_FILE_PICKER_CHANGE_LISTENERS
         .store(listener_count as u64, std::sync::atomic::Ordering::Release);
-    dispatch_sync(node, change, EventData::None);
+    if files.is_empty() {
+        apply_file_input_outcome(node, crate::file_input::FileInputOutcome::Cancelled);
+    } else {
+        apply_file_input_outcome(node, crate::file_input::FileInputOutcome::Selected(files));
+    }
     crate::uitest::request_platform_repaint();
 }
 
@@ -4003,6 +3989,7 @@ fn event_type_name(et: EventType) -> String {
         FocusOut => "focusout",
         Input => "input",
         Change => "change",
+        Cancel => "cancel",
         Scroll => "scroll",
         Wheel => "wheel",
         Resize => "resize",
@@ -12887,15 +12874,26 @@ fn element_computed_get(node: u32, key: &str) -> Value {
             Value::Undefined
         }),
         "click" => func(move |_, _| {
-            let _prevented = !dispatch_sync(node, EventType::Click, EventData::None);
-            #[cfg(target_os = "ios")]
-            if !_prevented
-                && dom::tag_name(node) == "input"
-                && dom::get_attribute(node, "type")
-                    .is_some_and(|value| value.eq_ignore_ascii_case("file"))
-            {
-                request_ios_file_picker(node);
+            let prevented = !dispatch_sync(node, EventType::Click, EventData::None);
+            if !prevented {
+                activate_file_input(node);
             }
+            Value::Undefined
+        }),
+        "showPicker" if dom::tag_name(node) == "input" => func(move |_, _| {
+            if !crate::file_input::is_file_input(node) {
+                w3cos_core::throw_value(w3cos_core::web::dom_exception_instance(
+                    "HTMLInputElement.showPicker is only implemented for type=file",
+                    "InvalidStateError",
+                ));
+            }
+            if dom::has_attribute(node, "disabled") {
+                w3cos_core::throw_value(w3cos_core::web::dom_exception_instance(
+                    "HTMLInputElement.showPicker: the element is disabled",
+                    "InvalidStateError",
+                ));
+            }
+            activate_file_input(node);
             Value::Undefined
         }),
 
@@ -13114,6 +13112,10 @@ fn element_computed_get(node: u32, key: &str) -> Value {
             }
         }
         "disabled" => Value::Bool(dom::has_attribute(node, "disabled")),
+        "multiple" | "webkitdirectory" => Value::Bool(dom::has_attribute(node, key)),
+        "accept" if dom::tag_name(node) == "input" => {
+            Value::string(&dom::get_attribute(node, "accept").unwrap_or_default())
+        }
         "readOnly" => Value::Bool(dom::has_attribute(node, "readonly")),
         "required" => Value::Bool(dom::has_attribute(node, "required")),
         "min" | "max" | "step" | "minLength" | "maxLength" | "pattern" => {
@@ -13749,6 +13751,13 @@ fn element_computed_set(node: u32, key: &str, value: Value) -> bool {
                 dom::remove_attribute(node, "disabled");
             }
         }
+        "multiple" | "webkitdirectory" => {
+            if value.to_bool() {
+                dom::set_attribute(node, key, "");
+            } else {
+                dom::remove_attribute(node, key);
+            }
+        }
         "readOnly" => {
             if value.to_bool() {
                 dom::set_attribute(node, "readonly", "");
@@ -13788,7 +13797,7 @@ fn element_computed_set(node: u32, key: &str, value: Value) -> bool {
             }
         }
         "title" | "dir" | "lang" | "slot" | "placeholder" | "type" | "min" | "max" | "step"
-        | "pattern" => {
+        | "pattern" | "accept" => {
             dom::set_attribute(node, key, &value.to_js_string());
         }
         "minLength" => dom::set_attribute(node, "minlength", &value.to_js_string()),
@@ -17658,14 +17667,7 @@ pub(crate) fn dispatch_native_click(target: u32) -> bool {
     let prevented = !dispatch_sync(target, EventType::Click, EventData::None);
     if !prevented {
         apply_details_summary_default_action(target);
-    }
-    #[cfg(target_os = "ios")]
-    if !prevented
-        && dom::tag_name(target) == "input"
-        && dom::get_attribute(target, "type")
-            .is_some_and(|value| value.eq_ignore_ascii_case("file"))
-    {
-        request_ios_file_picker(target);
+        activate_file_input(target);
     }
     prevented
 }
