@@ -212,6 +212,41 @@ impl Element {
         doc.get_node(self.id).class_list.contains(&atom)
     }
 
+    /// Serialize the live class token list into the `class` attribute.
+    ///
+    /// DOMTokenList mutations update tokens in place, then rewrite the
+    /// attribute from those tokens. Reparsing through [`Self::set_class_name`]
+    /// would allocate and intern the same tokens again.
+    pub fn reflect_class_attribute(&self, doc: &mut Document) {
+        let class_attr = cached_attr_name("class");
+        let mut name = String::new();
+        {
+            let node = doc.get_node(self.id);
+            for (index, class) in node.class_list.iter().enumerate() {
+                if index > 0 {
+                    name.push(' ');
+                }
+                name.push_str(class.as_static());
+            }
+        }
+        let whole = Atom::intern(&name);
+        let node = doc.get_node_mut(self.id);
+        if let Some(index) = node
+            .attributes
+            .iter()
+            .position(|(key, _)| *key == class_attr)
+        {
+            node.clear_attribute_namespace(index);
+            node.attributes[index].1 = crate::node::AttrValue::from_atom(whole);
+        } else {
+            node.attributes
+                .push((class_attr, crate::node::AttrValue::from_atom(whole)));
+        }
+        if stylesheet::has_rules() {
+            doc.mark_selector_dirty(self.id);
+        }
+    }
+
     pub fn style<'a>(&self, doc: &'a Document) -> &'a CSSStyleDeclaration {
         doc.get_style(self.id)
     }
@@ -363,26 +398,10 @@ impl Element {
             node.clear_attribute_namespace(index);
         }
         let old_classes = std::mem::replace(&mut node.class_list, new_classes);
-        // Preserve entries shared by the old and new values. Class-name
-        // updates commonly replace one state token while retaining structural
-        // tokens, so removing and re-adding every entry needlessly churns the
-        // selector index. Read the live list in place instead of cloning it.
-        for class in &old_classes {
-            if !doc.get_node(self.id).class_list.contains(class) {
-                doc.remove_from_class_index(self.id, class);
-            }
-        }
-        let current_len = doc.get_node(self.id).class_list.len();
-        for index in 0..current_len {
-            let class = *doc
-                .get_node(self.id)
-                .class_list
-                .get(index)
-                .expect("class list index");
-            if !old_classes.contains(&class) {
-                doc.add_to_class_index(self.id, &class);
-            }
-        }
+        // Class-name writes often swap one token across a large pool. Drop the
+        // class index instead of scanning each old token's id list; the next
+        // class query rebuilds from the live token lists.
+        doc.invalidate_class_index();
         let node = doc.get_node_mut(self.id);
         let value = crate::node::AttrValue::from_atom(whole);
         let index = node

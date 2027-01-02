@@ -311,6 +311,22 @@ struct OffscreenSkipState {
     unique: bool,
     rgba: Vec<u8>,
     checksum: u64,
+    /// The kept pixels are the retained CPU pixmap itself, so `rgba` is left
+    /// empty instead of holding a second full-frame copy. A skip then copies
+    /// the pixmap, but only while its checksum still equals `checksum`.
+    from_cpu_pixmap: bool,
+}
+
+/// True when the retained CPU pixmap has this size and checksum.
+#[cfg(feature = "cpu-render")]
+fn cpu_pixmap_matches(width: u32, height: u32, checksum: u64) -> bool {
+    CPU_PIXMAP.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|pixmap| {
+            pixmap.width() == width
+                && pixmap.height() == height
+                && frame_byte_checksum(pixmap.data()) == checksum
+        })
+    })
 }
 
 thread_local! {
@@ -1612,8 +1628,17 @@ fn try_skip_offscreen_paint(
             || previous.height != height
             || previous.window_scroll != window_scroll
             || previous.scrollers != scrollers
-            || previous.rgba.is_empty() && !CHECKSUM_ONLY.with(Cell::get)
+            || previous.rgba.is_empty()
+                && !previous.from_cpu_pixmap
+                && !CHECKSUM_ONLY.with(Cell::get)
         {
+            return false;
+        }
+        #[cfg(feature = "cpu-render")]
+        if previous.from_cpu_pixmap
+            && !cpu_pixmap_matches(previous.width, previous.height, previous.checksum)
+        {
+            // The pixmap moved on since the snapshot: repaint instead.
             return false;
         }
         crate::incremental_layout::with_paint_host_ids(|node_ids| {
@@ -1644,7 +1669,29 @@ fn try_skip_offscreen_paint(
     let (rgba, checksum) = OFFSCREEN_SKIP_STATE.with(|slot| {
         let slot = slot.borrow();
         let previous = slot.as_ref().expect("skip state");
-        (previous.rgba.clone(), previous.checksum)
+        let rgba = if previous.from_cpu_pixmap {
+            #[cfg(feature = "cpu-render")]
+            {
+                if CHECKSUM_ONLY.with(Cell::get) {
+                    Vec::new()
+                } else {
+                    CPU_PIXMAP.with(|pixmap| {
+                        pixmap
+                            .borrow()
+                            .as_ref()
+                            .map(|pixmap| pixmap.data().to_vec())
+                            .unwrap_or_default()
+                    })
+                }
+            }
+            #[cfg(not(feature = "cpu-render"))]
+            {
+                Vec::new()
+            }
+        } else {
+            previous.rgba.clone()
+        };
+        (rgba, previous.checksum)
     });
     LAST_FRAME_CHECKSUM.with(|cell| cell.set(checksum));
     if CHECKSUM_ONLY.with(Cell::get) {
@@ -1670,8 +1717,23 @@ fn verify_resize_band_skip(frame: &HeadlessFrame) {
     w3cos_dom::verify_hit!("W3COS_OFFSCREEN_SKIP_RESIZE_BAND");
     let same = OFFSCREEN_SKIP_STATE.with(|slot| {
         slot.borrow().as_ref().and_then(|previous| {
-            (!previous.rgba.is_empty() && !frame.rgba.is_empty())
-                .then(|| previous.rgba == frame.rgba)
+            if previous.from_cpu_pixmap {
+                #[cfg(feature = "cpu-render")]
+                {
+                    CPU_PIXMAP.with(|pixmap| {
+                        pixmap.borrow().as_ref().and_then(|pixmap| {
+                            (!frame.rgba.is_empty()).then(|| pixmap.data() == frame.rgba.as_slice())
+                        })
+                    })
+                }
+                #[cfg(not(feature = "cpu-render"))]
+                {
+                    None
+                }
+            } else {
+                (!previous.rgba.is_empty() && !frame.rgba.is_empty())
+                    .then(|| previous.rgba == frame.rgba)
+            }
         })
     });
     let stats = RESIZE_BAND_VERIFY_STATS.with(|cell| {
@@ -1726,6 +1788,19 @@ fn remember_offscreen_skip_state(
             Vec::new()
         }
     };
+    // Drop the duplicate copy when the retained CPU pixmap already holds
+    // exactly these pixels; the skip path reads them back from the pixmap.
+    #[cfg(feature = "cpu-render")]
+    let from_cpu_pixmap = !rgba.is_empty()
+        && CPU_PIXMAP.with(|slot| {
+            slot.borrow().as_ref().is_some_and(|pixmap| {
+                pixmap.width() == width
+                    && pixmap.height() == height
+                    && pixmap.data() == rgba.as_slice()
+            })
+        });
+    #[cfg(not(feature = "cpu-render"))]
+    let from_cpu_pixmap = false;
     let checksum = if LAST_FRAME_CHECKSUM_FRESH.with(Cell::get) {
         LAST_FRAME_CHECKSUM.with(Cell::get)
     } else if rgba.is_empty() {
@@ -1733,6 +1808,9 @@ fn remember_offscreen_skip_state(
     } else {
         frame_byte_checksum(&rgba)
     };
+    // Release the duplicate only after its checksum is known.
+    #[cfg(feature = "cpu-render")]
+    let rgba = if from_cpu_pixmap { Vec::new() } else { rgba };
     LAST_FRAME_CHECKSUM.with(|cell| cell.set(checksum));
     LAST_FRAME_CHECKSUM_FRESH.with(|cell| cell.set(true));
     let (boxes, unique) = snapshot_skip_boxes(width, height, root, layout_results, known_flat);
@@ -1746,6 +1824,7 @@ fn remember_offscreen_skip_state(
             unique,
             rgba,
             checksum,
+            from_cpu_pixmap,
         });
     });
 }
@@ -1795,7 +1874,7 @@ thread_local! {
     /// With `RECYCLED_KINDS`: the box count and the changed ranges of the
     /// frame that replaced their artifact, when that frame used a touched set
     /// (`W3COS_PAINT_KIND_KEEP`).
-    static RECYCLED_CHANGED: RefCell<Option<(usize, Vec<(u32, u32)>)>> = const { RefCell::new(None) };
+    static RECYCLED_CHANGED: RefCell<Option<(usize, Vec<(u32, u32)>, bool)>> = const { RefCell::new(None) };
     /// `W3COS_PAINT_PERSIST_INPLACE`: the whole nodes of the artifact the
     /// last frame replaced (instead of `RECYCLED_KINDS`), and its trimmed
     /// boxes.
@@ -2129,6 +2208,7 @@ fn finish_headless_frame(
     #[cfg_attr(not(feature = "skia"), allow(unused_variables))]
     let changes = crate::incremental_layout::take_paint_changes();
     let mut frame_changed: Option<Vec<(u32, u32)>> = None;
+    let mut frame_no_shift = false;
     let touched_on = crate::paint_artifact::paint_touched_mode() != 0;
     if touched_on {
         // Paint-only UA boxes come after every layout box; a set that does
@@ -2146,6 +2226,9 @@ fn finish_headless_frame(
             .filter(|changes| changes.generation == now && base.map(|base| base + 1) == Some(now))
             .filter(|changes| changes.len == flat.len())
             .cloned();
+        frame_no_shift = touched
+            .as_ref()
+            .is_some_and(|touched| touched.segments.iter().all(|&(_, offset)| offset == 0));
         frame_changed = touched.as_ref().map(|touched| touched.changed.clone());
         crate::paint_artifact::set_paint_touched(touched);
     }
@@ -2172,11 +2255,15 @@ fn finish_headless_frame(
         recycled.len()
     };
     let previous_changed = RECYCLED_CHANGED.with(|slot| slot.borrow_mut().take());
+    let both_no_shift = frame_no_shift
+        && previous_changed
+            .as_ref()
+            .is_some_and(|(_, _, prev_no_shift)| *prev_no_shift);
     // Boxes either of the last two splices touched; the rest keep their kind.
     let dirty = (keep_mode != 0 && recycled_len == frame_len)
         .then_some(())
         .and_then(|()| {
-            let (len, previous) = previous_changed.as_ref()?;
+            let (len, previous, _) = previous_changed.as_ref()?;
             let now = frame_changed.as_ref()?;
             (*len == frame_len).then(|| {
                 let mut dirty = previous.clone();
@@ -2201,10 +2288,15 @@ fn finish_headless_frame(
             {
                 let mut moved = moved.borrow_mut();
                 moved.fill(true);
-                for (slot, node) in nodes.iter_mut().zip(flat) {
-                    slot.parent = node.parent;
-                    slot.sticky_counter_signal = node.sticky_counter_signal;
-                    slot.source_run = node.text_source_run().map(std::sync::Arc::<str>::from);
+                if !both_no_shift {
+                    for (slot, node) in nodes.iter_mut().zip(flat) {
+                        slot.parent = node.parent;
+                        slot.sticky_counter_signal = node.sticky_counter_signal;
+                        let run = node.text_source_run();
+                        if slot.source_run.as_deref() != run {
+                            slot.source_run = run.map(std::sync::Arc::<str>::from);
+                        }
+                    }
                 }
                 for &(start, end) in ranges {
                     for index in start as usize..(end as usize).min(frame_len) {
@@ -2214,6 +2306,12 @@ fn finish_headless_frame(
                         let slot = &mut nodes[index];
                         let kind =
                             crate::paint_artifact::refill_kind(Some(&mut slot.kind), node.kind);
+                        let run = node.text_source_run();
+                        let source_run = if slot.source_run.as_deref() == run {
+                            slot.source_run.take()
+                        } else {
+                            run.map(std::sync::Arc::<str>::from)
+                        };
                         *slot = PaintNode {
                             kind,
                             style: crate::paint_artifact::shared_paint_style(
@@ -2222,7 +2320,7 @@ fn finish_headless_frame(
                             ),
                             parent: node.parent,
                             sticky_counter_signal: node.sticky_counter_signal,
-                            source_run: node.text_source_run().map(std::sync::Arc::<str>::from),
+                            source_run,
                         };
                     }
                 }
@@ -2249,6 +2347,17 @@ fn finish_headless_frame(
                             "[paint-nodes-splice-verify] mismatch: box {index} keep {keep} spliced {}",
                             moved[index]
                         );
+                    }
+                    if keep && both_no_shift {
+                        let slot = &nodes[index];
+                        let node = &flat[index];
+                        if slot.parent != node.parent
+                            || slot.sticky_counter_signal != node.sticky_counter_signal
+                            || slot.source_run.as_deref() != node.text_source_run()
+                        {
+                            mismatched += 1;
+                            eprintln!("[paint-nodes-splice-verify] metadata mismatch: box {index}");
+                        }
                     }
                 }
             }
@@ -2297,7 +2406,10 @@ fn finish_headless_frame(
                 moved.borrow_mut()[index] = true;
                 recycled.parent = node.parent;
                 recycled.sticky_counter_signal = node.sticky_counter_signal;
-                recycled.source_run = node.text_source_run().map(std::sync::Arc::<str>::from);
+                let run = node.text_source_run();
+                if recycled.source_run.as_deref() != run {
+                    recycled.source_run = run.map(std::sync::Arc::<str>::from);
+                }
                 return recycled;
             }
             copied += 1;
@@ -2397,6 +2509,7 @@ fn finish_headless_frame(
                     raw: &raw,
                     stale_trimmed: stale_trimmed.clone(),
                     spliced: spliced_path,
+                    no_paint_only: true,
                 }),
             )
         })
@@ -2851,7 +2964,12 @@ fn finish_headless_frame(
     });
     if let Some(replaced) = replaced {
         let mut old_artifact = replaced.artifact;
-        let old_nodes = std::mem::take(&mut old_artifact.nodes);
+        let mut old_nodes = std::mem::take(&mut old_artifact.nodes);
+        if old_artifact.has_paint_only {
+            old_nodes.retain(|node| !node.is_paint_only());
+        }
+        let old_rects = std::mem::take(&mut old_artifact.rect_by_index);
+        crate::paint_artifact::recycle_rect_by_index(old_rects);
         if splice_mode != 0 {
             let trimmed = old_artifact.persist_trimmed.clone();
             RECYCLED_NODE_VEC.with(|slot| *slot.borrow_mut() = old_nodes);
@@ -2871,7 +2989,8 @@ fn finish_headless_frame(
         if keep_mode != 0
             && let Some(changed) = frame_changed
         {
-            RECYCLED_CHANGED.with(|slot| *slot.borrow_mut() = Some((frame_len, changed)));
+            RECYCLED_CHANGED
+                .with(|slot| *slot.borrow_mut() = Some((frame_len, changed, frame_no_shift)));
         }
     }
 
@@ -3667,6 +3786,8 @@ fn paint_retained_artifact(
         &headless_scroll_shift::ScrollShiftContext,
     >,
 ) -> Result<HeadlessFrame> {
+    #[cfg(feature = "cpu-render")]
+    let _canvas_clear = crate::render_cpu::CanvasClearGuard::enter(artifact.canvas_background);
     let skip_culled = culled_paint_nodes(&artifact);
     let nodes = artifact
         .rect_by_index
@@ -3854,6 +3975,8 @@ fn rasterize_prepared_frame(
     artifact: &PaintArtifact,
     force_cpu: bool,
 ) -> Result<Vec<u8>> {
+    #[cfg(feature = "cpu-render")]
+    let _canvas_clear = crate::render_cpu::CanvasClearGuard::enter(artifact.canvas_background);
     // Only a Skia raster replaces the pixels the streaming snapshot describes.
     #[cfg(all(feature = "cpu-render", feature = "skia"))]
     if !force_cpu {
@@ -7983,6 +8106,64 @@ mod offscreen_paint_skip_tests {
         );
         OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
     }
+    /// The kept snapshot reuses the retained CPU pixmap instead of a second
+    /// copy, a skip reads the pixels back from it, and a pixmap that changed
+    /// since the snapshot (checksum mismatch) forces a repaint.
+    #[test]
+    fn offscreen_skip_reuses_cpu_pixmap_and_repaints_on_checksum_mismatch() {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        let (_scroller, tail_text) = tall_scroller();
+        let first = render_document_rgba_cpu(200, 120).expect("first frame");
+        let snapshot = || {
+            OFFSCREEN_SKIP_STATE.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map(|previous| (previous.from_cpu_pixmap, previous.rgba.len()))
+            })
+        };
+        assert_eq!(
+            snapshot(),
+            Some((true, 0)),
+            "the snapshot must reuse the retained CPU pixmap without a second copy"
+        );
+
+        let skips0 = offscreen_paint_skip_count();
+        crate::dom::set_text_content(tail_text, "tail mutated offscreen");
+        let skipped = render_document_rgba_cpu(200, 120).expect("offscreen frame");
+        assert!(
+            offscreen_paint_skip_count() > skips0,
+            "an offscreen mutation should skip"
+        );
+        assert_eq!(
+            skipped.rgba, first.rgba,
+            "a skip must read the kept pixels back from the CPU pixmap"
+        );
+        assert_eq!(snapshot(), Some((true, 0)));
+
+        // Change the retained pixmap behind the snapshot's back.
+        CPU_PIXMAP.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let pixmap = slot.as_mut().expect("retained CPU pixmap");
+            pixmap.data_mut()[0] ^= 0xff;
+        });
+        assert!(
+            !cpu_pixmap_matches(200, 120, frame_byte_checksum(&first.rgba)),
+            "the changed pixmap must no longer match the snapshot"
+        );
+        let skips1 = offscreen_paint_skip_count();
+        crate::dom::set_text_content(tail_text, "tail mutated offscreen again");
+        let repainted = render_document_rgba_cpu(200, 120).expect("fallback frame");
+        assert_eq!(
+            offscreen_paint_skip_count(),
+            skips1,
+            "a pixmap that no longer matches the snapshot must not be skipped"
+        );
+        assert_eq!(
+            repainted.rgba, first.rgba,
+            "the fallback repaint must return the current pixels, not the stale pixmap"
+        );
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
 }
 
 #[cfg(all(test, feature = "cpu-render"))]
@@ -8152,5 +8333,31 @@ mod offscreen_skip_resize_band_tests {
         );
         OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(|value| value.set(None));
         OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
+}
+
+#[cfg(all(test, feature = "cpu-render"))]
+mod cpu_canvas_background_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_raster_paints_propagated_canvas_background() {
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::incremental_layout::invalidate();
+        invalidate_retained_frame();
+        crate::jsdom::set_viewport(64.0, 32.0);
+        crate::dom::set_style_property(crate::dom::body_id(), "margin", "0");
+        crate::dom::set_style_property(crate::dom::body_id(), "background", "#0f0f1a");
+
+        let frame = render_document_rgba_cpu(64, 32).expect("CPU frame");
+        assert_eq!(&frame.rgba[0..4], &[15, 15, 26, 255]);
+        assert!(
+            frame
+                .rgba
+                .chunks_exact(4)
+                .all(|pixel| pixel != [11, 18, 32, 255]),
+            "CPU raster must not keep the historical debug clear after canvas propagation"
+        );
     }
 }

@@ -731,6 +731,13 @@ thread_local! {
     /// True after any node stores `namespaceURI` or `localName`. HTML-only
     /// documents skip those probes when choosing a cached prototype.
     static CUSTOM_DOM_NAME: Cell<bool> = const { Cell::new(false) };
+    /// True after any node stores a `parentNode` expando. Ordinary tree
+    /// mutations never do this, so pooled append/remove can skip the map.
+    static PARENT_NODE_EXPANDO: Cell<bool> = const { Cell::new(false) };
+    /// True after any unknown-key expando is stored. Ordinary class/matches
+    /// loops never do this, so `className` / `namespaceURI` probes can skip
+    /// the nested map.
+    static ELEMENT_PROPS_USED: Cell<bool> = const { Cell::new(false) };
 }
 
 thread_local! {
@@ -1121,6 +1128,7 @@ fn known_expando(key: &str) -> Option<u8> {
         "style" => 2,
         "dataset" => 3,
         "__w3cos_force_async" => 4,
+        "classList" => 5,
         _ => return None,
     })
 }
@@ -1149,13 +1157,37 @@ fn class_name_value(node: u32) -> Value {
     value
 }
 
+fn remember_class_name_value(node: u32, value: Value) {
+    CLASS_NAME_CACHE.with(|cache| {
+        cache.borrow_mut().insert(node, value);
+    });
+}
+
+/// Apply an HTML `className` assignment and reuse the assigned string when it
+/// is already the serialized token list. The paired class-matches loop writes
+/// `"bench active"` / `"bench inactive"` and immediately reads `className`.
+fn set_html_class_name(node: u32, value: &Value) {
+    with_value_text(value, |text| {
+        dom::set_attribute(node, "class", text);
+        if value.as_js_string().is_some() && dom::class_name(node) == text {
+            remember_class_name_value(node, value.clone());
+        }
+    });
+}
+
 fn element_prop_count() -> usize {
     ELEMENT_PROPS.with(|props| props.borrow().values().map(|entries| entries.len()).sum())
 }
 
 fn get_expando(node: u32, key: &str) -> Option<Value> {
+    if key == "parentNode" && !PARENT_NODE_EXPANDO.with(Cell::get) {
+        return None;
+    }
     if let Some(id) = known_expando(key) {
         return KNOWN_EXPANDS.with(|props| props.borrow().get(&(node, id)).cloned());
+    }
+    if !ELEMENT_PROPS_USED.with(Cell::get) {
+        return None;
     }
     ELEMENT_PROPS.with(|props| {
         props
@@ -1184,10 +1216,14 @@ fn set_expando(node: u32, key: &str, value: Value) {
     if matches!(key, "namespaceURI" | "localName") {
         CUSTOM_DOM_NAME.with(|flag| flag.set(true));
     }
+    if key == "parentNode" {
+        PARENT_NODE_EXPANDO.with(|flag| flag.set(true));
+    }
     if let Some(id) = known_expando(key) {
         KNOWN_EXPANDS.with(|props| props.borrow_mut().insert((node, id), value));
         return;
     }
+    ELEMENT_PROPS_USED.with(|flag| flag.set(true));
     ELEMENT_PROPS.with(|props| {
         props
             .borrow_mut()
@@ -1423,15 +1459,39 @@ fn dom_imm_get(node: u32, key: &str) -> Value {
     if let Some(wrapper) = memoized_element(node) {
         return wrapper.get_property(key);
     }
+    // Warmed ordinary `parentNode` reads skip the generic expando/prototype
+    // walk. Overrides still win: a wrapper, a stored expando, or a shape-epoch
+    // change drops this proof and falls through to the full lookup.
+    if key == "parentNode"
+        && !PARENT_NODE_EXPANDO.with(Cell::get)
+        && prototype_lookup_cached_miss(&cached_node_prototype(node), "parentNode")
+    {
+        return computed_parent_node(node);
+    }
+    // Warmed ordinary HTML `className` reads skip the generic expando/SVG
+    // probe. A wrapper, stored override, custom namespace, or shape-epoch
+    // change drops this proof and falls through to the full lookup.
+    if key == "className"
+        && !CUSTOM_DOM_NAME.with(Cell::get)
+        && prototype_lookup_cached_miss(&cached_node_prototype(node), "className")
+    {
+        return class_name_value(node);
+    }
     // Own accessors and prototype data win over the builtin surface. An
     // undefined prototype placeholder still falls through to the computed
     // property, matching the element wrapper.
     if let Some(value) = get_expando(node, key) {
         return value;
     }
-    let receiver = Value::dom_node(node, realm_generation());
-    if let Some(inherited) = inherited_prototype_value(node, key, &receiver) {
-        return inherited;
+    let prototype = cached_node_prototype(node);
+    if prototype_lookup_cached_miss(&prototype, key) {
+        // The miss proof already watched this chain. A later override bumps
+        // the shape epoch and falls through to the receiver-based walk.
+    } else {
+        let receiver = Value::dom_node(node, realm_generation());
+        if let Some(inherited) = inherited_prototype_value_from(&prototype, key, &receiver) {
+            return inherited;
+        }
     }
     if let Some(cached) = cached_tree_method(node, key) {
         return cached;
@@ -1464,6 +1524,15 @@ fn dom_imm_set(node: u32, key: &str, value: Value) -> bool {
         wrapper.set_property(key, value);
         return true;
     }
+    // Warmed ordinary HTML `className` writes skip the setter-key walk when
+    // the prototype chain has already proven that setter is absent.
+    if key == "className"
+        && !CUSTOM_DOM_NAME.with(Cell::get)
+        && prototype_lookup_cached_miss(&cached_node_prototype(node), "__w3cos_setter_className")
+    {
+        set_html_class_name(node, &value);
+        return true;
+    }
     let mut setter_buf = [0u8; 96];
     let setter_key = dom_accessor_key(&mut setter_buf, "__w3cos_setter_", key);
     let receiver = Value::dom_node(node, realm_generation());
@@ -1488,6 +1557,7 @@ fn fast_imm_computed_get(node: u32, key: &str) -> Option<Value> {
         // SVG elements return an SVGAnimatedString object, not a string.
         "className" if is_svg_node(node) => return None,
         "className" => class_name_value(node),
+        "classList" => class_list_value(node),
         "childNodes" => child_nodes_value(node),
         "nodeType" => Value::Number(dom::node_type(node) as f64),
         _ => return None,
@@ -1498,15 +1568,19 @@ fn fast_imm_computed_set(node: u32, key: &str, value: &Value) -> bool {
     if key != "className" {
         return false;
     }
-    with_value_text(value, |text| dom::set_attribute(node, "class", text));
+    set_html_class_name(node, value);
     true
 }
 
-fn parent_node_value(node: u32) -> Value {
-    get_expando(node, "parentNode").unwrap_or_else(|| match dom::parent_node(node) {
+fn computed_parent_node(node: u32) -> Value {
+    match dom::parent_node(node) {
         Some(0) => document_value(),
         parent => element_or_null(parent),
-    })
+    }
+}
+
+fn parent_node_value(node: u32) -> Value {
+    get_expando(node, "parentNode").unwrap_or_else(|| computed_parent_node(node))
 }
 
 fn dom_accessor_key<'a>(
@@ -1661,6 +1735,7 @@ thread_local! {
 fn cached_node_prototype(node: u32) -> Value {
     thread_local! {
         static DIV_PROTO: RefCell<Option<(u32, Value)>> = const { RefCell::new(None) };
+        static SPAN_PROTO: RefCell<Option<(u32, Value)>> = const { RefCell::new(None) };
         static OTHER: RefCell<(u32, HashMap<(u16, &'static str), Value>)> =
             RefCell::new((0, HashMap::new()));
     }
@@ -1673,7 +1748,12 @@ fn cached_node_prototype(node: u32) -> Value {
     }
     let generation = realm_generation();
     let node_type = dom::node_type(node);
-    if node_type == 1 && dom::tag_is(node, "div") {
+    let tag = if node_type == 1 {
+        dom::tag_static(node)
+    } else {
+        ""
+    };
+    if tag == "div" {
         return DIV_PROTO.with(|slot| {
             if let Some((owner, prototype)) = slot.borrow().as_ref()
                 && *owner == generation
@@ -1685,11 +1765,18 @@ fn cached_node_prototype(node: u32) -> Value {
             prototype
         });
     }
-    let tag = if node_type == 1 {
-        dom::tag_static(node)
-    } else {
-        ""
-    };
+    if tag == "span" {
+        return SPAN_PROTO.with(|slot| {
+            if let Some((owner, prototype)) = slot.borrow().as_ref()
+                && *owner == generation
+            {
+                return prototype.clone();
+            }
+            let prototype = element_prototype(node);
+            *slot.borrow_mut() = Some((generation, prototype.clone()));
+            prototype
+        });
+    }
     let key = (node_type, tag);
     OTHER.with(|cache| {
         {
@@ -1816,6 +1903,9 @@ fn try_fast_dom_dispatch(node: u32, event: &Value) -> Option<bool> {
 fn try_fast_dom_method(receiver: &Value, key: &str, args: &[Value]) -> Option<Value> {
     if matches!(key, "createElement" | "createTextNode") {
         return try_fast_document_create(receiver, key, args);
+    }
+    if let Some(value) = try_fast_class_list_method(receiver, key, args) {
+        return Some(value);
     }
     if fast_dom_method_slot(key).is_none() {
         return None;
@@ -2143,12 +2233,7 @@ fn query_selector_on(node: u32, args: &[Value]) -> Value {
 
 fn query_selector_all_on(node: u32, args: &[Value]) -> Value {
     let sel = query_selector_argument(args, node);
-    node_list(
-        query_selector_all_scoped(Some(node), &sel)
-            .into_iter()
-            .map(dom_handle)
-            .collect(),
-    )
+    node_list_ids(query_selector_all_scoped(Some(node), &sel))
 }
 
 fn replace_children_on(node: u32, args: &[Value]) -> Value {
@@ -2378,7 +2463,10 @@ fn fast_default_location_hash(owner_document: &Value) -> Option<Value> {
 
 fn matches_on_selector_hash(node: u32, args: &[Value], sel: &str, hash: &str) -> Value {
     let target_id = hash.strip_prefix('#').filter(|target| !target.is_empty());
-    if sel.contains(":popover-open") || sel.contains(":modal") || sel.contains(":focus") {
+    // Simple class selectors have no colon, so skip the runtime-state scans.
+    if sel.contains(':')
+        && (sel.contains(":popover-open") || sel.contains(":modal") || sel.contains(":focus"))
+    {
         let parts = selector_chain_parts(sel);
         if parts.is_empty() {
             dom_exception("Invalid selector", "SyntaxError");
@@ -3139,7 +3227,12 @@ fn fast_set_data_str(object: &Value, name: &str, text: &str) -> bool {
     };
     match name {
         "id" => dom::set_attribute(node, "id", text),
-        "className" => dom::set_attribute(node, "class", text),
+        "className" => {
+            dom::set_attribute(node, "class", text);
+            if dom::class_name(node) == text {
+                remember_class_name_value(node, Value::string(text));
+            }
+        }
         "textContent" => apply_text_content(node, text),
         _ => return false,
     }
@@ -3529,6 +3622,11 @@ fn html_collection_nodes(ids: impl Fn() -> Vec<u32> + 'static) -> Value {
     )
 }
 
+fn node_list_ids(ids: Vec<u32>) -> Value {
+    let ids = Rc::new(ids);
+    live_node_list_nodes(move || ids.as_ref().clone())
+}
+
 fn live_node_list_nodes(ids: impl Fn() -> Vec<u32> + 'static) -> Value {
     let ids = Rc::new(ids);
     let count_ids = ids.clone();
@@ -3803,12 +3901,22 @@ fn node_text_content(node: u32) -> Value {
 
 /// camelCase CSS property → kebab-case (`fontSize` → `font-size`).
 fn camel_to_kebab(s: &str) -> String {
+    camel_to_kebab_cow(s).into_owned()
+}
+
+/// Borrow lowercase CSSOM names (`color`, `width`) and allocate only when a
+/// camelCase identifier actually needs rewriting.
+fn camel_to_kebab_cow(s: &str) -> std::borrow::Cow<'_, str> {
     if s == "cssFloat" {
-        return "float".to_string();
+        return std::borrow::Cow::Borrowed("float");
     }
     if !s.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        return s.to_string();
+        return std::borrow::Cow::Borrowed(s);
     }
+    std::borrow::Cow::Owned(camel_to_kebab_owned(s))
+}
+
+fn camel_to_kebab_owned(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
     for (i, c) in s.chars().enumerate() {
         if c.is_ascii_uppercase() {
@@ -4496,6 +4604,137 @@ fn cached_subtree_id_matches(root: u32, include_root: bool, id: &str) -> Vec<u32
     })
 }
 
+fn simple_class_query(selector: &str) -> Option<&str> {
+    let class = selector.strip_prefix('.')?;
+    (!class.is_empty()
+        && class
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
+    .then_some(class)
+}
+
+fn simple_attr_eq_query(selector: &str) -> Option<(&str, &str)> {
+    let inner = selector.strip_prefix('[')?.strip_suffix(']')?;
+    let (name, raw_value) = inner.split_once('=')?;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    let value = if let Some(quoted) = raw_value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+    {
+        quoted
+    } else if let Some(quoted) = raw_value
+        .strip_prefix('\'')
+        .and_then(|value| value.strip_suffix('\''))
+    {
+        quoted
+    } else if !raw_value.is_empty()
+        && raw_value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        raw_value
+    } else {
+        return None;
+    };
+    if value
+        .bytes()
+        .any(|byte| matches!(byte, b'"' | b'\'' | b']'))
+    {
+        return None;
+    }
+    Some((name, value))
+}
+
+fn query_simple_class(scope: Option<u32>, class: &str, limit: usize) -> Vec<u32> {
+    let atom = w3cos_dom::atom::Atom::intern(class);
+    query_walk_scoped_doc(scope, limit, |doc, node| {
+        doc.get_node(w3cos_dom::NodeId::from_u32(node))
+            .class_list
+            .contains(&atom)
+    })
+}
+
+fn query_simple_attr_eq(scope: Option<u32>, name: &str, value: &str, limit: usize) -> Vec<u32> {
+    query_walk_scoped_doc(scope, limit, |doc, node| {
+        let html_document = doc.is_html_document();
+        let element = doc.get_node(w3cos_dom::NodeId::from_u32(node));
+        let html_element = html_document && element.is_html_element;
+        element.attributes.iter().any(|(actual_name, actual)| {
+            let names_equal = if html_element {
+                actual_name.as_static().eq_ignore_ascii_case(name)
+            } else {
+                actual_name.as_static() == name
+            };
+            names_equal && actual.as_str() == value
+        })
+    })
+}
+
+fn query_walk_scoped_doc(
+    scope: Option<u32>,
+    limit: usize,
+    mut pred: impl FnMut(&w3cos_dom::Document, u32) -> bool,
+) -> Vec<u32> {
+    let mut matches = Vec::new();
+    if limit == 0 {
+        return matches;
+    }
+    let (root, include_root) = match scope {
+        Some(scope) => (scope, false),
+        None => (document_element_id(), true),
+    };
+    dom::with_document(|doc| {
+        if include_root
+            && doc.get_node(w3cos_dom::NodeId::from_u32(root)).node_type
+                == w3cos_dom::node::NodeType::Element
+            && pred(doc, root)
+        {
+            matches.push(root);
+            if matches.len() >= limit {
+                return;
+            }
+        }
+        let next_in_subtree = |node: u32| -> Option<u32> {
+            let current = doc.get_node(w3cos_dom::NodeId::from_u32(node));
+            if let Some(child) = current.first_child {
+                return Some(child.as_u32());
+            }
+            let mut cursor = node;
+            while cursor != root {
+                let current = doc.get_node(w3cos_dom::NodeId::from_u32(cursor));
+                if let Some(next) = w3cos_dom::node::sib(current.next_sibling) {
+                    return Some(next.as_u32());
+                }
+                cursor = current.parent?.as_u32();
+            }
+            None
+        };
+        let mut cursor = doc
+            .get_node(w3cos_dom::NodeId::from_u32(root))
+            .first_child
+            .map(|id| id.as_u32());
+        while let Some(node) = cursor {
+            if doc.get_node(w3cos_dom::NodeId::from_u32(node)).node_type
+                == w3cos_dom::node::NodeType::Element
+                && pred(doc, node)
+            {
+                matches.push(node);
+                if matches.len() >= limit {
+                    break;
+                }
+            }
+            cursor = next_in_subtree(node);
+        }
+    });
+    matches
+}
+
 fn query_selector_all_scoped(scope: Option<u32>, selector: &str) -> Vec<u32> {
     query_selector_scoped(scope, selector, usize::MAX)
 }
@@ -4513,6 +4752,12 @@ fn query_selector_scoped(scope: Option<u32>, selector: &str, limit: usize) -> Ve
         let mut matches = cached_subtree_id_matches(root, scope.is_none(), &id);
         matches.truncate(limit);
         return matches;
+    }
+    if let Some(class) = simple_class_query(selector) {
+        return query_simple_class(scope, class, limit);
+    }
+    if let Some((name, value)) = simple_attr_eq_query(selector) {
+        return query_simple_attr_eq(scope, name, value, limit);
     }
     // The selector text is the same for every candidate: classify it once.
     let runtime_parts =
@@ -4778,6 +5023,16 @@ fn pin_element_wrapper(node: u32) {
 }
 
 fn release_element_subtree(root: u32) {
+    if ELEMENT_VALUES.with(|cache| cache.borrow().is_empty()) {
+        return;
+    }
+    // A detached leaf with no memo cannot hide a descendant wrapper. Skip the
+    // subtree walk that pooled append/remove would otherwise repeat per node.
+    if dom::first_child(root).is_none()
+        && !ELEMENT_VALUES.with(|cache| cache.borrow().contains_key(&root))
+    {
+        return;
+    }
     walk_subtree(root, &mut release_element_wrapper);
 }
 
@@ -6172,6 +6427,15 @@ fn fresh_simple_element(parent: u32, child: u32) -> bool {
 }
 
 fn subtree_has_element_memo(root: u32) -> bool {
+    if ELEMENT_VALUES.with(|cache| cache.borrow().is_empty()) {
+        return false;
+    }
+    if ELEMENT_VALUES.with(|cache| cache.borrow().contains_key(&root)) {
+        return true;
+    }
+    if dom::first_child(root).is_none() {
+        return false;
+    }
     let mut found = false;
     walk_subtree(root, &mut |node| {
         if !found {
@@ -6254,9 +6518,41 @@ fn subtree_has_authored_lifecycle_state(root: u32) -> bool {
 /// neither, so removal can avoid materializing every node just to discover
 /// that there is no callback to run.
 fn disconnected_lifecycle_may_be_observable(root: u32) -> bool {
-    crate::custom_elements_web::has_definitions()
-        || subtree_has_element_memo(root)
-        || subtree_has_authored_lifecycle_state(root)
+    if crate::custom_elements_web::has_definitions() {
+        return true;
+    }
+    if subtree_has_element_memo(root) {
+        return true;
+    }
+    // Leaf immediates with a clean builtin prototype cannot run
+    // disconnectedCallback. Authored expandos or a dirty prototype still
+    // take the subtree scan so a later override remains observable.
+    if !LIFECYCLE_EXPANDO_AUTHORED.with(Cell::get)
+        && dom::first_child(root).is_none()
+        && !lifecycle_prototype_observable(root)
+    {
+        return false;
+    }
+    subtree_has_authored_lifecycle_state(root)
+}
+
+fn lifecycle_prototype_observable(node: u32) -> bool {
+    let prototype = cached_node_prototype(node);
+    let identity = prototype.identity_hash();
+    let generation = realm_generation();
+    let epoch = w3cos_core::intrinsics::dom_shape_epoch();
+    LIFECYCLE_PROTOTYPE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != generation || cache.1 != epoch {
+            cache.0 = generation;
+            cache.1 = epoch;
+            cache.2.clear();
+        }
+        *cache
+            .2
+            .entry(identity)
+            .or_insert_with(|| prototype_chain_has_authored_lifecycle(prototype))
+    })
 }
 
 fn insert_child_or_fragment(parent: u32, child: u32, reference: Option<u32>) {
@@ -6913,7 +7209,7 @@ fn parsed_document_value(
                 matches.push(root);
             }
             matches.extend(query_selector_all_scoped(Some(root), &selector));
-            node_list(matches.into_iter().map(dom_handle).collect())
+            node_list_ids(matches)
         }),
     );
     props.insert(
@@ -10102,8 +10398,9 @@ fn caret_position_from_point(x: f32, y: f32) -> Value {
 }
 
 fn is_svg_node(node: u32) -> bool {
-    get_expando(node, "namespaceURI")
-        .is_some_and(|namespace| namespace.to_js_string() == "http://www.w3.org/2000/svg")
+    CUSTOM_DOM_NAME.with(Cell::get)
+        && get_expando(node, "namespaceURI")
+            .is_some_and(|namespace| namespace.to_js_string() == "http://www.w3.org/2000/svg")
 }
 
 fn svg_number_attribute(node: u32, name: &str, default: f64) -> f64 {
@@ -13466,7 +13763,7 @@ fn element_computed_set(node: u32, key: &str, value: Value) -> bool {
         "name" if dom::tag_name(node) == "slot" => {
             dom::set_attribute(node, "name", &value.to_js_string())
         }
-        "className" => with_value_text(&value, |text| dom::set_attribute(node, "class", text)),
+        "className" => set_html_class_name(node, &value),
         "style" => apply_html_attribute(node, "style", &value.to_js_string()),
         // Web IDL exposes Element.classList as a readonly [SameObject]
         // attribute. Assignment is ignored rather than replacing the live
@@ -14356,6 +14653,143 @@ fn write_class_value(node: u32, value: &str) {
     start_changed_transitions(node, &before, &after);
 }
 
+fn finish_class_list_mutation(
+    node: u32,
+    before: Vec<TransitionSnapshot>,
+    old_value: Option<String>,
+) {
+    crate::observers_web::notify_attribute(node, "class", old_value.as_deref());
+    let after = capture_transition_snapshots(node);
+    start_changed_transitions(node, &before, &after);
+}
+
+fn class_list_add_tokens(node: u32, additions: &[String]) {
+    let before = capture_transition_snapshots(node);
+    let old_value = dom::get_attribute(node, "class");
+    for addition in additions {
+        dom::with_document_mut(|doc| {
+            w3cos_dom::Element::new(w3cos_dom::NodeId::from_u32(node))
+                .class_list_add(doc, addition);
+        });
+    }
+    let has_tokens = dom::with_document(|doc| {
+        !doc.get_node(w3cos_dom::NodeId::from_u32(node))
+            .class_list
+            .is_empty()
+    });
+    if old_value.is_some() || has_tokens {
+        // DOMTokenList update steps rewrite the attribute from the token set,
+        // including a duplicate add that only normalizes whitespace.
+        dom::reflect_class_attribute(node);
+    }
+    finish_class_list_mutation(node, before, old_value);
+}
+
+fn class_list_remove_tokens(node: u32, removals: &[String]) {
+    if !dom::has_class_attribute(node) {
+        return;
+    }
+    let before = capture_transition_snapshots(node);
+    let old_value = dom::get_attribute(node, "class");
+    for removal in removals {
+        dom::with_document_mut(|doc| {
+            w3cos_dom::Element::new(w3cos_dom::NodeId::from_u32(node))
+                .class_list_remove(doc, removal);
+        });
+    }
+    dom::reflect_class_attribute(node);
+    finish_class_list_mutation(node, before, old_value);
+}
+
+fn live_class_list_node(this: &Value) -> Option<u32> {
+    let object = this.object_ref_raw()?;
+    let stored = {
+        let object = object.borrow();
+        if !object.has_own_property("__w3cos_class_list_node") {
+            return None;
+        }
+        object.get_direct("__w3cos_class_list_node")
+    };
+    if !stored.is_number() {
+        return None;
+    }
+    let node = stored.to_u32();
+    if let Some(live) = get_expando(node, "classList")
+        && live.object_identity_bits() != this.object_identity_bits()
+    {
+        return None;
+    }
+    Some(node)
+}
+
+fn class_list_method_slot(key: &str) -> Option<u8> {
+    Some(match key {
+        "add" => 0,
+        "remove" => 1,
+        "toggle" => 2,
+        "contains" => 3,
+        _ => return None,
+    })
+}
+
+fn class_list_method_is_builtin(this: &Value, key: &str, slot: u8) -> bool {
+    let Some(object) = this.as_object() else {
+        return false;
+    };
+    object
+        .borrow()
+        .own_data(key)
+        .is_some_and(|method| method.strict_eq(&shared_class_list_method(slot)))
+}
+
+fn try_fast_class_list_method(receiver: &Value, key: &str, args: &[Value]) -> Option<Value> {
+    let slot = class_list_method_slot(key)?;
+    let node = live_class_list_node(receiver)?;
+    if !class_list_method_is_builtin(receiver, key, slot) {
+        return None;
+    }
+    Some(match slot {
+        0 => {
+            let additions = validated_class_tokens(args);
+            class_list_add_tokens(node, &additions);
+            Value::Undefined
+        }
+        1 => {
+            let removals = validated_class_tokens(args);
+            class_list_remove_tokens(node, &removals);
+            Value::Undefined
+        }
+        2 => {
+            let token = arg(args, 0).to_js_string();
+            validate_class_token(&token);
+            class_list_toggle_token(node, &token, &arg(args, 1))
+        }
+        _ => Value::Bool(dom::class_list_contains(node, &arg(args, 0).to_js_string())),
+    })
+}
+
+fn class_list_toggle_token(node: u32, token: &str, force: &Value) -> Value {
+    let contains = dom::class_list_contains(node, token);
+    if !force.is_undefined() && force.to_bool() == contains {
+        return Value::Bool(contains);
+    }
+    let before = capture_transition_snapshots(node);
+    let old_value = dom::get_attribute(node, "class");
+    if contains {
+        dom::with_document_mut(|doc| {
+            w3cos_dom::Element::new(w3cos_dom::NodeId::from_u32(node))
+                .class_list_remove(doc, token);
+        });
+    } else {
+        dom::with_document_mut(|doc| {
+            w3cos_dom::Element::new(w3cos_dom::NodeId::from_u32(node)).class_list_add(doc, token);
+        });
+    }
+    dom::reflect_class_attribute(node);
+    finish_class_list_mutation(node, before, old_value);
+    Value::Bool(!contains)
+}
+
 fn class_list_receiver(this: &Value) -> u32 {
     let Some(object) = this.object_ref_raw() else {
         type_error("Illegal invocation");
@@ -14397,44 +14831,20 @@ fn shared_class_list_method(slot: u8) -> Value {
             0 => func(|this, args| {
                 let node = class_list_receiver(&this);
                 let additions = validated_class_tokens(&args);
-                let mut tokens = class_token_strings(node);
-                for addition in additions {
-                    if !tokens.contains(&addition) {
-                        tokens.push(addition);
-                    }
-                }
-                if dom::get_attribute(node, "class").is_some() || !tokens.is_empty() {
-                    write_class_tokens(node, &tokens);
-                }
+                class_list_add_tokens(node, &additions);
                 Value::Undefined
             }),
             1 => func(|this, args| {
                 let node = class_list_receiver(&this);
                 let removals = validated_class_tokens(&args);
-                if dom::get_attribute(node, "class").is_some() {
-                    let mut tokens = class_token_strings(node);
-                    tokens.retain(|token| !removals.contains(token));
-                    write_class_tokens(node, &tokens);
-                }
+                class_list_remove_tokens(node, &removals);
                 Value::Undefined
             }),
             2 => func(|this, args| {
                 let node = class_list_receiver(&this);
                 let token = arg(&args, 0).to_js_string();
                 validate_class_token(&token);
-                let force = arg(&args, 1);
-                let mut tokens = class_token_strings(node);
-                let contains = tokens.contains(&token);
-                if !force.is_undefined() && force.to_bool() == contains {
-                    return Value::Bool(contains);
-                }
-                if contains {
-                    tokens.retain(|candidate| candidate != &token);
-                } else {
-                    tokens.push(token);
-                }
-                write_class_tokens(node, &tokens);
-                Value::Bool(!contains)
+                class_list_toggle_token(node, &token, &arg(&args, 1))
             }),
             3 => func(|this, args| {
                 let node = class_list_receiver(&this);
@@ -15634,7 +16044,7 @@ struct ComputedValueCache {
     epoch: (u32, u64, u64, u64),
     names: Vec<String>,
     ids: HashMap<String, u32>,
-    values: HashMap<(u32, u32), String>,
+    values: HashMap<(u32, u32), Value>,
 }
 
 impl ComputedValueCache {
@@ -15667,6 +16077,10 @@ fn computed_value_cache_allowed(pseudo: Option<&str>, property: &str) -> bool {
 }
 
 fn computed_style_property_value(node: u32, pseudo: Option<&str>, property: &str) -> String {
+    computed_style_property_js_value(node, pseudo, property).to_js_string()
+}
+
+fn computed_style_property_js_value(node: u32, pseudo: Option<&str>, property: &str) -> Value {
     if computed_value_cache_allowed(pseudo, property) {
         let epoch = {
             let style = dom::computed_style_query_epoch();
@@ -15683,7 +16097,9 @@ fn computed_style_property_value(node: u32, pseudo: Option<&str>, property: &str
         }) {
             return value;
         }
-        let value = computed_style_property_value_uncached(node, pseudo, property);
+        let value = Value::string(&computed_style_property_value_uncached(
+            node, pseudo, property,
+        ));
         COMPUTED_VALUE_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             if cache.values.len() >= COMPUTED_VALUE_CACHE_LIMIT {
@@ -15694,7 +16110,9 @@ fn computed_style_property_value(node: u32, pseudo: Option<&str>, property: &str
         });
         return value;
     }
-    computed_style_property_value_uncached(node, pseudo, property)
+    Value::string(&computed_style_property_value_uncached(
+        node, pseudo, property,
+    ))
 }
 
 fn computed_style_property_value_uncached(
@@ -15916,17 +16334,79 @@ fn computed_style_value(node: u32, pseudo: Option<String>) -> Value {
     value
 }
 
-fn build_computed_style_value(node: u32, pseudo: Option<String>) -> Value {
+const COMPUTED_STYLE_NODE: &str = "__w3cos_cs_node";
+const COMPUTED_STYLE_GENERATION: &str = "__w3cos_realm_generation";
+const COMPUTED_STYLE_PSEUDO: &str = "__w3cos_cs_pseudo";
+
+fn computed_style_binding(target: &Value) -> Option<(u32, Option<String>)> {
+    let object = target.as_object()?;
+    let object = object.borrow();
+    let generation = object.own_data(COMPUTED_STYLE_GENERATION)?;
+    if !generation.is_number() || !bridge_realm_is_current(generation.to_u32()) {
+        return None;
+    }
+    let node = object.own_data(COMPUTED_STYLE_NODE)?;
+    if !node.is_number() {
+        return None;
+    }
+    let pseudo = object.own_data(COMPUTED_STYLE_PSEUDO).and_then(|value| {
+        value
+            .as_js_string()
+            .map(|text| text.as_str().to_string())
+            .filter(|text| !text.is_empty())
+    });
+    Some((node.to_u32(), pseudo))
+}
+
+fn computed_style_methods() -> (Value, Value) {
+    thread_local! {
+        static METHODS: RefCell<Option<(u32, Value, Value)>> = const { RefCell::new(None) };
+    }
     let generation = realm_generation();
-    let getter_pseudo = pseudo.clone();
-    let handler = ProxyBuilder::new()
+    METHODS.with(|slot| {
+        if let Some((cached_generation, get_property_value, get_property_priority)) =
+            slot.borrow().clone()
+            && cached_generation == generation
+        {
+            return (get_property_value, get_property_priority);
+        }
+        let get_property_value = func(|this, args| {
+            let Some((node, pseudo)) = computed_style_binding(&this) else {
+                return Value::string("");
+            };
+            let name = arg(&args, 0).to_js_string();
+            let property = camel_to_kebab_cow(&name);
+            computed_style_property_js_value(node, pseudo.as_deref(), property.as_ref())
+        });
+        let get_property_priority = func(|_, _| Value::string(""));
+        *slot.borrow_mut() = Some((
+            generation,
+            get_property_value.clone(),
+            get_property_priority.clone(),
+        ));
+        (get_property_value, get_property_priority)
+    })
+}
+
+fn shared_computed_style_proxy() -> w3cos_core::ProxyHandler {
+    thread_local! {
+        static PROXY: RefCell<Option<w3cos_core::ProxyHandler>> = const { RefCell::new(None) };
+    }
+    PROXY.with(|slot| {
+        if slot.borrow().is_none() {
+            *slot.borrow_mut() = Some(build_computed_style_proxy());
+        }
+        slot.borrow().clone().expect("computed style proxy")
+    })
+}
+
+fn build_computed_style_proxy() -> w3cos_core::ProxyHandler {
+    ProxyBuilder::new()
         .live_target()
-        .get(move |target, key, _| {
-            if !bridge_realm_is_current(generation) {
-                return Value::Undefined;
-            }
-            // Own methods live on the proxy target. Read them directly so a
-            // computed-style property access does not clone the target.
+        .get(|target, key, _| {
+            // Own methods and expandos live on the proxy target. Read them
+            // directly so a computed-style property access does not clone
+            // the target.
             let stored = target
                 .as_object()
                 .map(|object| object.borrow().get_direct(key))
@@ -15934,39 +16414,46 @@ fn build_computed_style_value(node: u32, pseudo: Option<String>) -> Value {
             if !stored.is_undefined() {
                 return stored;
             }
-            let property = camel_to_kebab(key);
-            Value::string(&computed_style_property_value(
-                node,
-                getter_pseudo.as_deref(),
-                &property,
-            ))
+            let Some((node, pseudo)) = computed_style_binding(target) else {
+                return Value::Undefined;
+            };
+            let property = camel_to_kebab_cow(key);
+            computed_style_property_js_value(node, pseudo.as_deref(), property.as_ref())
         })
-        .has(move |target, key| {
+        .has(|target, key| {
             target
                 .as_object()
                 .is_some_and(|object| object.borrow().has_direct(key))
                 || css_property_supported(&camel_to_kebab(key), "initial")
         })
-        .build();
-    let method_pseudo = pseudo;
-    let target = HashMap::from([
-        (
-            "getPropertyValue".to_string(),
-            func(move |_, args| {
-                let property = camel_to_kebab(&arg(&args, 0).to_js_string());
-                Value::string(&computed_style_property_value(
-                    node,
-                    method_pseudo.as_deref(),
-                    &property,
-                ))
-            }),
-        ),
-        (
-            "getPropertyPriority".to_string(),
-            func(|_, _| Value::string("")),
-        ),
-    ]);
-    let value = Value::Object(Rc::new(RefCell::new(JsObject::with_proxy(target, handler))));
+        .build()
+}
+
+fn build_computed_style_value(node: u32, pseudo: Option<String>) -> Value {
+    let generation = realm_generation();
+    let (get_property_value, get_property_priority) = computed_style_methods();
+    let value = if let Some(pseudo) = pseudo.as_deref() {
+        Value::proxied_host_object(
+            &[
+                (COMPUTED_STYLE_NODE, Value::Number(node as f64)),
+                (COMPUTED_STYLE_GENERATION, Value::Number(generation as f64)),
+                (COMPUTED_STYLE_PSEUDO, Value::string(pseudo)),
+                ("getPropertyValue", get_property_value),
+                ("getPropertyPriority", get_property_priority),
+            ],
+            shared_computed_style_proxy(),
+        )
+    } else {
+        Value::proxied_host_object(
+            &[
+                (COMPUTED_STYLE_NODE, Value::Number(node as f64)),
+                (COMPUTED_STYLE_GENERATION, Value::Number(generation as f64)),
+                ("getPropertyValue", get_property_value),
+                ("getPropertyPriority", get_property_priority),
+            ],
+            shared_computed_style_proxy(),
+        )
+    };
     w3cos_core::class::set_prototype_of(
         &value,
         &css_style_declaration_class().get_property("prototype"),
@@ -20326,12 +20813,7 @@ fn build_document_value() -> Value {
         func(|_, args| {
             let root = document_element_id();
             let sel = query_selector_argument(&args, root);
-            node_list(
-                query_live_document_all(&sel)
-                    .into_iter()
-                    .map(dom_handle)
-                    .collect(),
-            )
+            node_list_ids(query_live_document_all(&sel))
         }),
     );
     props.insert(
@@ -24604,7 +25086,9 @@ pub fn reset_bridge() {
     COLLECTION_ROOTS.with(|roots| roots.borrow_mut().clear());
     LENGTH_SHADOWS.with(|shadows| shadows.borrow_mut().clear());
     ELEMENT_PROPS.with(|c| c.borrow_mut().clear());
+    ELEMENT_PROPS_USED.with(|flag| flag.set(false));
     CUSTOM_DOM_NAME.with(|flag| flag.set(false));
+    PARENT_NODE_EXPANDO.with(|flag| flag.set(false));
     LIFECYCLE_EXPANDO_AUTHORED.with(|authored| authored.set(false));
     LIFECYCLE_PROTOTYPE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -29173,6 +29657,15 @@ mod tests {
             "even simple selectors must retain observable property reads"
         );
 
+        let invalid =
+            w3cos_core::catch_js(|| element.call_method("matches", vec![Value::string(".123")]))
+                .unwrap_err();
+        assert_eq!(invalid.get_property("name"), Value::string("SyntaxError"));
+        let dotted =
+            w3cos_core::catch_js(|| element.call_method("matches", vec![Value::string(".")]))
+                .unwrap_err();
+        assert_eq!(dotted.get_property("name"), Value::string("SyntaxError"));
+
         let order = Rc::new(RefCell::new(Vec::new()));
         let observed = Rc::clone(&order);
         document.set_property(
@@ -29471,6 +29964,19 @@ mod tests {
             .get_property("attributes")
             .call_method("removeNamedItem", vec![Value::string("class")]);
         assert_eq!(element.get_property("className").to_js_string(), "");
+
+        let assigned = Value::string("bench active");
+        element.set_property("className", assigned.clone());
+        assert!(
+            element.get_property("className").strict_eq(&assigned),
+            "a normalized className assignment should reuse the interned string"
+        );
+        element.set_property("className", Value::string("bench  active"));
+        assert_eq!(
+            element.get_property("className").to_js_string(),
+            "bench active",
+            "className getter still serializes collapsed whitespace"
+        );
     }
 
     #[test]
@@ -30550,6 +31056,24 @@ mod tests {
             })],
         );
         assert_eq!(visited.borrow().as_slice(), ["bar"]);
+        div.get_property("classList")
+            .call_method("add", vec![Value::string("bar")]);
+        assert_eq!(
+            div.call_method("getAttribute", vec![Value::string("class")])
+                .to_js_string(),
+            "bar"
+        );
+        assert!(
+            div.call_method("querySelector", vec![Value::string(".bar")])
+                .is_null()
+        );
+        assert_eq!(
+            document_value()
+                .call_method("querySelector", vec![Value::string(".bar")])
+                .get_property("className")
+                .to_js_string(),
+            "bar"
+        );
     }
 
     #[test]
@@ -30581,6 +31105,23 @@ mod tests {
             first.get_property("className").to_js_string(),
             "one two three"
         );
+
+        first_list.set_property(
+            "toggle",
+            func({
+                let first = first.clone();
+                move |_, _| {
+                    first.set_property("className", Value::string("overridden"));
+                    Value::Bool(true)
+                }
+            }),
+        );
+        assert!(
+            first_list
+                .call_method("toggle", vec![Value::string("one")])
+                .to_bool()
+        );
+        assert_eq!(first.get_property("className").to_js_string(), "overridden");
 
         let wrong = w3cos_core::catch_js(|| {
             add.call(Value::object(HashMap::new()), vec![Value::string("")])
@@ -31025,6 +31566,18 @@ mod tests {
         assert!(
             host.call_method("querySelector", vec![Value::string(".missing")])
                 .is_null()
+        );
+        assert_eq!(
+            host.call_method("querySelectorAll", vec![Value::string(".y")])
+                .get_property("length")
+                .to_number(),
+            3.0
+        );
+        assert_eq!(
+            host.call_method("querySelector", vec![Value::string("[data-i=\"2\"]")])
+                .get_property("tagName")
+                .to_js_string(),
+            "B"
         );
     }
 
@@ -38482,6 +39035,65 @@ try {
         assert!(!third.strict_eq(&first));
         let before = win.call_method("getComputedStyle", vec![div, Value::string("::before")]);
         assert!(!before.strict_eq(&first));
+        assert_eq!(
+            first
+                .call_method("getPropertyValue", vec![Value::string("width")])
+                .to_js_string(),
+            "7px"
+        );
+        assert_eq!(
+            before
+                .call_method("getPropertyValue", vec![Value::string("width")])
+                .to_js_string()
+                .is_empty(),
+            false
+        );
+    }
+
+    #[test]
+    fn get_computed_style_stays_live_across_class_attribute_and_stylesheet_changes() {
+        setup();
+        set_viewport(800.0, 600.0);
+        let document = document_value();
+        let sheet = document.call_method("createElement", vec![Value::string("style")]);
+        sheet.set_property(
+            "textContent",
+            Value::string(
+                ".live-a{width:11px;color:rgb(1, 2, 3)}.live-b{width:22px;color:rgb(4, 5, 6)}",
+            ),
+        );
+        document
+            .get_property("head")
+            .call_method("appendChild", vec![sheet.clone()]);
+        let div = create_in_body("div");
+        div.set_property("className", Value::string("live-a"));
+        let computed = window_value().call_method("getComputedStyle", vec![div.clone()]);
+        assert_eq!(computed.get_property("width").to_js_string(), "11px");
+        assert_eq!(
+            computed.get_property("color").to_js_string(),
+            "rgb(1, 2, 3)"
+        );
+        div.set_property("className", Value::string("live-b"));
+        assert_eq!(computed.get_property("width").to_js_string(), "22px");
+        assert_eq!(
+            computed.get_property("color").to_js_string(),
+            "rgb(4, 5, 6)"
+        );
+        div.call_method(
+            "setAttribute",
+            vec![Value::string("style"), Value::string("width: 33px")],
+        );
+        assert_eq!(computed.get_property("width").to_js_string(), "33px");
+        sheet.set_property(
+            "textContent",
+            Value::string(".live-b{width:44px;color:rgb(7, 8, 9)}"),
+        );
+        div.call_method("removeAttribute", vec![Value::string("style")]);
+        assert_eq!(computed.get_property("width").to_js_string(), "44px");
+        assert_eq!(
+            computed.get_property("color").to_js_string(),
+            "rgb(7, 8, 9)"
+        );
     }
 
     #[test]

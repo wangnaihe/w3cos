@@ -214,15 +214,18 @@ pub fn append_child(parent: u32, child: u32) {
 }
 
 pub fn remove_child(parent: u32, child: u32) {
-    let previous = previous_sibling(child);
-    let next = next_sibling(child);
+    let observe = !crate::observers_web::mutation_observers_empty();
+    let previous = observe.then(|| previous_sibling(child)).flatten();
+    let next = observe.then(|| next_sibling(child)).flatten();
     let was_child = parent_node(child) == Some(parent);
     with_document_mut(|doc| {
         doc.remove_child(NodeId::from_u32(parent), NodeId::from_u32(child));
     });
     mark_dom_dirty();
     if was_child {
-        crate::observers_web::notify_child_list(parent, &[], &[child], previous, next);
+        if observe {
+            crate::observers_web::notify_child_list(parent, &[], &[child], previous, next);
+        }
         #[cfg(feature = "dynamic-js")]
         crate::dynamic_script::notify_node_removed(child);
         #[cfg(feature = "dynamic-js")]
@@ -614,6 +617,7 @@ pub fn class_list_add(node: u32, class: &str) {
     with_document_mut(|doc| {
         let el = w3cos_dom::Element::new(NodeId::from_u32(node));
         el.class_list_add(doc, class);
+        el.reflect_class_attribute(doc);
     });
     mark_dom_dirty();
     crate::jsdom::invalidate_class_name_cache(node);
@@ -627,6 +631,7 @@ pub fn class_list_remove(node: u32, class: &str) {
     with_document_mut(|doc| {
         let el = w3cos_dom::Element::new(NodeId::from_u32(node));
         el.class_list_remove(doc, class);
+        el.reflect_class_attribute(doc);
     });
     mark_dom_dirty();
     crate::jsdom::invalidate_class_name_cache(node);
@@ -639,7 +644,9 @@ pub fn class_list_toggle(node: u32, class: &str) -> bool {
     let old_value = get_attribute(node, "class");
     let result = with_document_mut(|doc| {
         let el = w3cos_dom::Element::new(NodeId::from_u32(node));
-        el.class_list_toggle(doc, class)
+        let result = el.class_list_toggle(doc, class);
+        el.reflect_class_attribute(doc);
+        result
     });
     mark_dom_dirty();
     crate::jsdom::invalidate_class_name_cache(node);
@@ -647,6 +654,24 @@ pub fn class_list_toggle(node: u32, class: &str) -> bool {
         crate::observers_web::notify_attribute(node, "class", old_value.as_deref());
     }
     result
+}
+
+pub fn reflect_class_attribute(node: u32) {
+    with_document_mut(|doc| {
+        let el = w3cos_dom::Element::new(NodeId::from_u32(node));
+        el.reflect_class_attribute(doc);
+    });
+    mark_dom_dirty();
+    crate::jsdom::invalidate_class_name_cache(node);
+}
+
+pub fn has_class_attribute(node: u32) -> bool {
+    with_document(|doc| {
+        doc.get_node(NodeId::from_u32(node))
+            .attributes
+            .iter()
+            .any(|(name, _)| *name == w3cos_dom::atom::Atom::CLASS)
+    })
 }
 
 pub fn add_event_listener(node: u32, event: &str, action: EventAction) {
@@ -684,10 +709,7 @@ pub fn computed_style_query_epoch() -> (u64, u64, u64) {
 }
 
 pub fn computed_style_property(node: u32, property: &str) -> String {
-    with_document(|doc| {
-        let style = doc.computed_style_shared_for(NodeId::from_u32(node));
-        w3cos_dom::css_style::get_property_from_style(&style, property)
-    })
+    with_document(|doc| doc.computed_style_property(NodeId::from_u32(node), property))
 }
 
 pub fn computed_pseudo_style_property(node: u32, pseudo: &str, property: &str) -> String {

@@ -33,12 +33,13 @@ pub(super) fn reuse_stats() -> (u64, u64) {
     REUSE_STATS.with(Cell::get)
 }
 
-/// `W3COS_STREAM_DAMAGE_RELAX` (`=0|1|verify`, default `0`): Plan B on top
-/// of stream retained reuse.
+/// `W3COS_STREAM_DAMAGE_RELAX` (`=0|1|verify`, default `1`): local damage
+/// relax on top of stream retained reuse.
 /// - When a scroll shift would fail for a nonuniform backdrop behind the
 ///   scroller, keep pixels outside the scroller clip untouched and repaint
 ///   the full scroller clip without shifting (safe when the backdrop is not
-///   guaranteed uniform).
+///   guaranteed uniform). Prefer [`stream_interior_shift_mode`] when an
+///   interior shift is acceptable.
 /// - When a journaled box's container style or parent changed locally inside
 ///   the scroller, expand the damage band with old+new ranges instead of
 ///   falling back to a full raster.
@@ -51,9 +52,9 @@ pub(super) fn stream_damage_relax_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_STREAM_DAMAGE_RELAX").as_deref() {
-            Ok("1" | "true" | "yes") => 1,
+            Ok("0" | "false" | "no") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
@@ -61,6 +62,39 @@ pub(super) fn stream_damage_relax_mode() -> u8 {
 #[cfg(test)]
 thread_local! {
     static DAMAGE_RELAX_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+/// `W3COS_STREAM_INTERIOR_SHIFT` (`=0|1|verify`, default `1`): when a scroll
+/// shift would fail only because a solid full-cover backdrop or static overlay
+/// overlaps the scroller clip, still shift pixels **inside** the scroller clip,
+/// repaint the damage / newly exposed band, and locally repaint each static
+/// overlay (plus its shifted ghost) and any cross-zero glyph strip. Pixels
+/// outside the clip stay untouched. Does **not** zero `shift_delta` or expand
+/// to a full-clip repaint the way [`stream_damage_relax_mode`] soft-nonuniform
+/// does.
+///
+/// Default on: see-through imaged/rounded/text backdrops still fall back, and
+/// static overlays + cross-zero glyphs are repainted locally for 0-diff parity.
+/// `=0`/`false`/`no` disables; `=verify` records a hit and runs the full-frame
+/// pixel compare.
+pub(super) fn stream_interior_shift_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = INTERIOR_SHIFT_OVERRIDE.with(Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_STREAM_INTERIOR_SHIFT").as_deref() {
+            Ok("0" | "false" | "no") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static INTERIOR_SHIFT_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
 }
 
 pub(super) fn prepared_list_reuse_mode() -> u8 {
@@ -106,13 +140,29 @@ pub(super) struct State {
     clip_only: u64,
 }
 
+struct ScanCache {
+    generation: u64,
+    len: usize,
+    width: u32,
+    height: u32,
+    scroller: usize,
+    host: u32,
+    offset: (f32, f32),
+    clip: LayoutRect,
+    window_scroll: (f32, f32),
+    clip_only: u64,
+    on_screen: Vec<usize>,
+}
+
 thread_local! {
     static STATE: Cell<Option<State>> = const { Cell::new(None) };
     static SCRATCH: RefCell<Option<tiny_skia::Pixmap>> = const { RefCell::new(None) };
+    static SCAN_CACHE: RefCell<Option<ScanCache>> = const { RefCell::new(None) };
 }
 
 pub(super) fn clear() {
     STATE.with(|s| s.set(None));
+    SCAN_CACHE.with(|c| *c.borrow_mut() = None);
 }
 
 pub(super) fn restore(state: Option<State>) {
@@ -155,12 +205,22 @@ pub(super) fn current_state(
     let cascade = crate::dom::with_document(|d| d.cascade_generation());
     let mut clip_only = 0xcbf2_9ce4_8422_2325u64;
     for (index, rect) in &layout_results.clip_only_nodes {
+        let (sx, sy) = flat
+            .get(*index)
+            .and_then(|node| match node.on_click {
+                w3cos_std::EventAction::NativeHost { id, .. } => u32::try_from(*id).ok(),
+                _ => None,
+            })
+            .map(crate::dom::get_scroll_offset)
+            .unwrap_or((0.0, 0.0));
         for bits in [
             *index as u64,
             u64::from(rect.x.to_bits()),
             u64::from(rect.y.to_bits()),
             u64::from(rect.width.to_bits()),
             u64::from(rect.height.to_bits()),
+            u64::from(sx.to_bits()),
+            u64::from(sy.to_bits()),
         ] {
             clip_only = (clip_only ^ bits).wrapping_mul(0x0000_0100_0000_01b3);
         }
@@ -203,6 +263,48 @@ fn plain(kind: &ComponentKind) -> bool {
     )
 }
 
+fn has_background_image(style: &Style) -> bool {
+    style.background_image().as_deref().is_some_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none")
+    })
+}
+
+/// Returns Ok(true) if idx is inside scroller (directly or through
+/// intermediate nested scrollers whose offsets are tracked in
+/// layout_results.clip_only_nodes), Ok(false) if not inside scroller, or
+/// Err if an intermediate nested scroller is not tracked.
+fn scrolled_by(
+    layout_results: &layout::LayoutResults,
+    idx: usize,
+    scroller: usize,
+) -> std::result::Result<bool, &'static str> {
+    let mut cur = layout_results.scroll_ancestor.get(idx).copied().flatten();
+    let mut intermediates = [0usize; 64];
+    let mut n_mid = 0usize;
+    while let Some(anc) = cur {
+        if anc == scroller {
+            for &mid in &intermediates[..n_mid] {
+                if !layout_results
+                    .clip_only_nodes
+                    .iter()
+                    .any(|(i, _)| *i == mid)
+                {
+                    return Err("untracked nested scroller");
+                }
+            }
+            return Ok(true);
+        }
+        if n_mid >= intermediates.len() {
+            return Err("nested scroller cycle");
+        }
+        intermediates[n_mid] = anc;
+        n_mid += 1;
+        cur = layout_results.scroll_ancestor.get(anc).copied().flatten();
+    }
+    Ok(false)
+}
+
 fn padding(style: &Style) -> f32 {
     style.font_size.max(16.0) * 2.0 + 16.0 + style.border_width().max(0.0)
 }
@@ -240,14 +342,12 @@ fn add_node(
         return Some(());
     };
     // Only changes confined to the scrolling container are handled here.
-    let ancestor = if current {
-        layout_results.scroll_ancestor.get(index).copied().flatten()
-    } else {
-        // Previous removed nodes: check through the saved parent chain below.
-        None
-    };
     let mut at = if current { None } else { Some(index) };
-    let mut inside = ancestor == Some(state.scroller);
+    let mut inside = if current {
+        scrolled_by(layout_results, index, state.scroller).ok()?
+    } else {
+        false
+    };
     if !current {
         while let Some(i) = at {
             if i == state.scroller {
@@ -365,13 +465,13 @@ fn check_scroll_overlay_or_bg(
             && style.border_right_width().unwrap_or(0.0) <= 0.0
             && style.border_bottom_width().unwrap_or(0.0) <= 0.0
             && style.border_left_width().unwrap_or(0.0) <= 0.0
-            && style.background_image().is_none();
+            && !has_background_image(style);
         if !invisible {
             return Err("overlay over scrolled content");
         }
     } else if !scroller_opaque
         && (matches!(kind, ComponentKind::Text { .. })
-            || style.background_image().is_some()
+            || has_background_image(style)
             || style.border_radius() > 0.0
             || style.border_width() > 0.0
             || style.border_top_width().unwrap_or(0.0) > 0.0
@@ -400,7 +500,7 @@ fn check_decorated_scroller(
     if !simple(s)
         || s.border_width() > 0.0
         || s.border_radius() > 0.0
-        || s.background_image().is_some()
+        || has_background_image(s)
         || s.opacity < 0.999
     {
         return Err("decorated scroller");
@@ -502,8 +602,7 @@ fn compute_damage_band(
                     // outside-scroller cases still fall back.
                     let relax = stream_damage_relax_mode() != 0;
                     let inside = |idx: usize| {
-                        layout_results.scroll_ancestor.get(idx).copied().flatten()
-                            == Some(state.scroller)
+                        scrolled_by(layout_results, idx, state.scroller).unwrap_or(false)
                             || idx == state.scroller
                     };
                     let local = inside(i)
@@ -584,6 +683,8 @@ fn rasterize_stream_damage(
     top: usize,
     bottom: usize,
     delta: f32,
+    patches: &[(usize, usize, usize, usize)],
+    patch_nodes: &[Node<'_>],
 ) -> std::result::Result<(usize, usize), &'static str> {
     let c = state.clip;
     CPU_PIXMAP.with(|slot| {
@@ -594,7 +695,7 @@ fn rasterize_stream_damage(
         }
         SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
-            if top < bottom
+            if (top < bottom || !patches.is_empty())
                 && !scratch
                     .as_ref()
                     .is_some_and(|p| p.width() == state.width && p.height() == state.height)
@@ -612,10 +713,12 @@ fn rasterize_stream_damage(
                 scroll_info,
                 (top, bottom),
                 (delta != 0.0).then_some((c, delta)),
+                patches,
+                patch_nodes,
             );
             Ok::<(), &'static str>(())
         })?;
-        let dirty_rows = if delta != 0.0 {
+        let mut dirty_rows = if delta != 0.0 {
             let clip_top = (c.y.floor().max(0.0) as usize).min(state.height as usize);
             let clip_bottom =
                 ((c.y + c.height).ceil().max(0.0) as usize).min(state.height as usize);
@@ -627,6 +730,15 @@ fn rasterize_stream_damage(
         } else {
             (top, bottom)
         };
+        for &(_, py0, _, py1) in patches {
+            if py0 < py1 {
+                if dirty_rows.0 >= dirty_rows.1 {
+                    dirty_rows = (py0, py1);
+                } else {
+                    dirty_rows = (dirty_rows.0.min(py0), dirty_rows.1.max(py1));
+                }
+            }
+        }
         LAST_FRAME_CHECKSUM.with(|cell| {
             cell.set(compute_cpu_pixmap_checksum_rows(
                 state.width,
@@ -683,8 +795,7 @@ fn try_render(
             return Err("visible paint effect");
         }
         if delta != 0.0 && idx != state.scroller {
-            let inside =
-                layout_results.scroll_ancestor.get(idx).copied().flatten() == Some(state.scroller);
+            let inside = scrolled_by(layout_results, idx, state.scroller)?;
             // Sticky, fixed and translucent scrolled content does not move
             // with the scrolled pixels (or blends with a background that does
             // not), so shifting the retained raster would move it wrongly.
@@ -698,14 +809,26 @@ fn try_render(
                 return Err("fixed, sticky or translucent scrolled content");
             }
             if !inside && on_screen && intersects(expanded, c) {
-                check_scroll_overlay_or_bg(
+                if let Err(reason) = check_scroll_overlay_or_bg(
                     kind,
                     style,
                     visual,
                     after_scroller,
                     scroller_opaque,
                     c,
-                )?;
+                ) {
+                    // Interior shift: allow nonuniform backdrop and keep delta.
+                    // Soft full-clip DAMAGE_RELAX lives in try_render_early_inner.
+                    if reason == "nonuniform background behind scroller"
+                        && stream_interior_shift_mode() != 0
+                    {
+                        if stream_interior_shift_mode() == 2 {
+                            w3cos_dom::verify_hit!("W3COS_STREAM_INTERIOR_SHIFT");
+                        }
+                    } else {
+                        return Err(reason);
+                    }
+                }
             }
         }
         if top < bottom && y0 < bottom as f32 && y1 > top as f32 && on_screen {
@@ -716,7 +839,7 @@ fn try_render(
         check_decorated_scroller(state, artifact)?;
     }
 
-    rasterize_stream_damage(state, &selected, scroll_info, top, bottom, delta)
+    rasterize_stream_damage(state, &selected, scroll_info, top, bottom, delta, &[], &[])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -746,19 +869,56 @@ fn try_render_early_inner(
         .is_some_and(|n| n.style.as_style().background.a == 255);
     let mut shift_delta = delta;
     let mut soft_nonuniform = false;
+    let mut interior_shift_nonuniform = false;
+    let mut interior_overlays: Vec<LayoutRect> = Vec::new();
+    let mut glyph_patches: Vec<LayoutRect> = Vec::new();
     let scroller_key = (shift_delta != 0.0).then(|| artifact.paint_order_key(state.scroller));
 
     let mut band_candidates: Vec<Node<'_>> = Vec::new();
     let mut touched_tables: Vec<usize> = Vec::new();
-    // Plan B: if a nonuniform backdrop blocks shifting, keep pixels outside
-    // the scroller clip and repaint the whole clip without a shift.
-    let mut pass = 0;
-    loop {
-        band_candidates.clear();
-        touched_tables.clear();
-        soft_nonuniform = false;
-        for (idx, rect) in artifact.rect_by_index.iter().enumerate() {
-            let Some(rect) = *rect else {
+    let mut next_on_screen: Vec<usize> = Vec::new();
+    // Fast path for steady no-scroll frames: reuse the previous frame's
+    // on-screen node index list and only re-check journaled dirty/moved/tail
+    // nodes plus the ~50-200 on-screen nodes instead of scanning all ~24k.
+    let cached_on_screen = if shift_delta == 0.0 {
+        changes.and_then(|ch| {
+            SCAN_CACHE.with(|slot| {
+                let borrow = slot.borrow();
+                let cache = borrow.as_ref()?;
+                (cache.generation == previous.generation
+                    && cache.len == ch.base_len
+                    && cache.width == state.width
+                    && cache.height == state.height
+                    && cache.scroller == state.scroller
+                    && cache.host == state.host
+                    && cache.offset == state.offset
+                    && cache.clip == state.clip
+                    && cache.window_scroll == state.window_scroll
+                    && cache.clip_only == state.clip_only)
+                    .then(|| cache.on_screen.clone())
+            })
+        })
+    } else {
+        None
+    };
+    if let (Some(mut cached), Some(ch)) = (cached_on_screen, changes) {
+        let len = artifact.nodes.len();
+        cached.retain(|&i| i < len);
+        let mut dirty_indices: Vec<usize> = ch
+            .changed
+            .iter()
+            .chain(&ch.moved)
+            .flat_map(|&(a, b)| a as usize..(b as usize).min(len))
+            .collect();
+        if len > ch.base_len {
+            dirty_indices.extend(ch.base_len..len);
+        }
+        dirty_indices.sort_unstable();
+        dirty_indices.dedup();
+        // Check dirty nodes for plain/simple and update on_screen membership.
+        let mut dirty_on_screen: Vec<usize> = Vec::new();
+        for &idx in &dirty_indices {
+            let Some(rect) = artifact.rect_by_index.get(idx).copied().flatten() else {
                 continue;
             };
             let Some(node) = artifact.nodes.get(idx) else {
@@ -769,49 +929,38 @@ fn try_render_early_inner(
             if !plain(kind) {
                 return Err("dynamic or replaced paint content");
             }
-            let (visual, expanded, y0, y1, on_screen) =
+            let (_visual, _expanded, _y0, _y1, on_screen) =
                 node_visual_bounds(idx, rect, style, state, scroll_info, artifact);
-            if on_screen && !simple(style) {
-                return Err("visible paint effect");
-            }
-            if shift_delta != 0.0 && idx != state.scroller {
-                let inside = layout_results.scroll_ancestor.get(idx).copied().flatten()
-                    == Some(state.scroller);
-                if inside
-                    && (matches!(style.position, Position::Fixed | Position::Sticky)
-                        || style.opacity < 0.999)
-                {
-                    return Err("fixed, sticky or translucent scrolled content");
+            if on_screen {
+                if !simple(style) {
+                    return Err("visible paint effect");
                 }
-                if !inside && on_screen && intersects(expanded, c) {
-                    if style.border_collapse()
-                        && crate::table_paint::owner(artifact, idx, style).is_some()
-                    {
-                        return Err("collapsed table outside scroller");
-                    }
-                    let key = artifact.paint_order_key(idx);
-                    let scroller_key = scroller_key.unwrap_or(&[]);
-                    let after_scroller =
-                        key > scroller_key || (key == scroller_key && idx > state.scroller);
-                    if let Err(reason) = check_scroll_overlay_or_bg(
-                        kind,
-                        style,
-                        visual,
-                        after_scroller,
-                        scroller_opaque,
-                        c,
-                    ) {
-                        if reason == "nonuniform background behind scroller"
-                            && stream_damage_relax_mode() != 0
-                            && pass == 0
-                        {
-                            soft_nonuniform = true;
-                            break;
-                        }
-                        return Err(reason);
-                    }
-                }
+                dirty_on_screen.push(idx);
             }
+        }
+        // Merge unchanged cached on_screen indices with newly on_screen dirty indices.
+        next_on_screen.reserve(cached.len() + dirty_on_screen.len());
+        for &idx in &cached {
+            if dirty_indices.binary_search(&idx).is_err() {
+                next_on_screen.push(idx);
+            }
+        }
+        for &idx in &dirty_on_screen {
+            next_on_screen.push(idx);
+        }
+        next_on_screen.sort_unstable();
+        next_on_screen.dedup();
+        for &idx in &next_on_screen {
+            let Some(rect) = artifact.rect_by_index.get(idx).copied().flatten() else {
+                continue;
+            };
+            let Some(node) = artifact.nodes.get(idx) else {
+                continue;
+            };
+            let kind = &node.kind;
+            let style = node.style.as_style();
+            let (_visual, _expanded, y0, y1, on_screen) =
+                node_visual_bounds(idx, rect, style, state, scroll_info, artifact);
             if top < bottom && y0 < bottom as f32 && y1 > top as f32 && on_screen {
                 band_candidates.push((idx, rect, kind, style));
                 if style.border_collapse() {
@@ -823,25 +972,394 @@ fn try_render_early_inner(
                 }
             }
         }
-        if soft_nonuniform {
-            shift_delta = 0.0;
-            delta = 0.0;
-            let clip_top = (c.y.floor().max(0.0) as usize).min(state.height as usize);
-            let clip_bottom =
-                ((c.y + c.height).ceil().max(0.0) as usize).min(state.height as usize);
-            top = clip_top;
-            bottom = clip_bottom;
-            if stream_damage_relax_mode() == 2 {
-                w3cos_dom::verify_hit!("W3COS_STREAM_DAMAGE_RELAX");
+    } else {
+        // Soft nonuniform (DAMAGE_RELAX): keep pixels outside the scroller clip and
+        // repaint the whole clip without a shift.
+        // Interior shift (INTERIOR_SHIFT): keep the scroll shift inside the clip
+        // and only repaint the damage / exposed band.
+        let mut pass = 0;
+        loop {
+            band_candidates.clear();
+            touched_tables.clear();
+            next_on_screen.clear();
+            soft_nonuniform = false;
+            interior_shift_nonuniform = false;
+            interior_overlays.clear();
+            glyph_patches.clear();
+            for (idx, rect) in artifact.rect_by_index.iter().enumerate() {
+                let Some(rect) = *rect else {
+                    continue;
+                };
+                let Some(node) = artifact.nodes.get(idx) else {
+                    continue;
+                };
+                let kind = &node.kind;
+                let style = node.style.as_style();
+                if !plain(kind) {
+                    return Err("dynamic or replaced paint content");
+                }
+                let (visual, expanded, y0, y1, on_screen) =
+                    node_visual_bounds(idx, rect, style, state, scroll_info, artifact);
+                if on_screen {
+                    if !simple(style) {
+                        return Err("visible paint effect");
+                    }
+                    next_on_screen.push(idx);
+                }
+                if shift_delta != 0.0 && idx != state.scroller {
+                    let inside = scrolled_by(layout_results, idx, state.scroller)?;
+                    if inside
+                        && (matches!(style.position, Position::Fixed | Position::Sticky)
+                            || style.opacity < 0.999)
+                    {
+                        return Err("fixed, sticky or translucent scrolled content");
+                    }
+                    // Cross-zero glyph rounding: fontdue rounds halves away from zero,
+                    // so a glyph whose origin crosses y=0 when shifted by integer delta
+                    // can differ by 1px from a full raster. Repaint that small strip.
+                    if inside && on_screen && matches!(kind, ComponentKind::Text { .. }) {
+                        let band_h = (style.font_size * 1.5).max(16.0);
+                        let (gy0, gy1) = if shift_delta > 0.0 {
+                            (0.0f32, band_h)
+                        } else {
+                            (-shift_delta, -shift_delta + band_h)
+                        };
+                        let vy0 = visual.y;
+                        let vy1 = visual.y + visual.height.max(style.font_size);
+                        if vy0 < gy1 && vy1 > gy0 && vy0 < gy0 + style.font_size {
+                            let rx0 = (visual.x - 2.0).max(c.x);
+                            let rx1 = (visual.x + visual.width + 2.0).min(c.x + c.width);
+                            let ry0 = (vy0 - 2.0).max(gy0).max(c.y);
+                            let ry1 = (vy1 + 2.0).min(gy1).min(c.y + c.height);
+                            if rx0 < rx1 && ry0 < ry1 {
+                                glyph_patches.push(LayoutRect {
+                                    x: rx0,
+                                    y: ry0,
+                                    width: rx1 - rx0,
+                                    height: ry1 - ry0,
+                                });
+                            }
+                        }
+                    }
+                    if !inside && on_screen && intersects(expanded, c) {
+                        if style.border_collapse()
+                            && crate::table_paint::owner(artifact, idx, style).is_some()
+                        {
+                            return Err("collapsed table outside scroller");
+                        }
+                        let key = artifact.paint_order_key(idx);
+                        let scroller_key = scroller_key.unwrap_or(&[]);
+                        let after_scroller =
+                            key > scroller_key || (key == scroller_key && idx > state.scroller);
+                        if let Err(reason) = check_scroll_overlay_or_bg(
+                            kind,
+                            style,
+                            visual,
+                            after_scroller,
+                            scroller_opaque,
+                            c,
+                        ) {
+                            let mut handled = false;
+                            if pass == 0 && stream_interior_shift_mode() != 0 {
+                                if reason == "nonuniform background behind scroller" {
+                                    // Only ignore a solid full-cover backdrop. A
+                                    // background-image / text / rounded fill behind a
+                                    // transparent scroller is not shift-invariant.
+                                    let cover = visual.x <= c.x
+                                        && visual.y <= c.y
+                                        && visual.x + visual.width >= c.x + c.width
+                                        && visual.y + visual.height >= c.y + c.height;
+                                    let solid = !matches!(kind, ComponentKind::Text { .. })
+                                        && !has_background_image(style)
+                                        && style.border_radius() <= 0.0
+                                        && style.background.a == 255
+                                        && cover;
+                                    if solid {
+                                        interior_shift_nonuniform = true;
+                                        handled = true;
+                                    }
+                                } else if reason == "overlay over scrolled content" {
+                                    // Keep shifting under static overlays; repaint the
+                                    // overlay rect and its shifted ghost locally.
+                                    interior_shift_nonuniform = true;
+                                    interior_overlays.push(visual);
+                                    handled = true;
+                                }
+                            }
+                            if !handled {
+                                if reason == "nonuniform background behind scroller"
+                                    && stream_damage_relax_mode() != 0
+                                    && pass == 0
+                                {
+                                    soft_nonuniform = true;
+                                    break;
+                                }
+                                return Err(reason);
+                            }
+                        }
+                    }
+                }
+                if top < bottom && y0 < bottom as f32 && y1 > top as f32 && on_screen {
+                    band_candidates.push((idx, rect, kind, style));
+                    if style.border_collapse() {
+                        if let Some(owner) = crate::table_paint::owner(artifact, idx, style) {
+                            if !touched_tables.contains(&owner) {
+                                touched_tables.push(owner);
+                            }
+                        }
+                    }
+                }
             }
-            pass = 1;
-            continue;
+            if soft_nonuniform {
+                shift_delta = 0.0;
+                delta = 0.0;
+                let clip_top = (c.y.floor().max(0.0) as usize).min(state.height as usize);
+                let clip_bottom =
+                    ((c.y + c.height).ceil().max(0.0) as usize).min(state.height as usize);
+                top = clip_top;
+                bottom = clip_bottom;
+                if stream_damage_relax_mode() == 2 {
+                    w3cos_dom::verify_hit!("W3COS_STREAM_DAMAGE_RELAX");
+                }
+                pass = 1;
+                continue;
+            }
+            if interior_shift_nonuniform {
+                if stream_interior_shift_mode() == 2 {
+                    w3cos_dom::verify_hit!("W3COS_STREAM_INTERIOR_SHIFT");
+                }
+            }
+            break;
         }
-        break;
+    }
+    SCAN_CACHE.with(|slot| {
+        *slot.borrow_mut() = Some(ScanCache {
+            generation: state.generation,
+            len: artifact.nodes.len(),
+            width: state.width,
+            height: state.height,
+            scroller: state.scroller,
+            host: state.host,
+            offset: state.offset,
+            clip: state.clip,
+            window_scroll: state.window_scroll,
+            clip_only: state.clip_only,
+            on_screen: next_on_screen,
+        });
+    });
+
+    // Build local patch rects for static overlays (overlay rect + shifted ghost)
+    // and cross-zero glyph-rounding text strips.
+    let mut patch_rects: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let push_patch = |rects: &mut Vec<(usize, usize, usize, usize)>, r: LayoutRect, pad: f32| {
+        let w = state.width as i32;
+        let h = state.height as i32;
+        let x0 = ((r.x - pad).floor() as i32).clamp(0, w) as usize;
+        let x1 = ((r.x + r.width + pad).ceil() as i32).clamp(0, w) as usize;
+        let y0 = ((r.y - pad).floor() as i32).clamp(0, h) as usize;
+        let y1 = ((r.y + r.height + pad).ceil() as i32).clamp(0, h) as usize;
+        if x0 < x1 && y0 < y1 && !(top < bottom && y0 >= top && y1 <= bottom) {
+            rects.push((x0, y0, x1, y1));
+        }
+    };
+    if delta != 0.0 {
+        for &ov in &interior_overlays {
+            push_patch(&mut patch_rects, ov, 2.0);
+            let gx0 = ov.x.max(c.x);
+            let gx1 = (ov.x + ov.width).min(c.x + c.width);
+            let gy0 = (ov.y - delta).max(c.y);
+            let gy1 = (ov.y - delta + ov.height).min(c.y + c.height);
+            if gx0 < gx1 && gy0 < gy1 {
+                push_patch(
+                    &mut patch_rects,
+                    LayoutRect {
+                        x: gx0,
+                        y: gy0,
+                        width: gx1 - gx0,
+                        height: gy1 - gy0,
+                    },
+                    2.0,
+                );
+            }
+        }
+        if let Some(first) = glyph_patches.first().copied() {
+            let mut gx0 = first.x;
+            let mut gy0 = first.y;
+            let mut gx1 = first.x + first.width;
+            let mut gy1 = first.y + first.height;
+            for gr in glyph_patches.iter().skip(1) {
+                gx0 = gx0.min(gr.x);
+                gy0 = gy0.min(gr.y);
+                gx1 = gx1.max(gr.x + gr.width);
+                gy1 = gy1.max(gr.y + gr.height);
+            }
+            push_patch(
+                &mut patch_rects,
+                LayoutRect {
+                    x: gx0,
+                    y: gy0,
+                    width: gx1 - gx0,
+                    height: gy1 - gy0,
+                },
+                2.0,
+            );
+        }
+    }
+    // Coalesce overlapping or nearby (within 24px) patch rects so render_stream_damage
+    // runs only 1-2 tiny local repaints instead of dozens.
+    let mut merged_patches: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for rect in patch_rects {
+        let mut cur = rect;
+        let mut i = 0;
+        while i < merged_patches.len() {
+            let m = merged_patches[i];
+            if cur.0 <= m.2 + 24 && m.0 <= cur.2 + 24 && cur.1 <= m.3 + 24 && m.1 <= cur.3 + 24 {
+                cur = (
+                    cur.0.min(m.0),
+                    cur.1.min(m.1),
+                    cur.2.max(m.2),
+                    cur.3.max(m.3),
+                );
+                merged_patches.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        merged_patches.push(cur);
+    }
+    let patch_rects = merged_patches;
+
+    let mut patch_candidates: Vec<Node<'_>> = Vec::new();
+    let mut patch_touched_tables: Vec<usize> = Vec::new();
+    if !patch_rects.is_empty() {
+        let min_py = patch_rects.iter().map(|r| r.1).min().unwrap_or(0) as f32;
+        let max_py = patch_rects.iter().map(|r| r.3).max().unwrap_or(0) as f32;
+        for (idx, rect) in artifact.rect_by_index.iter().enumerate() {
+            let Some(rect) = *rect else {
+                continue;
+            };
+            let sy = scroll_info
+                .get(idx)
+                .copied()
+                .flatten()
+                .map_or(0.0, |(_, sy, _)| sy);
+            let quick_y0 = rect.y - sy;
+            let quick_y1 = quick_y0 + rect.height;
+            // Fast AABB reject on Y before touching style/text_fragments.
+            if (quick_y1 + 96.0 < min_py || quick_y0 - 96.0 > max_py)
+                && artifact.text_fragments_of(idx).is_empty()
+            {
+                continue;
+            }
+            let Some(node) = artifact.nodes.get(idx) else {
+                continue;
+            };
+            let style = node.style.as_style();
+            let (_, expanded, _, _, on_screen) =
+                node_visual_bounds(idx, rect, style, state, scroll_info, artifact);
+            if !on_screen {
+                continue;
+            }
+            let hits_patch = patch_rects.iter().any(|&(px0, py0, px1, py1)| {
+                expanded.x < px1 as f32
+                    && (px0 as f32) < expanded.x + expanded.width
+                    && expanded.y < py1 as f32
+                    && (py0 as f32) < expanded.y + expanded.height
+            });
+            if hits_patch {
+                patch_candidates.push((idx, rect, &node.kind, style));
+                if style.border_collapse() {
+                    if let Some(owner) = crate::table_paint::owner(artifact, idx, style) {
+                        if !patch_touched_tables.contains(&owner) {
+                            patch_touched_tables.push(owner);
+                        }
+                    }
+                }
+            }
+        }
+        if !patch_touched_tables.is_empty() {
+            for (idx, rect) in artifact.rect_by_index.iter().enumerate() {
+                let Some(rect) = *rect else {
+                    continue;
+                };
+                let Some(node) = artifact.nodes.get(idx) else {
+                    continue;
+                };
+                let style = node.style.as_style();
+                if !style.border_collapse() {
+                    continue;
+                }
+                if crate::table_paint::owner(artifact, idx, style)
+                    .is_some_and(|owner| patch_touched_tables.contains(&owner))
+                {
+                    patch_candidates.push((idx, rect, &node.kind, style));
+                }
+            }
+            patch_candidates.sort_unstable_by_key(|node| node.0);
+            patch_candidates.dedup_by_key(|node| node.0);
+        }
+        patch_candidates.sort_by(|left, right| {
+            artifact
+                .paint_order_key(left.0)
+                .cmp(artifact.paint_order_key(right.0))
+        });
     }
 
+    let patch_table_replay;
+    let patch_bidi_replay;
+    let patch_selected: Vec<Node<'_>> = if patch_candidates.is_empty() {
+        Vec::new()
+    } else if !patch_touched_tables.is_empty() {
+        patch_table_replay = crate::table_paint::replay(&patch_candidates, artifact);
+        let after_table: Vec<Node<'_>> = patch_table_replay
+            .iter()
+            .map(|node| {
+                (
+                    node.index,
+                    node.rect,
+                    node.kind.as_ref(),
+                    node.style.as_ref(),
+                )
+            })
+            .collect();
+        patch_bidi_replay = crate::bidi_paint::replay(&after_table, artifact);
+        patch_bidi_replay
+            .iter()
+            .map(|node| {
+                (
+                    node.index,
+                    node.rect,
+                    node.kind.as_ref(),
+                    node.style.as_ref(),
+                )
+            })
+            .collect()
+    } else {
+        patch_bidi_replay = crate::bidi_paint::replay(&patch_candidates, artifact);
+        patch_bidi_replay
+            .iter()
+            .map(|node| {
+                (
+                    node.index,
+                    node.rect,
+                    node.kind.as_ref(),
+                    node.style.as_ref(),
+                )
+            })
+            .collect()
+    };
+
     if top >= bottom || band_candidates.is_empty() {
-        return rasterize_stream_damage(state, &[], scroll_info, top, bottom, delta);
+        return rasterize_stream_damage(
+            state,
+            &[],
+            scroll_info,
+            top,
+            bottom,
+            delta,
+            &patch_rects,
+            &patch_selected,
+        );
     }
 
     // If any collapsed table intersects the damage band, include all members of
@@ -905,7 +1423,16 @@ fn try_render_early_inner(
                 (y0 < bottom as f32 && y1 > top as f32 && on_screen).then_some(item)
             })
             .collect();
-        rasterize_stream_damage(state, &selected, scroll_info, top, bottom, delta)
+        rasterize_stream_damage(
+            state,
+            &selected,
+            scroll_info,
+            top,
+            bottom,
+            delta,
+            &patch_rects,
+            &patch_selected,
+        )
     } else {
         let bidi_replay = crate::bidi_paint::replay(&band_candidates, artifact);
         let selected: Vec<Node<'_>> = bidi_replay
@@ -919,7 +1446,16 @@ fn try_render_early_inner(
                 )
             })
             .collect();
-        rasterize_stream_damage(state, &selected, scroll_info, top, bottom, delta)
+        rasterize_stream_damage(
+            state,
+            &selected,
+            scroll_info,
+            top,
+            bottom,
+            delta,
+            &patch_rects,
+            &patch_selected,
+        )
     }
 }
 
@@ -946,6 +1482,7 @@ pub(super) fn try_render_early(
     artifact: &PaintArtifact,
     changes: Option<&crate::incremental_layout::PaintChanges>,
 ) -> Result<EarlyRender> {
+    let _canvas_clear = crate::render_cpu::CanvasClearGuard::enter(artifact.canvas_background);
     let previous = take();
     let cpu_raster = force_cpu || cfg!(not(feature = "skia"));
     let state = if cpu_raster {
@@ -953,7 +1490,10 @@ pub(super) fn try_render_early(
     } else {
         None
     };
-    let verify = mode() == 2 || prepared_list_reuse_mode() == 2;
+    let verify = mode() == 2
+        || prepared_list_reuse_mode() == 2
+        || stream_damage_relax_mode() == 2
+        || stream_interior_shift_mode() == 2;
     if let (Some(previous), Some(state)) = (previous, state) {
         match try_render_early_inner(
             previous,
@@ -1063,6 +1603,7 @@ pub(super) fn render(
     artifact: &PaintArtifact,
     changes: Option<&crate::incremental_layout::PaintChanges>,
 ) -> Result<Vec<u8>> {
+    let _canvas_clear = crate::render_cpu::CanvasClearGuard::enter(artifact.canvas_background);
     let previous = take();
     // Headless checksum frames call render_document_rgba (force_cpu=false);
     // without Skia they still rasterize with the CPU pixmap.
@@ -1630,5 +2171,48 @@ mod tests {
             );
             assert!(a == c, "fallback frame {i} differs in verify mode");
         }
+    }
+
+    #[test]
+    fn has_background_image_treats_none_and_empty_as_absent() {
+        let mut style = Style::default();
+        assert!(!has_background_image(&style));
+        style.set_background_image(Some(String::new()));
+        assert!(!has_background_image(&style));
+        style.set_background_image(Some("   ".to_string()));
+        assert!(!has_background_image(&style));
+        style.set_background_image(Some("none".to_string()));
+        assert!(!has_background_image(&style));
+        style.set_background_image(Some(" NONE ".to_string()));
+        assert!(!has_background_image(&style));
+        style.set_background_image(Some("url(bg.png)".to_string()));
+        assert!(has_background_image(&style));
+        style.set_background_image(Some("linear-gradient(#fff, #000)".to_string()));
+        assert!(has_background_image(&style));
+    }
+
+    #[test]
+    fn scrolled_by_walks_nested_scrollers_and_requires_tracking() {
+        let mut lr = layout::LayoutResults::empty();
+        // 0: root, 1: body, 2: outer scroller, 3: nested <pre>, 4: code text, 5: static overlay
+        lr.scroll_ancestor = vec![None, None, None, Some(2), Some(3), None];
+        let zero = LayoutRect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        // Direct child of outer scroller (2): Ok(true)
+        assert_eq!(scrolled_by(&lr, 3, 2), Ok(true));
+        // Outside outer scroller: Ok(false)
+        assert_eq!(scrolled_by(&lr, 5, 2), Ok(false));
+        // Nested node (4 -> 3 -> 2) with intermediate 3 NOT in clip_only_nodes: Err
+        assert!(scrolled_by(&lr, 4, 2).is_err());
+        // Once intermediate 3 is tracked in clip_only_nodes: Ok(true)
+        lr.clip_only_nodes.push((3, zero));
+        assert_eq!(scrolled_by(&lr, 4, 2), Ok(true));
+        // Cycle protection
+        lr.scroll_ancestor[2] = Some(3);
+        assert!(scrolled_by(&lr, 4, 99).is_err());
     }
 }

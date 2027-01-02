@@ -63,11 +63,15 @@ LEGACY_LAYOUT_NG_OFF_CHECKSUMS = (
 # same delta appeared on both the NG-on and NG-off lanes, so this is the
 # runner font environment, not a layout-engine change. They are not a
 # substitute for the box tuple above.
+# Pixel checksums moved again after CPU canvas clears started using the
+# propagated document background instead of the historical debug color.
+# Layout checksums stayed 18321946508132 and 31632136300. Measured on
+# PR #765 head b3f73280, run 53094178611 job 164412334691.
 RUNNER_LEGACY_BASELINE_CHECKSUMS = (
     (("style_layout", "layout_checksum"), 18321946508132),
     (("startup", "child", "layout_checksum"), 31632136300),
-    (("startup", "child", "checksum"), 153009029),
-    (("paint_scroll", "checksum"), 1818266327),
+    (("startup", "child", "checksum"), 398514753),
+    (("paint_scroll", "checksum"), 3637539297),
 )
 
 

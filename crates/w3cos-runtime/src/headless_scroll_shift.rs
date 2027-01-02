@@ -496,6 +496,7 @@ pub(super) fn try_render(
     layout_results: &layout::LayoutResults,
     artifact: &PaintArtifact,
 ) -> Result<Option<Vec<u8>>> {
+    let _canvas_clear = crate::render_cpu::CanvasClearGuard::enter(artifact.canvas_background);
     let run_mode = mode();
     if run_mode == 0 || !ctx.scroll_only {
         return Ok(None);

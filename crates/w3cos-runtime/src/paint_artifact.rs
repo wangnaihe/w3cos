@@ -494,6 +494,7 @@ pub struct PaintArtifact {
     viewport_attached_by_index: Vec<bool>,
     pub sticky_owner: Vec<Option<usize>>,
     pub rect_by_index: Vec<Option<LayoutRect>>,
+    pub(crate) has_paint_only: bool,
     pub column_fragments: Vec<Vec<ColumnFragment>>,
     /// Per node: the line pieces of a LayoutNG text node broken inside its
     /// content (NGPhysicalTextFragment rect + text slice), in fragment
@@ -591,6 +592,7 @@ impl Default for PaintArtifact {
             viewport_attached_by_index: Vec::new(),
             sticky_owner: Vec::new(),
             rect_by_index: Vec::new(),
+            has_paint_only: false,
             column_fragments: Vec::new(),
             text_fragments: TextSlots::default(),
             vertical_text: Vec::new(),
@@ -770,6 +772,18 @@ pub(crate) struct PersistRaw<'a> {
     /// The nodes were spliced (`W3COS_PAINT_NODES_SPLICE`): every box
     /// outside the last two frames' change ranges took its recycled node.
     pub spliced: bool,
+    /// Caller guarantees `nodes` contains no paint-only UA boxes.
+    pub no_paint_only: bool,
+}
+
+thread_local! {
+    static RECYCLED_RECT_BY_INDEX: std::cell::RefCell<Vec<Option<LayoutRect>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn recycle_rect_by_index(mut rects: Vec<Option<LayoutRect>>) {
+    rects.clear();
+    RECYCLED_RECT_BY_INDEX.with(|slot| *slot.borrow_mut() = rects);
 }
 
 thread_local! {
@@ -797,6 +811,10 @@ struct PersistPlan<'a> {
     dirty: Option<Vec<u32>>,
     /// `W3COS_PAINT_PERSIST_TABLE_SPANS`: the boxes in table subtrees.
     tables: Option<std::sync::Arc<Vec<u32>>>,
+    /// All table subtrees are completely clean (unchanged & unmoved since
+    /// `previous`), so their adjusted nodes are reused and `table_passes::run`
+    /// is skipped.
+    tables_all_clean: bool,
 }
 
 /// `W3COS_PAINT_PERSIST_DIRTY_SCAN` (on by default, `=0` turns it off; `=verify`
@@ -1212,7 +1230,7 @@ fn persistent_nodes_plan<'a>(
     {
         return full("box count");
     }
-    let Some((changed, segments, base_len)) = PAINT_TOUCHED.with(|touched| {
+    let Some((changed, moved_ranges, segments, base_len)) = PAINT_TOUCHED.with(|touched| {
         touched
             .borrow()
             .as_ref()
@@ -1220,6 +1238,7 @@ fn persistent_nodes_plan<'a>(
             .map(|changes| {
                 (
                     changes.changed.clone(),
+                    changes.moved.clone(),
                     changes.segments.clone(),
                     changes.base_len,
                 )
@@ -1323,19 +1342,46 @@ fn persistent_nodes_plan<'a>(
         (None, _) => (table_subtree_boxes(nodes), false),
     };
     let (tables, tables_ranged) = tables;
-    for &index in &tables {
-        clean[index as usize] = false;
-    }
     clean[0] = false;
     if let Some(body) = body_index.filter(|body| *body < clean.len()) {
         clean[body] = false;
     }
+    // When every table box is unchanged, unmoved, and matches `previous`'s
+    // table set with no stray table parts, keep their already-adjusted nodes
+    // clean and skip `table_passes::run`.
+    let in_moved = |idx: u32| -> bool {
+        let pos = moved_ranges.partition_point(|&(_, b)| b <= idx);
+        moved_ranges
+            .get(pos)
+            .is_some_and(|&(a, b)| idx >= a && idx < b)
+    };
+    let tables_all_clean = !tables.is_empty()
+        && moved_from.is_none()
+        && !table_passes::verify_enabled()
+        && table_pass_spans_mode() != 2
+        && previous.persist_tables.as_deref() == Some(&tables)
+        && tables.iter().all(|&index| {
+            let i = index as usize;
+            i < previous.nodes.len() && clean[i] && !in_moved(index)
+        })
+        && table_passes::tables_from_boxes(nodes, &tables).is_some();
+    if !tables_all_clean {
+        for &index in &tables {
+            clean[index as usize] = false;
+        }
+    }
     let (clean_count, dirty) = if tables_ranged && tables_mode == 1 {
-        // Not clean: the changed ranges, table subtrees, the root and body.
+        // Not clean: the changed ranges, (dirty) table subtrees, the root and body.
         let mut dirty: Vec<u32> = changed
             .iter()
             .flat_map(|&(a, b)| a..b.min(nodes.len() as u32))
-            .chain(tables.iter().copied())
+            .chain(
+                (!tables_all_clean)
+                    .then_some(tables.as_slice())
+                    .unwrap_or(&[])
+                    .iter()
+                    .copied(),
+            )
             .chain(std::iter::once(0))
             .chain(
                 body_index
@@ -1343,6 +1389,9 @@ fn persistent_nodes_plan<'a>(
                     .map(|body| body as u32),
             )
             .collect();
+        if nodes.len() > previous.nodes.len() {
+            dirty.extend(previous.nodes.len() as u32..nodes.len() as u32);
+        }
         dirty.sort_unstable();
         dirty.dedup();
         let count = clean.len() - dirty.len();
@@ -1366,6 +1415,7 @@ fn persistent_nodes_plan<'a>(
         moved_from,
         dirty,
         tables: (tables_mode != 0).then(|| std::sync::Arc::new(tables)),
+        tables_all_clean,
     })
 }
 
@@ -1510,27 +1560,25 @@ fn next_artifact_serial() -> u64 {
     SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `W3COS_STREAM_ARTIFACT_INCREMENTAL` (`=0|1|verify`, default `0`): on
+/// `W3COS_STREAM_ARTIFACT_INCREMENTAL` (`=0|1|verify`, default `1`): on
 /// stream frames, allow append-reuse and persistent-node plans to keep an
 /// aligned prefix when the flat tree only grew a dirty suffix (Plan A).
-/// `=verify` also builds the equal-length-only path's neighbor checks more
-/// strictly via the existing append/persist verify hooks where present.
+/// Explicit `=0`/`false`/`no` disables. `=verify` also builds the
+/// equal-length-only path's neighbor checks more strictly via the existing
+/// append/persist verify hooks where present.
 pub(crate) fn stream_artifact_incremental_mode() -> u8 {
     #[cfg(test)]
     if let Some(mode) = STREAM_ARTIFACT_INCREMENTAL_OVERRIDE.with(std::cell::Cell::get) {
         return mode;
     }
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        match std::env::var("W3COS_STREAM_ARTIFACT_INCREMENTAL")
-            .ok()
-            .as_deref()
-        {
-            Some("1" | "true" | "yes") => 1,
-            Some("verify") => 2,
-            _ => 0,
-        }
-    })
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_STREAM_ARTIFACT_INCREMENTAL").as_deref() {
+            Ok("0" | "false" | "no") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -2170,6 +2218,10 @@ mod table_passes {
         *ON.get_or_init(|| {
             std::env::var("W3COS_PAINT_TABLE_MEMO").map_or(true, |value| value != "0")
         })
+    }
+
+    pub(super) fn verify_enabled() -> bool {
+        verify()
     }
 
     fn verify() -> bool {
@@ -5400,7 +5452,11 @@ impl PaintArtifact {
         let collected = nodes.len();
         // Reused snapshots include paint-only UA children; reconstruct them
         // from their live hosts rather than accumulating another copy.
-        nodes.retain(|node| !node.is_paint_only());
+        if persist_raw.as_ref().is_none_or(|raw| !raw.no_paint_only) {
+            nodes.retain(|node| !node.is_paint_only());
+        } else {
+            debug_assert!(nodes.iter().all(|node| !node.is_paint_only()));
+        }
         // `z-index` applies to flex and grid items even when they are not
         // positioned: such an item paints like a positioned box at that level
         // and forms a stacking context. Paint reads only layout rects, so
@@ -5424,8 +5480,39 @@ impl PaintArtifact {
         let mut moved: Option<Vec<bool>> = None;
         if let Some(persist_raw) = persist_raw.as_ref() {
             let taken = std::mem::take(&mut *persist_raw.moved.borrow_mut());
-            if taken.iter().any(|moved| *moved) {
-                let aligned = collected == nodes.len() && taken.len() == nodes.len();
+            let aligned = collected == nodes.len() && taken.len() == nodes.len();
+            let sparse_dirty = if aligned && persist_raw.spliced {
+                plan.as_ref()
+                    .filter(|plan| plan.moved_from.is_none())
+                    .and_then(|plan| plan.dirty.as_deref())
+            } else {
+                None
+            };
+            if let Some(dirty) = sparse_dirty {
+                for &index in dirty {
+                    let index = index as usize;
+                    if taken[index] && index < nodes.len() {
+                        nodes[index] = (persist_raw.raw)(index);
+                    }
+                }
+                if let Some(stale) = persist_raw.stale_trimmed.as_ref() {
+                    let plan_clean = &plan.as_ref().unwrap().clean;
+                    for &index in stale.iter() {
+                        let index = index as usize;
+                        if taken.get(index).copied().unwrap_or(false) && plan_clean[index] {
+                            nodes[index].kind = (persist_raw.raw)(index).kind;
+                        }
+                    }
+                } else {
+                    let plan_clean = &plan.as_ref().unwrap().clean;
+                    for (index, was_moved) in taken.iter().enumerate() {
+                        if *was_moved && plan_clean[index] {
+                            nodes[index].kind = (persist_raw.raw)(index).kind;
+                        }
+                    }
+                }
+                moved = Some(taken);
+            } else if taken.iter().any(|moved| *moved) {
                 // Recycled nodes sit at last-but-one build's indices: only
                 // without inserted or removed boxes.
                 let clean = |index: usize| {
@@ -5742,7 +5829,10 @@ impl PaintArtifact {
                 nodes[index].style.background = Color::TRANSPARENT;
                 nodes[index].style.set_background_image(None);
             }
-            let mut rect_by_index = vec![None; nodes.len()];
+            let mut rect_by_index =
+                RECYCLED_RECT_BY_INDEX.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+            rect_by_index.clear();
+            rect_by_index.resize(nodes.len(), None);
             for &(rect, index) in layout_cache {
                 if let Some(slot) = rect_by_index.get_mut(index) {
                     *slot = Some(rect);
@@ -5911,22 +6001,24 @@ impl PaintArtifact {
                     trimmed = None;
                 }
             }
-            run_feature_pass(
-                feature_mode,
-                has_feature(FEATURE_TABLE),
-                &mut nodes,
-                |a, b| same_paint_nodes(a, b),
-                Clone::clone,
-                |nodes| {
-                    table_passes::run(
-                        nodes,
-                        &rect_by_index,
-                        plan.and_then(|plan| plan.tables.as_deref())
-                            .map(Vec::as_slice),
-                    )
-                },
-                "table",
-            );
+            if !plan.is_some_and(|plan| plan.tables_all_clean) {
+                run_feature_pass(
+                    feature_mode,
+                    has_feature(FEATURE_TABLE),
+                    &mut nodes,
+                    |a, b| same_paint_nodes(a, b),
+                    Clone::clone,
+                    |nodes| {
+                        table_passes::run(
+                            nodes,
+                            &rect_by_index,
+                            plan.and_then(|plan| plan.tables.as_deref())
+                                .map(Vec::as_slice),
+                        )
+                    },
+                    "table",
+                );
+            }
             {
                 let mut both = (
                     std::mem::take(&mut nodes),
@@ -5934,14 +6026,15 @@ impl PaintArtifact {
                 );
                 run_feature_pass(
                     feature_mode,
-                    true,
+                    has_feature(FEATURE_VIDEO_CONTROLS),
                     &mut both,
                     |a, b| same_paint_nodes(&a.0, &b.0) && a.1 == b.1,
                     Clone::clone,
-                    |(nodes, rects)| media_controls::append(nodes, rects),
+                    |(nodes, rects)| media_controls::append_video_controls(nodes, rects),
                     "media-controls",
                 );
                 (nodes, rect_by_index) = both;
+                media_controls::append_overlays(&mut nodes, &mut rect_by_index);
             }
             let ordinal_scan = range_aligned
                 .filter(|(_, before)| before.ordinals_plain)
@@ -6108,6 +6201,7 @@ impl PaintArtifact {
             range_record,
             feature_presence: features,
             body_index,
+            has_paint_only: nodes.len() > source_len,
             rect_by_index,
             node_properties: vec![PaintProperties::default(); per_node],
             self_clip: vec![0; per_node],
@@ -6329,8 +6423,9 @@ impl PaintArtifact {
         runs: &mut Vec<[u32; 4]>,
         cull_spans: &mut Vec<CullSpan>,
         pending: &mut Option<PendingAppend>,
+        cull_boundary: Option<&[(u32, u32)]>,
     ) -> usize {
-        let end = self.aligned_run_end(start, previous, record, same);
+        let end = self.aligned_run_end(start, previous, record, same, cull_boundary);
         if end == start {
             return start;
         }
@@ -6396,6 +6491,7 @@ impl PaintArtifact {
         previous: &PaintArtifact,
         record: &AppendRecord,
         same: &[bool],
+        cull_boundary: Option<&[(u32, u32)]>,
     ) -> usize {
         let len = self.nodes.len();
         // Past the shared prefix on a growing tree: caller appends freshly.
@@ -6429,13 +6525,25 @@ impl PaintArtifact {
         // Boxes in neither touched range kept their rects and inputs: jump
         // over such a gap at once when its outside parents are the same.
         while end < len {
+            if let Some(cb) = cull_boundary {
+                let pos = cb.partition_point(|&(_, b)| (b as usize) <= end);
+                if cb
+                    .get(pos)
+                    .is_some_and(|&(a, b)| end >= a as usize && end < b as usize)
+                {
+                    break;
+                }
+            }
             if self.touched_gaps
                 && let Some(touched) = self.touched.as_ref()
             {
-                let gap =
+                let mut gap =
                     crate::incremental_layout::ranges_gap_end(&touched.changed, end, len).min(
                         crate::incremental_layout::ranges_gap_end(&touched.moved, end, len),
                     );
+                if let Some(cb) = cull_boundary {
+                    gap = gap.min(crate::incremental_layout::ranges_gap_end(cb, end, len));
+                }
                 if gap > end + 1 && self.gap_parents_same(start, end, same) {
                     let verify = paint_touched_mode() == 2;
                     if !verify || self.gap_matches(start, end, gap, previous, same) {
@@ -7251,12 +7359,20 @@ impl PaintArtifact {
     #[inline(always)]
     fn append_all_reusing_with(&mut self, previous: Option<&PaintArtifact>, inplace: bool) {
         let len = self.nodes.len();
+        let mut cull_scroller_changed = false;
         let base = previous.and_then(|previous| {
             let record = previous.append_record.as_deref()?;
             let prev_len = previous.nodes.len();
+            let scroller_y_same = previous.cull_scroller_y == self.cull_scroller_y;
+            let scroller_y_incremental = !scroller_y_same
+                && self.cull_band.is_some()
+                && previous.cull_band == self.cull_band;
             let cull_ok = previous.cull_band == self.cull_band
-                && previous.cull_scroller_y == self.cull_scroller_y
+                && (scroller_y_same || scroller_y_incremental)
                 && previous.body_index == self.body_index;
+            if cull_ok && scroller_y_incremental {
+                cull_scroller_changed = true;
+            }
             let equal_ok = prev_len == len
                 && record.marks.len() == len
                 && cull_ok
@@ -7355,7 +7471,59 @@ impl PaintArtifact {
         let mut same = vec![false; len];
         let (mut copied, mut appended, mut run_copied) = (0u64, 0u64, 0u64);
         let mut cull_copied = 0u64;
-        let cull_runs = self.cull_band.is_some() && paint_cull_runs_enabled();
+        // When only overflow scroller Y offsets changed, identify the small set
+        // of nodes near the ±PAINT_CULL_EXPAND cull-band edges whose
+        // `overflow_outside_viewport` could have flipped. Aligned runs stop at
+        // these boundary nodes so `copy_append_output` re-evaluates their
+        // display-item culling while all other nodes reuse the previous record.
+        let cull_boundary: Option<Vec<(u32, u32)>> = if cull_scroller_changed
+            && let Some((previous, _)) = base
+            && let Some((top, bottom)) = self.cull_band
+        {
+            let common = len.min(previous.nodes.len());
+            let height = (bottom - top) - 2.0 * PAINT_CULL_EXPAND;
+            let window_sy = top + PAINT_CULL_EXPAND;
+            let margin = 16.0_f32;
+            let mut ranges: Vec<(u32, u32)> = Vec::new();
+            for i in 0..common {
+                let in_now = self.cull_in_scroller.get(i).copied().unwrap_or(false);
+                let in_prev = previous.cull_in_scroller.get(i).copied().unwrap_or(false);
+                if !in_now && !in_prev {
+                    continue;
+                }
+                let old_shift = previous.cull_shift_y.get(i).copied().unwrap_or(0.0);
+                let new_shift = self.cull_shift_y.get(i).copied().unwrap_or(0.0);
+                if in_now != in_prev {
+                    ranges.push((i as u32, i as u32 + 1));
+                    continue;
+                }
+                if old_shift == new_shift {
+                    continue;
+                }
+                let Some(rect) = self.rect_by_index[i] else {
+                    continue;
+                };
+                let old_top = rect.y - old_shift - window_sy;
+                let old_bot = old_top + rect.height;
+                let new_top = rect.y - new_shift - window_sy;
+                let new_bot = new_top + rect.height;
+                let old_out = old_bot < -PAINT_CULL_EXPAND || old_top > height + PAINT_CULL_EXPAND;
+                let new_out = new_bot < -PAINT_CULL_EXPAND || new_top > height + PAINT_CULL_EXPAND;
+                let near_top = (old_bot + PAINT_CULL_EXPAND).abs() <= margin
+                    || (new_bot + PAINT_CULL_EXPAND).abs() <= margin;
+                let near_bot = (old_top - (height + PAINT_CULL_EXPAND)).abs() <= margin
+                    || (new_top - (height + PAINT_CULL_EXPAND)).abs() <= margin;
+                if old_out != new_out || near_top || near_bot {
+                    ranges.push((i as u32, i as u32 + 1));
+                }
+            }
+            crate::incremental_layout::normalize_ranges(&mut ranges);
+            Some(ranges)
+        } else {
+            None
+        };
+        let cull_runs =
+            self.cull_band.is_some() && paint_cull_runs_enabled() && !cull_scroller_changed;
         // Volatile boxes, for the sparse paint diff: a copied run takes the
         // previous build's entries in its range (same inputs, same answer).
         let record_volatile = crate::retained_layers::paint_diff_sparse_mode() != 0;
@@ -7387,6 +7555,7 @@ impl PaintArtifact {
                     &mut runs,
                     &mut cull_spans,
                     &mut pending,
+                    cull_boundary.as_deref(),
                 );
                 if end > index {
                     if volatile_ok && let Some(old) = previous_volatile {
