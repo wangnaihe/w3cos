@@ -9880,7 +9880,13 @@ fn is_style_element_node(node: u32) -> bool {
 }
 
 fn notify_cssom_mutation(css: &str, owner_node: Option<u32>) {
-    if let Some(node) = owner_node
+    let mut loader_handled = false;
+    #[cfg(feature = "dynamic-js")]
+    if let Some(node) = owner_node {
+        loader_handled = crate::dynamic_script::apply_cssom_stylesheet_mutation(node, css);
+    }
+    if !loader_handled
+        && let Some(node) = owner_node
         && is_style_element_node(node)
     {
         w3cos_dom::stylesheet::clear_owner(u64::from(node));
@@ -9891,6 +9897,14 @@ fn notify_cssom_mutation(css: &str, owner_node: Option<u32>) {
     refresh_adopted_style_sheets();
     dom::mark_dom_dirty();
     dom::with_document_mut(|document| document.note_cascade_change());
+}
+
+pub(crate) fn stylesheet_serialized_css(node: u32) -> Option<String> {
+    let sheet = get_expando(node, "sheet")?;
+    if sheet.is_nullish() {
+        return None;
+    }
+    Some(serialize_stylesheet(&sheet))
 }
 
 fn adopted_style_sheets_value() -> Value {

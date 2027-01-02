@@ -3919,8 +3919,10 @@ impl ScriptLoader {
             if !sheet_media.trim().is_empty() && !crate::jsdom::media_query_matches(&sheet_media) {
                 continue;
             }
+            let source = crate::jsdom::stylesheet_serialized_css(node)
+                .unwrap_or_else(|| stylesheet.source.clone());
             let parsed = w3cos_compiler::esm_css::parse_css_source(
-                &stylesheet.source,
+                &source,
                 stylesheet.href.as_deref().unwrap_or("inline <style>"),
             );
             for rule in parsed.rules {
@@ -3978,7 +3980,8 @@ impl ScriptLoader {
                 {
                     continue;
                 }
-                let source = crate::dom::inner_text(node);
+                let source = crate::jsdom::stylesheet_serialized_css(node)
+                    .unwrap_or_else(|| crate::dom::inner_text(node));
                 let parsed = w3cos_compiler::esm_css::parse_css_source(&source, "embedded <style>");
                 for rule in parsed.rules {
                     if rule
@@ -10034,6 +10037,26 @@ pub(crate) fn refresh_stylesheet_media_queries() {
         loader.rebuild_stylesheet_rules();
         loader.activate_deferred_stylesheet_fonts();
     }
+}
+
+/// Keep the document loader's author cascade on CSSOM mutations.
+///
+/// Browser documents register rules against the loader owner. Registering the
+/// same `<style>` sheet again under its node id would duplicate declarations
+/// in `matching_declarations`. When a loader is active, update its installed
+/// source and rebuild that owner instead.
+pub(crate) fn apply_cssom_stylesheet_mutation(node: u32, css: &str) -> bool {
+    let Some((loader, _)) = ACTIVE_DOCUMENT_LOADER.with(|slot| slot.borrow().clone()) else {
+        return false;
+    };
+    {
+        let mut installed = loader.inner.installed_stylesheets.borrow_mut();
+        if let Some(sheet) = installed.get_mut(&node) {
+            sheet.source = css.to_string();
+        }
+    }
+    loader.rebuild_stylesheet_rules();
+    true
 }
 
 /// Resolve the first and last authored values for one active `@keyframes`
