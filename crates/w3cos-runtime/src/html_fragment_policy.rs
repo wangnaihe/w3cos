@@ -3,12 +3,21 @@
 pub(crate) fn is_active_fragment_element(name: &str) -> bool {
     matches!(
         name,
-        "script" | "style" | "iframe" | "object" | "embed" | "link" | "meta" | "base"
+        "script"
+            | "style"
+            | "iframe"
+            | "object"
+            | "embed"
+            | "link"
+            | "meta"
+            | "base"
+            | "frame"
+            | "frameset"
     )
 }
 
 pub(crate) fn consumes_content_when_filtered(name: &str) -> bool {
-    matches!(name, "script" | "style" | "iframe" | "object")
+    matches!(name, "script" | "style" | "iframe" | "object" | "frameset")
 }
 
 pub(crate) fn is_html_void_element(name: &str) -> bool {
@@ -440,7 +449,10 @@ mod tests {
     #[test]
     fn fragment_policy_is_feature_neutral_and_covers_active_content() {
         assert!(is_active_fragment_element("script"));
+        assert!(is_active_fragment_element("frame"));
+        assert!(is_active_fragment_element("frameset"));
         assert!(consumes_content_when_filtered("object"));
+        assert!(consumes_content_when_filtered("frameset"));
         assert!(is_html_void_element("img"));
         assert!(!is_html_void_element("div"));
         assert_eq!(find_raw_text_end("body</script >", "script"), Some(4));

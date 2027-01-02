@@ -8387,6 +8387,59 @@ export function sanitizerShape() {
     (parsed.querySelector("iframe") === null) + ":" +
     parsed.querySelector("p").textContent;
 }
+export function sanitizerConfigShape() {
+  const sanitizer = new Sanitizer({
+    elements: ["p", { name: "span", attributes: ["class"] }],
+    attributes: ["id"],
+    comments: true,
+    dataAttributes: true
+  });
+  const snapshot = sanitizer.get();
+  const host = document.createElement("div");
+  host.setHTML(
+    "<p id='ok' data-x='1'><b>drop</b><span class='keep' title='no'>s</span></p><!--c-->",
+    { sanitizer: sanitizer }
+  );
+  const parsed = Document.parseHTML(
+    "<main><p>keep</p><section>gone</section></main>",
+    { sanitizer: { elements: ["p"] } }
+  );
+  let conflict = "";
+  try {
+    new Sanitizer({ elements: ["p"], removeElements: ["div"] });
+  } catch (error) {
+    conflict = error.name;
+  }
+  const unsafeHost = document.createElement("div");
+  unsafeHost.setHTML(
+    "<script>bad()</script><p onclick='bad()' id='p'><a href='javascript:bad()'>x</a></p>",
+    { sanitizer: { elements: ["script", "p", "a"], attributes: ["onclick", "href", "id"] } }
+  );
+  const removed = document.createElement("div");
+  removed.setHTML(
+    "<p>keep</p><div><span>gone</span></div>",
+    { sanitizer: { removeElements: ["div"] } }
+  );
+  const replaced = document.createElement("div");
+  replaced.setHTML(
+    "<p>a<b>b</b>c</p>",
+    { sanitizer: { replaceWithChildrenElements: ["b"] } }
+  );
+  return snapshot.comments + ":" + snapshot.dataAttributes + ":" +
+    (host.querySelector("b") === null) + ":" +
+    host.querySelector("span").getAttribute("class") + ":" +
+    host.querySelector("p").getAttribute("data-x") + ":" +
+    (host.innerHTML.indexOf("<!--c-->") >= 0) + ":" +
+    (parsed.querySelector("section") === null) + ":" +
+    parsed.querySelector("p").textContent + ":" +
+    conflict + ":" +
+    (unsafeHost.querySelector("script") === null) + ":" +
+    (unsafeHost.querySelector("p").getAttribute("onclick") === null) + ":" +
+    (unsafeHost.querySelector("a").getAttribute("href") === null) + ":" +
+    (removed.querySelector("div") === null) + ":" +
+    (replaced.querySelector("b") === null) + ":" +
+    replaced.querySelector("p").textContent;
+}
 export function trustedTypesShape() {
   const policy = trustedTypes.createPolicy("bundle-trusted", {
     createHTML: (value) => value,
@@ -11112,6 +11165,11 @@ fn main() {
     assert!(
         matches_js_string!(&r, s, s == "function:true:true:true:true:bold:true:true:parsed"),
         "Sanitizer, setHTML and Document.parseHTML remove active content: {r:?}"
+    );
+    let r = m0::m0_sanitizerConfigShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "true:true:true:keep:1:true:true:keep:TypeError:true:true:true:true:true:abc"),
+        "Sanitizer configurable allow/remove lists, comments, dataAttributes and safety: {r:?}"
     );
     let r = m0::m0_trustedTypesShape(vec![]);
     assert!(
