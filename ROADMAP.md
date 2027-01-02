@@ -519,10 +519,14 @@ precede ecosystem breadth or migration tooling.
   warning.
 - [x] Expose the Sanitizer API (`Sanitizer`, `Element.setHTML()`,
   `Document.parseHTML()`) over an inert parser that removes active elements,
-  inline event handlers, and `javascript:` URLs. Explicit `setHTMLUnsafe()` /
-  `parseHTMLUnsafe()` retain inert unsanitized markup and warn that scripts and
-  declarative shadow roots do not activate; exhaustive configurable allow/
-  remove lists remain pending.
+  inline event handlers, and `javascript:` URLs. `new Sanitizer(config)` and
+  `sanitizer.get()` honor `elements`, `removeElements`,
+  `replaceWithChildrenElements`, global and per-element `attributes` /
+  `removeAttributes`, `comments`, and `dataAttributes`; conflicting allow+remove
+  lists throw `TypeError`. Safe `setHTML` / `parseHTML` accept a `Sanitizer`
+  instance or config dictionary and still drop active content even when listed.
+  Explicit `setHTMLUnsafe()` / `parseHTMLUnsafe()` retain inert unsanitized
+  markup and warn that scripts and declarative shadow roots do not activate.
 - [x] Expose Trusted Types (`trustedTypes`, `TrustedTypePolicyFactory`,
   `TrustedTypePolicy`, `TrustedHTML`, `TrustedScript`, `TrustedScriptURL`) with
   policy callbacks, branded string conversion, duplicate-name checks, default

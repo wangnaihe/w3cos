@@ -8871,6 +8871,15 @@ fn html_document_type_name(source: &str) -> Option<String> {
 }
 
 fn parse_document_mode(source: &str, content_type: &str, sanitize: bool) -> Value {
+    parse_document_mode_with_config(source, content_type, sanitize, None)
+}
+
+fn parse_document_mode_with_config(
+    source: &str,
+    content_type: &str,
+    sanitize: bool,
+    sanitizer: Option<&crate::sanitizer_web::SanitizerConfig>,
+) -> Value {
     let supported = matches!(
         content_type,
         "text/html" | "text/xml" | "application/xml" | "application/xhtml+xml" | "image/svg+xml"
@@ -8878,6 +8887,8 @@ fn parse_document_mode(source: &str, content_type: &str, sanitize: bool) -> Valu
     let container = dom::create_element("div");
     if sanitize {
         append_sanitized_html_fragment(container, source);
+        let default_config = crate::sanitizer_web::SanitizerConfig::default();
+        crate::sanitizer_web::apply_config(container, sanitizer.unwrap_or(&default_config));
     } else if content_type == "text/html" || !supported {
         append_html_fragment(container, source);
     } else {
@@ -8995,6 +9006,11 @@ fn parse_document_mode(source: &str, content_type: &str, sanitize: bool) -> Valu
 
 pub(crate) fn sanitized_document_value(source: &str) -> Value {
     parse_document_mode(source, "text/html", true)
+}
+
+pub(crate) fn sanitized_document_value_with_options(source: &str, options: &Value) -> Value {
+    let config = crate::sanitizer_web::sanitizer_from_options(options);
+    parse_document_mode_with_config(source, "text/html", true, Some(&config))
 }
 
 pub(crate) fn unsafe_document_value(source: &str) -> Value {
@@ -12755,6 +12771,10 @@ fn element_computed_get(node: u32, key: &str) -> Value {
             clear_children(node);
             dom::set_text_content(node, "");
             append_sanitized_html_fragment(node, &arg(&args, 0).to_js_string());
+            crate::sanitizer_web::apply_config(
+                node,
+                &crate::sanitizer_web::sanitizer_from_options(&arg(&args, 1)),
+            );
             Value::Undefined
         }),
         "setHTMLUnsafe" => func(move |_, args| {
@@ -23621,7 +23641,10 @@ fn build_window_value() -> Value {
         document_class.set_property(
             "parseHTML",
             Value::function(|_, args| {
-                crate::jsdom::sanitized_document_value(&arg(&args, 0).to_js_string())
+                crate::jsdom::sanitized_document_value_with_options(
+                    &arg(&args, 0).to_js_string(),
+                    &arg(&args, 1),
+                )
             }),
         );
         document_class.set_property(
