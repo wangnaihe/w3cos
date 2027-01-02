@@ -27113,6 +27113,73 @@ mod tests {
         window_value().get_property("crypto").get_property("subtle")
     }
 
+    fn crypto_key_class() -> Value {
+        window_value().get_property("CryptoKey")
+    }
+
+    fn assert_crypto_key_clone(original: &Value, cloned: &Value) {
+        assert_ne!(cloned, original);
+        assert!(w3cos_core::class::instance_of(cloned, &crypto_key_class()));
+        assert_eq!(
+            cloned.get_property("type").to_js_string(),
+            original.get_property("type").to_js_string()
+        );
+        assert_eq!(
+            cloned.get_property("extractable").to_bool(),
+            original.get_property("extractable").to_bool()
+        );
+        assert_ne!(
+            cloned.get_property("algorithm"),
+            original.get_property("algorithm")
+        );
+        assert_eq!(
+            cloned
+                .get_property("algorithm")
+                .get_property("name")
+                .to_js_string(),
+            original
+                .get_property("algorithm")
+                .get_property("name")
+                .to_js_string()
+        );
+        let original_usages = original.get_property("usages");
+        let cloned_usages = cloned.get_property("usages");
+        assert_ne!(cloned_usages, original_usages);
+        let length = original_usages.get_property("length").to_number();
+        assert_eq!(cloned_usages.get_property("length").to_number(), length);
+        for index in 0..length as usize {
+            let key = index.to_string();
+            assert_eq!(
+                cloned_usages.get_property(&key).to_js_string(),
+                original_usages.get_property(&key).to_js_string()
+            );
+        }
+    }
+
+    fn assert_no_raw_key_bytes(key: &Value, secret: &[u8]) {
+        let names =
+            w3cos_core::object_value().call_method("getOwnPropertyNames", vec![key.clone()]);
+        let length = names.get_property("length").to_number() as usize;
+        for index in 0..length {
+            let name = names.get_property(&index.to_string()).to_js_string();
+            let value = key.get_property(&name);
+            if let Some(bytes) = w3cos_core::binary::bytes_of(&value) {
+                assert_ne!(
+                    bytes.as_slice(),
+                    secret,
+                    "raw key bytes exposed on property {name}"
+                );
+            }
+            if value.is_string() {
+                assert_ne!(
+                    value.to_js_string().as_bytes(),
+                    secret,
+                    "raw key bytes exposed as string {name}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn subtle_crypto_digest_covers_the_sha_family_and_rejects_unknown_hashes() {
         setup();
@@ -28216,6 +28283,277 @@ mod tests {
             w3cos_core::binary::bytes_of(&derived_raw).unwrap(),
             w3cos_core::binary::bytes_of(&x_alice_bits).unwrap()
         );
+    }
+
+    #[test]
+    fn subtle_crypto_cryptokey_structured_clone_symmetric_and_non_extractable() {
+        setup();
+        let secret = crypto_hex("feffe9928665731c6d6a8f9467308308");
+        let key = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("raw"),
+                crypto_bytes(&secret),
+                Value::string("AES-GCM"),
+                Value::Bool(true),
+                crypto_usages(&["encrypt", "decrypt"]),
+            ],
+        ));
+        let cloned = w3cos_core::web::structured_clone(vec![key.clone()]);
+        assert_crypto_key_clone(&key, &cloned);
+        assert_no_raw_key_bytes(&key, &secret);
+        assert_no_raw_key_bytes(&cloned, &secret);
+        let params = crypto_dict(vec![
+            ("name", Value::string("AES-GCM")),
+            ("iv", crypto_bytes(&crypto_hex("cafebabefacedbaddecaf888"))),
+        ]);
+        let plaintext = crypto_bytes(b"clone-me");
+        let ciphertext = crypto_fulfilled(subtle().call_method(
+            "encrypt",
+            vec![params.clone(), key.clone(), plaintext.clone()],
+        ));
+        let opened = crypto_fulfilled(
+            subtle().call_method("decrypt", vec![params, cloned.clone(), ciphertext]),
+        );
+        assert_eq!(w3cos_core::binary::bytes_of(&opened).unwrap(), b"clone-me");
+        let exported =
+            crypto_fulfilled(subtle().call_method("exportKey", vec![Value::string("raw"), cloned]));
+        assert_eq!(w3cos_core::binary::bytes_of(&exported).unwrap(), secret);
+
+        let hmac = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("raw"),
+                crypto_bytes(b"Jefe"),
+                crypto_dict(vec![
+                    ("name", Value::string("HMAC")),
+                    ("hash", Value::string("SHA-256")),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["sign", "verify"]),
+            ],
+        ));
+        let hmac_clone = w3cos_core::web::structured_clone(vec![hmac.clone()]);
+        assert_crypto_key_clone(&hmac, &hmac_clone);
+        let data = crypto_bytes(b"what do ya want for nothing?");
+        let mac = crypto_fulfilled(
+            subtle().call_method("sign", vec![Value::string("HMAC"), hmac, data.clone()]),
+        );
+        let ok = crypto_fulfilled(
+            subtle().call_method("verify", vec![Value::string("HMAC"), hmac_clone, mac, data]),
+        );
+        assert!(ok.to_bool());
+
+        let locked = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("raw"),
+                crypto_bytes(&secret),
+                Value::string("AES-GCM"),
+                Value::Bool(false),
+                crypto_usages(&["encrypt", "decrypt"]),
+            ],
+        ));
+        let locked_clone = w3cos_core::web::structured_clone(vec![locked.clone()]);
+        assert_crypto_key_clone(&locked, &locked_clone);
+        assert!(!locked_clone.get_property("extractable").to_bool());
+        assert_eq!(
+            crypto_rejection(
+                subtle().call_method("exportKey", vec![Value::string("raw"), locked_clone])
+            ),
+            "InvalidAccessError"
+        );
+
+        let transfer = w3cos_core::catch_js(|| {
+            w3cos_core::web::structured_clone(vec![
+                key.clone(),
+                Value::object(HashMap::from([(
+                    "transfer".to_string(),
+                    Value::array(vec![key.clone()]),
+                )])),
+            ])
+        });
+        let error = transfer.expect_err("CryptoKey is cloneable, not transferable");
+        assert!(
+            error
+                .get_property("message")
+                .to_js_string()
+                .contains("DataCloneError"),
+            "{}",
+            error.get_property("message").to_js_string()
+        );
+    }
+
+    #[test]
+    fn subtle_crypto_cryptokey_structured_clone_asymmetric_nested_and_message_port() {
+        setup();
+        let ed = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                Value::string("Ed25519"),
+                Value::Bool(true),
+                crypto_usages(&["sign", "verify"]),
+            ],
+        ));
+        let private_clone = w3cos_core::web::structured_clone(vec![ed.get_property("privateKey")]);
+        let public_clone = w3cos_core::web::structured_clone(vec![ed.get_property("publicKey")]);
+        assert_crypto_key_clone(&ed.get_property("privateKey"), &private_clone);
+        assert_crypto_key_clone(&ed.get_property("publicKey"), &public_clone);
+        let data = crypto_bytes(b"hello cloned ed25519");
+        let signature = crypto_fulfilled(subtle().call_method(
+            "sign",
+            vec![Value::string("Ed25519"), private_clone, data.clone()],
+        ));
+        let verified = crypto_fulfilled(subtle().call_method(
+            "verify",
+            vec![Value::string("Ed25519"), public_clone, signature, data],
+        ));
+        assert!(verified.to_bool());
+
+        let alice = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("ECDH")),
+                    ("namedCurve", Value::string("P-256")),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["deriveBits"]),
+            ],
+        ));
+        let bob = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("ECDH")),
+                    ("namedCurve", Value::string("P-256")),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["deriveBits"]),
+            ],
+        ));
+        let alice_priv = w3cos_core::web::structured_clone(vec![alice.get_property("privateKey")]);
+        let bob_pub = w3cos_core::web::structured_clone(vec![bob.get_property("publicKey")]);
+        let original_bits = crypto_fulfilled(subtle().call_method(
+            "deriveBits",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("ECDH")),
+                    ("public", bob.get_property("publicKey")),
+                ]),
+                alice.get_property("privateKey"),
+                Value::Number(256.0),
+            ],
+        ));
+        let cloned_bits = crypto_fulfilled(subtle().call_method(
+            "deriveBits",
+            vec![
+                crypto_dict(vec![("name", Value::string("ECDH")), ("public", bob_pub)]),
+                alice_priv,
+                Value::Number(256.0),
+            ],
+        ));
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&original_bits).unwrap(),
+            w3cos_core::binary::bytes_of(&cloned_bits).unwrap()
+        );
+
+        let hmac = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("raw"),
+                crypto_bytes(b"Jefe"),
+                crypto_dict(vec![
+                    ("name", Value::string("HMAC")),
+                    ("hash", Value::string("SHA-256")),
+                ]),
+                Value::Bool(false),
+                crypto_usages(&["sign", "verify"]),
+            ],
+        ));
+        let graph = Value::object(HashMap::from([
+            ("key".to_string(), hmac.clone()),
+            ("again".to_string(), hmac.clone()),
+            ("list".to_string(), Value::array(vec![hmac.clone()])),
+        ]));
+        let map = w3cos_core::class::construct(&w3cos_core::collections::map_class(), vec![]);
+        map.call_method("set", vec![Value::string("k"), hmac.clone()]);
+        graph.set_property("map", map);
+        let set = w3cos_core::class::construct(&w3cos_core::collections::set_class(), vec![]);
+        set.call_method("add", vec![hmac.clone()]);
+        graph.set_property("set", set);
+        graph.set_property("self", graph.clone());
+        let cloned_graph = w3cos_core::web::structured_clone(vec![graph]);
+        let cloned_key = cloned_graph.get_property("key");
+        assert_eq!(cloned_key, cloned_graph.get_property("again"));
+        assert_eq!(
+            cloned_key,
+            cloned_graph.get_property("list").get_property("0")
+        );
+        assert_eq!(
+            cloned_key,
+            cloned_graph
+                .get_property("map")
+                .call_method("get", vec![Value::string("k")])
+        );
+        assert!(
+            cloned_graph
+                .get_property("set")
+                .call_method("has", vec![cloned_key.clone()])
+                .to_bool()
+        );
+        assert_eq!(cloned_graph.get_property("self"), cloned_graph);
+        assert_crypto_key_clone(&hmac, &cloned_key);
+
+        let channel =
+            w3cos_core::class::construct(&window_value().get_property("MessageChannel"), vec![]);
+        let port1 = channel.get_property("port1");
+        let port2 = channel.get_property("port2");
+        let received = Rc::new(RefCell::new(Value::Undefined));
+        let received_for_handler = Rc::clone(&received);
+        port2.set_property(
+            "onmessage",
+            Value::function(move |_, args| {
+                *received_for_handler.borrow_mut() = args[0].get_property("data");
+                Value::Undefined
+            }),
+        );
+        port1.call_method(
+            "postMessage",
+            vec![Value::object(HashMap::from([(
+                "key".to_string(),
+                hmac.clone(),
+            )]))],
+        );
+        let delivered = received.borrow().get_property("key");
+        assert_crypto_key_clone(&hmac, &delivered);
+        assert_eq!(
+            crypto_rejection(
+                subtle().call_method("exportKey", vec![Value::string("raw"), delivered])
+            ),
+            "InvalidAccessError"
+        );
+
+        let sender = w3cos_core::class::construct(
+            &window_value().get_property("BroadcastChannel"),
+            vec![Value::string("cryptokey-clone")],
+        );
+        let receiver = w3cos_core::class::construct(
+            &window_value().get_property("BroadcastChannel"),
+            vec![Value::string("cryptokey-clone")],
+        );
+        let broadcast = Rc::new(RefCell::new(Value::Undefined));
+        let broadcast_for_handler = Rc::clone(&broadcast);
+        receiver.set_property(
+            "onmessage",
+            Value::function(move |_, args| {
+                *broadcast_for_handler.borrow_mut() = args[0].get_property("data");
+                Value::Undefined
+            }),
+        );
+        sender.call_method("postMessage", vec![hmac.clone()]);
+        drain_microtasks();
+        assert_crypto_key_clone(&hmac, &broadcast.borrow());
     }
 
     #[test]

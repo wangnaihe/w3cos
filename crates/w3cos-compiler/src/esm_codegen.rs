@@ -9666,6 +9666,69 @@ export function startSubtleCryptoAlgorithms() {
   return "started";
 }
 export function getSubtleAlgoLog() { return subtleAlgoLog; }
+let subtleKeyCloneLog = "";
+export function startSubtleCryptoKeyClone() {
+  subtleKeyCloneLog = "";
+  const msg = new Uint8Array([1, 2, 3, 4]);
+  const iv = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+  const raw = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+  crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, true, ["encrypt", "decrypt"]).then((key) => {
+    const clone = structuredClone(key);
+    let transferRejected = false;
+    try { structuredClone(key, { transfer: [key] }); } catch (error) {
+      transferRejected = error.message.includes("DataCloneError");
+    }
+    const graph = { a: key, b: key, list: [key] };
+    graph.self = graph;
+    const clonedGraph = structuredClone(graph);
+    let leaked = false;
+    for (const name of Object.getOwnPropertyNames(clone)) {
+      const value = clone[name];
+      if (value && value.buffer && value.length === 16) leaked = true;
+    }
+    const gcm = { name: "AES-GCM", iv: iv };
+    return crypto.subtle.encrypt(gcm, key, msg).then((ct) =>
+      crypto.subtle.decrypt(gcm, clone, ct).then((pt) => {
+        subtleKeyCloneLog += "aes:" + (clone !== key) + ":" + (clone instanceof CryptoKey) + ":" +
+          (clone.type === "secret") + ":" + (clone.extractable === true) + ":" +
+          (new Uint8Array(pt)[0] === 1) + ":" + transferRejected + ":" +
+          (clonedGraph.a === clonedGraph.b) + ":" + (clonedGraph.a === clonedGraph.list[0]) + ":" +
+          (clonedGraph.self === clonedGraph) + ":" + (clonedGraph.a instanceof CryptoKey) + ":" + (!leaked);
+        return crypto.subtle.importKey("raw", new Uint8Array([74, 101, 102, 101]),
+          { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+      }));
+  }).then((hmac) => {
+    const hmacClone = structuredClone(hmac);
+    return crypto.subtle.sign("HMAC", hmac, msg).then((mac) =>
+      crypto.subtle.verify("HMAC", hmacClone, mac, msg).then((ok) =>
+        crypto.subtle.exportKey("raw", hmacClone).then(() => {
+          subtleKeyCloneLog += ":hmac-export-ok";
+        }).catch((error) => {
+          subtleKeyCloneLog += ":hmac:" + ok + ":" + (hmacClone !== hmac) + ":" +
+            (hmacClone.extractable === false) + ":" + error.name;
+          return crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+        })));
+  }).then((ed) => {
+    const priv = structuredClone(ed.privateKey);
+    const pub = structuredClone(ed.publicKey);
+    return crypto.subtle.sign("Ed25519", priv, msg).then((sig) =>
+      crypto.subtle.verify("Ed25519", pub, sig, msg).then((ok) => {
+        let delivered = null;
+        const channel = new MessageChannel();
+        channel.port2.onmessage = (event) => { delivered = event.data.key; };
+        channel.port1.postMessage({ key: pub });
+        subtleKeyCloneLog += ":ed:" + ok + ":" + (priv.type === "private") + ":" +
+          (pub.type === "public") + ":" + (delivered instanceof CryptoKey);
+        return crypto.subtle.verify("Ed25519", delivered, sig, msg).then((deliveredOk) => {
+          subtleKeyCloneLog += ":" + deliveredOk;
+        });
+      }));
+  }).catch((error) => {
+    subtleKeyCloneLog += ":err:" + error.name;
+  });
+  return "started";
+}
+export function getSubtleCryptoKeyCloneLog() { return subtleKeyCloneLog; }
 export function domParserShape() {
   const parser = new DOMParser();
   const parsed = parser.parseFromString("<root><item id='x'>value</item></root>", "application/xml");
@@ -11526,6 +11589,17 @@ fn main() {
     assert!(
         matches_js_string!(&r, s, s == "cbc:true:ctr:true:kw:true:gcm192:true:ed:true:edspki:true:edpkcs8:true:ecdsa:true:ecspki:true:ecdh:true:x25519:true:oaep:true:rsaspki:true:rsapkcs8:true:bad:NotSupportedError"),
         "SubtleCrypto compiled-JS coverage for AES-CBC/CTR/KW/192, Ed25519, ECDSA/ECDH, X25519, RSA-OAEP, spki/pkcs8: {r:?}"
+    );
+    let r = m0::m0_startSubtleCryptoKeyClone(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "started"),
+        "SubtleCrypto CryptoKey structured clone starts: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getSubtleCryptoKeyCloneLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "aes:true:true:true:true:true:true:true:true:true:true:true:hmac:true:true:true:InvalidAccessError:ed:true:true:true:true:true"),
+        "SubtleCrypto CryptoKey structuredClone, nested identity, MessageChannel, and non-extractable export: {r:?}"
     );
     let r = m0::m0_domParserShape(vec![]);
     assert!(

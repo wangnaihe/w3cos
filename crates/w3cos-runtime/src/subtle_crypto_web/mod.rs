@@ -483,7 +483,17 @@ fn crypto_key_value(record: KeyRecord) -> Outcome {
         &crate::jsdom::crypto_key_class().get_property("prototype"),
     );
     KEYS.with(|keys| keys.borrow_mut().insert(handle, record));
+    w3cos_core::web::register_host_cloneable(&value, clone_crypto_key_host);
     Ok(value)
+}
+
+/// Structured-clone hook: a new `CryptoKey` instance sharing the same
+/// algorithm, usages, extractability, and underlying key material.
+fn clone_crypto_key_host(value: &Value) -> Value {
+    match key_record(value, "CryptoKey").and_then(crypto_key_value) {
+        Ok(cloned) => cloned,
+        Err(error) => w3cos_core::throw_value(error),
+    }
 }
 
 fn crypto_key_pair_value(public: KeyRecord, private: KeyRecord) -> Outcome {
