@@ -21340,10 +21340,7 @@ fn navigator_value() -> Value {
     );
     props.insert(
         "sendBeacon".to_string(),
-        func(|_, _| {
-            warn_host_api("navigator.sendBeacon()", "false");
-            Value::Bool(false)
-        }),
+        func(|_, args| crate::beacon::send_beacon(args)),
     );
     props.insert(
         "vibrate".to_string(),

@@ -1131,8 +1131,16 @@ APIs. Work is ordered by common npm usage, not by number of Rust modules.
   `MessageBoxW` / Win32 prompt) return the user's actual choice or entered
   text. A missing adapter, display, or dialog tool keeps the existing
   warning/fallback and does not invent a confirmation or prompt result.
-  Host injection remains for tests. Window controls, `sendBeacon`, and
-  `vibrate` remain warning fallbacks.
+  Host injection remains for tests. Window controls and `vibrate` remain
+  warning fallbacks.
+- [x] Implement `navigator.sendBeacon(url, data)` per the Beacon specification:
+  resolve relative URLs against the document/base URL, throw `TypeError` for
+  invalid or non-HTTP(S) URLs, serialize BodyInit (`null`/`undefined`, string,
+  `URLSearchParams`, `Blob`, `FormData`, ArrayBuffer/TypedArray/DataView),
+  enforce the 64 KiB payload quota, and queue an asynchronous HTTP POST
+  through the existing Fetch transport. A failed queue returns `false` with
+  a warning. `window.open`, window controls (`moveTo`/`resizeTo`/`print`/
+  `close`/`stop`), and `navigator.vibrate` remain warning fallbacks.
 - [x] Replace simplified Web API thenables with the shared Promise engine so
   async DOM APIs preserve microtask scheduling and chainable
   `then()`/`catch()`/`finally()` results.

@@ -2356,6 +2356,37 @@ fn send_request(
     )
 }
 
+/// Queue a non-blocking POST on the existing ureq Fetch client.
+///
+/// Returns `true` once a worker thread is spawned. Does not invent a
+/// Content-Type — callers set headers explicitly. Spawn failure is `false`.
+pub(crate) fn queue_post_bytes(
+    url: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+) -> bool {
+    thread::Builder::new()
+        .name("w3cos-send-beacon".into())
+        .spawn(move || {
+            let options = FetchOptions {
+                method: Method::Post,
+                headers,
+                ..FetchOptions::default()
+            };
+            let agent = build_agent(&options);
+            let mut request = agent.post(&url);
+            for (name, value) in &options.headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            let _ = if body.is_empty() {
+                request.send_empty()
+            } else {
+                request.send(body)
+            };
+        })
+        .is_ok()
+}
+
 fn send_request_with_agent(
     agent: &ureq::Agent,
     url: &str,
