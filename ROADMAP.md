@@ -1121,7 +1121,7 @@ APIs. Work is ordered by common npm usage, not by number of Rust modules.
   AES-GCM variable IV/tag lengths, RSASSA-PKCS1-v1_5/RSA-PSS/RSA-OAEP,
   ECDSA/ECDH P-256/P-384/P-521, Ed25519/X25519, and `spki`/`pkcs8`/JWK
   formats. Unrecognized combinations still reject `NotSupportedError`.
-- [ ] Add `CryptoKey` structured cloning.
+- [x] Add `CryptoKey` structured cloning.
 - [x] Add the `DOMStringList` identity and list methods used by
   `Location.ancestorOrigins`.
 - [x] Add the read-only maplike `EventCounts` identity with Chromium's 36

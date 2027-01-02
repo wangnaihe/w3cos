@@ -17,8 +17,10 @@
 //! `structuredClone` preserves cycles/shared references and the runtime's
 //! BigInt, Date, RegExp, Map, Set, Error, DOMException, Blob, File, ImageData,
 //! ArrayBuffer, SharedArrayBuffer, TypedArray, and DataView representations.
-//! Functions raise `DataCloneError`; ArrayBuffer transfer/detach and
-//! two-phase host-registered transferable objects are supported.
+//! Host-registered cloneable objects (for example runtime `CryptoKey`) keep
+//! their brand instead of being copied as plain objects. Functions raise
+//! `DataCloneError`; ArrayBuffer transfer/detach and two-phase host-registered
+//! transferable objects are supported.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -42,6 +44,8 @@ thread_local! {
     static TEXT_DECODER_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
     static HOST_TRANSFERABLES: RefCell<HashMap<usize, (Value, Value)>> =
         RefCell::new(HashMap::new());
+    static HOST_CLONEABLES: RefCell<HashMap<usize, fn(&Value) -> Value>> =
+        RefCell::new(HashMap::new());
 }
 
 /// Drop Web constructor caches before the page arena is reset for navigation.
@@ -63,6 +67,7 @@ pub fn reset_realm() {
             slot.borrow_mut().take();
         });
     }
+    HOST_CLONEABLES.with(|items| items.borrow_mut().clear());
 }
 
 const BLOB_STATE_KEY: &str = "__w3cos_blob_id";
@@ -1325,6 +1330,33 @@ fn host_transfer_hooks(value: &Value) -> Option<(Value, Value)> {
     HOST_TRANSFERABLES.with(|items| items.borrow().get(&pointer).cloned())
 }
 
+/// Registers an opaque host object as structured-cloneable without exposing
+/// forgeable JavaScript properties. `clone` receives the source and must
+/// return a new branded instance; shared-graph identity is preserved by
+/// [`structured_clone`].
+pub fn register_host_cloneable(value: &Value, clone: fn(&Value) -> Value) {
+    let Some(pointer) = heap_pointer(value) else {
+        return;
+    };
+    HOST_CLONEABLES.with(|items| {
+        items.borrow_mut().insert(pointer, clone);
+    });
+}
+
+/// Removes a previously registered host cloneable wrapper.
+pub fn unregister_host_cloneable(value: &Value) {
+    if let Some(pointer) = heap_pointer(value) {
+        HOST_CLONEABLES.with(|items| {
+            items.borrow_mut().remove(&pointer);
+        });
+    }
+}
+
+fn host_clone_fn(value: &Value) -> Option<fn(&Value) -> Value> {
+    let pointer = heap_pointer(value)?;
+    HOST_CLONEABLES.with(|items| items.borrow().get(&pointer).copied())
+}
+
 /// `structuredClone(value)` — deep clone with shared references and cycles.
 pub fn structured_clone(args: Vec<Value>) -> Value {
     let value = args.first().cloned().unwrap_or(Value::Undefined);
@@ -1435,6 +1467,11 @@ fn clone_value(value: &Value, clones: &mut HashMap<usize, Value>) -> Value {
                 )
             }
         };
+        clones.insert(pointer, cloned.clone());
+        return cloned;
+    }
+    if let Some(clone_fn) = host_clone_fn(value) {
+        let cloned = clone_fn(value);
         clones.insert(pointer, cloned.clone());
         return cloned;
     }
@@ -3370,6 +3407,66 @@ mod tests {
         ]);
         assert!(finalized.get());
         assert!(cloned.get_property("port").get_property("moved").to_bool());
+    }
+
+    #[test]
+    fn structured_clone_host_cloneable_preserves_identity_and_rejects_transfer() {
+        fn clone_marked(value: &Value) -> Value {
+            Value::object(HashMap::from([
+                ("n".to_string(), value.get_property("n")),
+                ("cloned".to_string(), Value::Bool(true)),
+            ]))
+        }
+
+        let original = Value::object(HashMap::from([("n".to_string(), Value::Number(7.0))]));
+        register_host_cloneable(&original, clone_marked);
+
+        let cloned = structured_clone(vec![original.clone()]);
+        assert_ne!(cloned, original);
+        assert!(cloned.get_property("cloned").to_bool());
+        assert_eq!(cloned.get_property("n").to_number(), 7.0);
+        original.set_property("n", Value::Number(99.0));
+        assert_eq!(cloned.get_property("n").to_number(), 7.0);
+
+        let graph = Value::object(HashMap::from([
+            ("a".to_string(), original.clone()),
+            ("b".to_string(), original.clone()),
+            ("list".to_string(), Value::array(vec![original.clone()])),
+        ]));
+        graph.set_property("self", graph.clone());
+        let cloned_graph = structured_clone(vec![graph]);
+        assert_eq!(
+            cloned_graph.get_property("a"),
+            cloned_graph.get_property("b")
+        );
+        assert_eq!(
+            cloned_graph.get_property("a"),
+            cloned_graph.get_property("list").get_property("0")
+        );
+        assert_eq!(cloned_graph.get_property("self"), cloned_graph);
+        assert!(
+            cloned_graph
+                .get_property("a")
+                .get_property("cloned")
+                .to_bool()
+        );
+
+        let transfer = catch_unwind(AssertUnwindSafe(|| {
+            structured_clone(vec![
+                original.clone(),
+                Value::object(HashMap::from([(
+                    "transfer".to_string(),
+                    Value::array(vec![original.clone()]),
+                )])),
+            ])
+        }));
+        let payload = transfer.expect_err("cloneable host objects are not transferable");
+        assert!(
+            payload_value(payload)
+                .get_property("message")
+                .to_js_string()
+                .contains("DataCloneError")
+        );
     }
 
     // ── URL ──
