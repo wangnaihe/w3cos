@@ -672,6 +672,8 @@ thread_local! {
     static STYLE_SHEET_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
     static STYLE_SHEET_LIST_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
     static AUTHOR_STYLE_SHEETS: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+    static ADOPTED_STYLE_SHEETS: RefCell<Option<Value>> = const { RefCell::new(None) };
+    static ADOPTED_SHEET_OWNERS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     static MEDIA_LIST_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
     static DOM_COLLECTION_CLASSES: RefCell<Option<HashMap<String, Value>>> =
         const { RefCell::new(None) };
@@ -9637,6 +9639,10 @@ fn css_style_declaration_class() -> Value {
     })
 }
 
+pub(crate) fn css_style_declaration_prototype() -> Value {
+    css_style_declaration_class().get_property("prototype")
+}
+
 fn illegal_cssom_class(
     slot: &'static std::thread::LocalKey<RefCell<Option<Value>>>,
     name: &'static str,
@@ -9715,13 +9721,22 @@ fn parse_media_list(text: &str) -> Vec<String> {
 }
 
 fn media_list_value(text: &str) -> Value {
-    let media = Rc::new(RefCell::new(parse_media_list(text)));
+    media_list_from_shared(Rc::new(RefCell::new(parse_media_list(text))), None)
+}
+
+pub(crate) fn media_list_from_shared(
+    media: Rc<RefCell<Vec<String>>>,
+    on_change: Option<crate::css_rules_web::OnMutate>,
+) -> Value {
     let getter_media = Rc::clone(&media);
     let setter_media = Rc::clone(&media);
+    let setter_change = on_change.clone();
     let length_media = Rc::clone(&media);
     let item_media = Rc::clone(&media);
     let append_media = Rc::clone(&media);
+    let append_change = on_change.clone();
     let delete_media = Rc::clone(&media);
+    let delete_change = on_change;
     let string_media = media;
     let value = Value::object(HashMap::from([
         (
@@ -9732,6 +9747,9 @@ fn media_list_value(text: &str) -> Value {
             "__w3cos_setter_mediaText".into(),
             func(move |_, args| {
                 *setter_media.borrow_mut() = parse_media_list(&arg(&args, 0).to_js_string());
+                if let Some(on_change) = &setter_change {
+                    on_change();
+                }
                 Value::Undefined
             }),
         ),
@@ -9753,8 +9771,17 @@ fn media_list_value(text: &str) -> Value {
             "appendMedium".into(),
             func(move |_, args| {
                 let medium = arg(&args, 0).to_js_string();
-                if !append_media.borrow().iter().any(|item| item == &medium) {
-                    append_media.borrow_mut().push(medium);
+                let changed = {
+                    let mut media = append_media.borrow_mut();
+                    if media.iter().any(|item| item == &medium) {
+                        false
+                    } else {
+                        media.push(medium);
+                        true
+                    }
+                };
+                if changed && let Some(on_change) = &append_change {
+                    on_change();
                 }
                 Value::Undefined
             }),
@@ -9763,14 +9790,19 @@ fn media_list_value(text: &str) -> Value {
             "deleteMedium".into(),
             func(move |_, args| {
                 let medium = arg(&args, 0).to_js_string();
-                let mut media = delete_media.borrow_mut();
-                let Some(index) = media.iter().position(|item| item == &medium) else {
-                    w3cos_core::throw_value(w3cos_core::web::dom_exception_instance(
-                        "The medium was not found",
-                        "NotFoundError",
-                    ));
-                };
-                media.remove(index);
+                {
+                    let mut media = delete_media.borrow_mut();
+                    let Some(index) = media.iter().position(|item| item == &medium) else {
+                        w3cos_core::throw_value(w3cos_core::web::dom_exception_instance(
+                            "The medium was not found",
+                            "NotFoundError",
+                        ));
+                    };
+                    media.remove(index);
+                }
+                if let Some(on_change) = &delete_change {
+                    on_change();
+                }
                 Value::Undefined
             }),
         ),
@@ -9825,32 +9857,89 @@ fn style_sheet_list_value(sheets: Rc<RefCell<Vec<Value>>>) -> Value {
     value
 }
 
-fn stylesheet_rules_value(rules: &Rc<RefCell<Vec<String>>>) -> Value {
-    js_array(
-        rules
-            .borrow()
-            .iter()
-            .map(|css_text| {
-                let selector = css_text
-                    .split_once('{')
-                    .map(|(selector, _)| selector.trim())
-                    .unwrap_or_default();
-                crate::css_rules_web::style_rule_value(css_text, selector)
-            })
-            .collect(),
-    )
+const ADOPTED_SHEET_OWNER_BASE: u64 = 1u64 << 40;
+
+fn serialize_stylesheet(sheet: &Value) -> String {
+    let rules = sheet.get_property("cssRules");
+    let len = rules.get_property("length").to_u32();
+    (0..len)
+        .map(|index| {
+            rules
+                .get_property(&index.to_string())
+                .get_property("cssText")
+                .to_js_string()
+        })
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-fn parse_stylesheet_rules(text: &str) -> Vec<String> {
-    text.split_inclusive('}')
-        .map(str::trim)
-        .filter(|rule| !rule.is_empty() && rule.contains('{'))
-        .map(ToString::to_string)
-        .collect()
+fn is_style_element_node(node: u32) -> bool {
+    let style = style_atom();
+    dom::with_document(|doc| doc.get_node(w3cos_dom::NodeId::from_u32(node)).tag == style)
+}
+
+fn notify_cssom_mutation(css: &str, owner_node: Option<u32>) {
+    if let Some(node) = owner_node
+        && is_style_element_node(node)
+    {
+        w3cos_dom::stylesheet::clear_owner(u64::from(node));
+        if dom::is_connected(node) {
+            register_author_sheet(u64::from(node), css);
+        }
+    }
+    refresh_adopted_style_sheets();
+    dom::mark_dom_dirty();
+    dom::with_document_mut(|document| document.note_cascade_change());
+}
+
+fn adopted_style_sheets_value() -> Value {
+    ADOPTED_STYLE_SHEETS.with(|slot| {
+        if let Some(list) = slot.borrow().clone() {
+            return list;
+        }
+        let list = js_array(vec![]);
+        *slot.borrow_mut() = Some(list.clone());
+        list
+    })
+}
+
+fn set_adopted_style_sheets(list: Value) {
+    ADOPTED_STYLE_SHEETS.with(|slot| {
+        *slot.borrow_mut() = Some(list);
+    });
+    refresh_adopted_style_sheets();
+    dom::mark_dom_dirty();
+    dom::with_document_mut(|document| document.note_cascade_change());
+}
+
+fn refresh_adopted_style_sheets() {
+    ADOPTED_SHEET_OWNERS.with(|owners| {
+        for owner in owners.borrow().iter() {
+            w3cos_dom::stylesheet::clear_owner(*owner);
+        }
+        owners.borrow_mut().clear();
+    });
+    let sheets = adopted_style_sheets_value();
+    let len = sheets.get_property("length").to_u32();
+    for index in 0..len {
+        let sheet = sheets.get_property(&index.to_string());
+        if sheet.is_nullish() {
+            continue;
+        }
+        let owner = ADOPTED_SHEET_OWNER_BASE + u64::from(index);
+        register_author_sheet(owner, &serialize_stylesheet(&sheet));
+        ADOPTED_SHEET_OWNERS.with(|owners| owners.borrow_mut().push(owner));
+    }
 }
 
 fn stylesheet_value() -> Value {
-    let rules = Rc::new(RefCell::new(Vec::<String>::new()));
+    stylesheet_value_with_owner(0)
+}
+
+fn stylesheet_value_with_owner(owner: u32) -> Value {
+    let rules = crate::css_rules_web::empty_rule_list();
+    let owner_cell = Rc::new(Cell::new(owner));
     let value = Value::object(HashMap::from([
         ("disabled".to_string(), Value::Bool(false)),
         ("href".to_string(), Value::Null),
@@ -9860,67 +9949,104 @@ fn stylesheet_value() -> Value {
         ("type".to_string(), Value::string("text/css")),
         ("media".to_string(), media_list_value("")),
     ]));
+    let list = crate::css_rules_web::rule_list_value(Rc::clone(&rules));
     for name in ["cssRules", "rules"] {
-        let rules = rules.clone();
+        let list = list.clone();
         value.set_property(
             &format!("__w3cos_getter_{name}"),
-            func(move |_, _| stylesheet_rules_value(&rules)),
+            func(move |_, _| list.clone()),
         );
     }
+    let weak_sheet = value
+        .as_object()
+        .map(|object| object.downgrade())
+        .expect("CSSStyleSheet must be an object");
+    let on_mutate = {
+        let rules = Rc::clone(&rules);
+        let owner_cell = Rc::clone(&owner_cell);
+        Rc::new(move || {
+            let owner = owner_cell.get();
+            notify_cssom_mutation(
+                &crate::css_rules_web::serialize_rule_list(&rules),
+                (owner != 0).then_some(owner),
+            );
+        }) as crate::css_rules_web::OnMutate
+    };
     {
-        let rules = rules.clone();
+        let rules = Rc::clone(&rules);
+        let weak_sheet = weak_sheet.clone();
+        let on_mutate = Rc::clone(&on_mutate);
         value.set_property(
             "insertRule",
             func(move |_, args| {
-                let rule = arg(&args, 0).to_js_string();
-                let mut rules = rules.borrow_mut();
+                let text = arg(&args, 0).to_js_string();
                 let index = if arg(&args, 1).is_undefined() {
                     0
                 } else {
                     arg(&args, 1).to_u32() as usize
                 };
-                if index > rules.len() {
-                    w3cos_core::throw_value(Value::object(HashMap::from([(
-                        "name".to_string(),
-                        Value::string("IndexSizeError"),
-                    )])));
-                }
-                rules.insert(index, rule);
-                Value::Number(index as f64)
+                let sheet = weak_sheet.upgrade_value().unwrap_or(Value::Null);
+                crate::css_rules_web::insert_rule(
+                    &rules,
+                    &text,
+                    index,
+                    &sheet,
+                    &Value::Null,
+                    &on_mutate,
+                )
             }),
         );
     }
     {
-        let rules = rules.clone();
+        let rules = Rc::clone(&rules);
+        let on_mutate = Rc::clone(&on_mutate);
         value.set_property(
             "deleteRule",
             func(move |_, args| {
-                let index = arg(&args, 0).to_u32() as usize;
-                if index < rules.borrow().len() {
-                    rules.borrow_mut().remove(index);
-                }
+                crate::css_rules_web::delete_rule(
+                    &rules,
+                    arg(&args, 0).to_u32() as usize,
+                    &on_mutate,
+                );
                 Value::Undefined
             }),
         );
     }
     {
-        let rules = rules.clone();
+        let rules = Rc::clone(&rules);
+        let weak_sheet = weak_sheet.clone();
+        let on_mutate = Rc::clone(&on_mutate);
         value.set_property(
             "replaceSync",
             func(move |_, args| {
-                *rules.borrow_mut() = parse_stylesheet_rules(&arg(&args, 0).to_js_string());
+                let sheet = weak_sheet.upgrade_value().unwrap_or(Value::Null);
+                crate::css_rules_web::replace_rules(
+                    &rules,
+                    &arg(&args, 0).to_js_string(),
+                    &sheet,
+                    &Value::Null,
+                    &on_mutate,
+                );
                 Value::Undefined
             }),
         );
     }
     {
-        let rules = rules.clone();
-        let sheet = value.clone();
+        let rules = Rc::clone(&rules);
+        let weak_sheet = weak_sheet;
+        let on_mutate = Rc::clone(&on_mutate);
         value.set_property(
             "replace",
             func(move |_, args| {
-                *rules.borrow_mut() = parse_stylesheet_rules(&arg(&args, 0).to_js_string());
-                resolved_thenable(sheet.clone())
+                let sheet = weak_sheet.upgrade_value().unwrap_or(Value::Null);
+                crate::css_rules_web::replace_rules(
+                    &rules,
+                    &arg(&args, 0).to_js_string(),
+                    &sheet,
+                    &Value::Null,
+                    &on_mutate,
+                );
+                resolved_thenable(sheet)
             }),
         );
     }
@@ -9956,7 +10082,7 @@ fn processing_instruction_sheet(node: u32) -> Value {
 
 pub(crate) fn install_author_stylesheet(node: u32, href: Option<&str>, source: &str) -> Value {
     remove_author_stylesheet(node);
-    let sheet = stylesheet_value();
+    let sheet = stylesheet_value_with_owner(node);
     sheet.set_property("href", href.map(Value::string).unwrap_or(Value::Null));
     sheet.set_property("ownerNode", element_value(node));
     sheet.set_property("__w3cos_owner_node_id", Value::Number(f64::from(node)));
@@ -13408,11 +13534,12 @@ pub(crate) fn sync_style_element(node: u32) {
     let owner = node as u64;
     w3cos_dom::stylesheet::clear_owner(owner);
     if !dom::is_connected(node) {
+        remove_author_stylesheet(node);
         MEDIA_DEPENDENT_STYLE_OWNERS.with(|owners| owners.borrow_mut().remove(&node));
         return;
     }
     let css = dom::get_descendant_text_content(node);
-    register_author_sheet(owner, &css);
+    install_author_stylesheet(node, None, &css);
 }
 
 thread_local! {
@@ -13455,6 +13582,15 @@ pub(crate) fn refresh_author_media_rules() {
             .collect::<Vec<_>>()
     });
     for node in owners {
+        if let Some(sheet) = get_expando(node, "sheet")
+            && !sheet.is_nullish()
+        {
+            w3cos_dom::stylesheet::clear_owner(u64::from(node));
+            if dom::is_connected(node) {
+                register_author_sheet(u64::from(node), &serialize_stylesheet(&sheet));
+            }
+            continue;
+        }
         sync_style_element(node);
     }
 }
@@ -20677,7 +20813,17 @@ fn build_document_value() -> Value {
         "styleSheets".to_string(),
         AUTHOR_STYLE_SHEETS.with(|sheets| style_sheet_list_value(Rc::clone(sheets))),
     );
-    props.insert("adoptedStyleSheets".to_string(), js_array(vec![]));
+    props.insert(
+        "__w3cos_getter_adoptedStyleSheets".to_string(),
+        func(|_, _| adopted_style_sheets_value()),
+    );
+    props.insert(
+        "__w3cos_setter_adoptedStyleSheets".to_string(),
+        func(|_, args| {
+            set_adopted_style_sheets(arg(&args, 0));
+            Value::Undefined
+        }),
+    );
     props.insert("doctype".to_string(), Value::Null);
     props.insert("implementation".to_string(), implementation.clone());
     props.insert(
@@ -25208,6 +25354,15 @@ pub fn reset_bridge() {
     EVENT_COUNTS.with(|counts| *counts.borrow_mut() = initial_event_counts());
     MEDIA_QUERY_LISTS.with(|lists| lists.borrow_mut().clear());
     AUTHOR_STYLE_SHEETS.with(|sheets| sheets.borrow_mut().clear());
+    ADOPTED_SHEET_OWNERS.with(|owners| {
+        for owner in owners.borrow().iter() {
+            w3cos_dom::stylesheet::clear_owner(*owner);
+        }
+        owners.borrow_mut().clear();
+    });
+    ADOPTED_STYLE_SHEETS.with(|slot| {
+        slot.borrow_mut().take();
+    });
     LIVE_RANGES.with(|ranges| ranges.borrow_mut().clear());
     ACTIVE_ELEMENT.with(|a| *a.borrow_mut() = None);
     KEYBOARD_FOCUS_MODALITY.with(|modality| modality.set(true));
