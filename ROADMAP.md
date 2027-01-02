@@ -818,6 +818,12 @@ precede ecosystem breadth or migration tooling.
   path. A track without PCM or a missing output adapter keeps an explicit
   warning and does not invent samples. Camera frames already reach `<video>`
   preview and uncompressed AVI `MediaRecorder`.
+- [x] Audio-only `MediaRecorder` WAV encoding (`audio/wav` / `audio/x-wav`)
+  from live PCM (desktop cpal microphone or
+  `MediaStreamAudioDestinationNode`). An audio-only stream with empty
+  `mimeType` defaults to `audio/wav`. Unsupported MIME types (WebM/MP4/Ogg)
+  and a missing PCM source fail `NotSupportedError` and do not invent
+  samples. Encoded audio and WebM/MP4 remain pending.
 - [ ] Add photo/evidence capture without product-specific native modules.
 - [ ] Validate camera/microphone denial and interruption on physical devices.
 

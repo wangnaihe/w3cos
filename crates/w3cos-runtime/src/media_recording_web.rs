@@ -1,9 +1,10 @@
 //! MediaRecorder and ImageCapture compatibility surfaces.
 //!
 //! Camera `MediaRecorder` encodes real captured frames as uncompressed AVI
-//! (`video/x-msvideo`). Unsupported MIME types, audio-only streams, and a
-//! missing camera/display-capture adapter fail explicitly instead of emitting
-//! empty recordings.
+//! (`video/x-msvideo`). Audio-only recording encodes live PCM as uncompressed
+//! WAV (`audio/wav`). Unsupported MIME types, a missing camera/display-capture
+//! adapter, and an audio track without a real PCM source fail explicitly
+//! instead of emitting silence or empty recordings.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -16,7 +17,9 @@ use crate::jsdom::{
 };
 
 const MAX_RECORDED_FRAMES: usize = 16;
+const MAX_RECORDED_AUDIO_FRAMES: usize = 48_000;
 const DEFAULT_MIME: &str = "video/x-msvideo";
+const DEFAULT_AUDIO_MIME: &str = "audio/wav";
 
 #[derive(Clone)]
 struct RecordedFrame {
@@ -26,10 +29,19 @@ struct RecordedFrame {
     timestamp_us: f64,
 }
 
-struct RecorderSession {
-    track_id: String,
-    last_timestamp: f64,
-    frames: Vec<RecordedFrame>,
+enum RecorderSession {
+    Video {
+        track_id: String,
+        last_timestamp: f64,
+        frames: Vec<RecordedFrame>,
+    },
+    Audio {
+        track_id: String,
+        cursor: Option<u64>,
+        samples: Vec<f32>,
+        channels: u16,
+        sample_rate: u32,
+    },
 }
 
 thread_local! {
@@ -175,16 +187,28 @@ fn mime_base(mime_type: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn is_supported_mime(mime_type: &str) -> bool {
+fn is_avi_mime(mime_type: &str) -> bool {
     matches!(
         mime_base(mime_type).as_str(),
         "video/x-msvideo" | "video/avi"
     )
 }
 
-fn selected_mime(requested: &str) -> Option<String> {
+fn is_wav_mime(mime_type: &str) -> bool {
+    matches!(mime_base(mime_type).as_str(), "audio/wav" | "audio/x-wav")
+}
+
+fn is_supported_mime(mime_type: &str) -> bool {
+    is_avi_mime(mime_type) || is_wav_mime(mime_type)
+}
+
+fn selected_mime(requested: &str, stream: &Value) -> Option<String> {
     if requested.is_empty() {
-        Some(DEFAULT_MIME.to_string())
+        if crate::media_devices_web::stream_is_audio_only(stream) {
+            Some(DEFAULT_AUDIO_MIME.to_string())
+        } else {
+            Some(DEFAULT_MIME.to_string())
+        }
     } else if is_supported_mime(requested) {
         Some(mime_base(requested))
     } else {
@@ -197,19 +221,27 @@ fn recorder_id(recorder: &Value) -> u64 {
 }
 
 fn collect_recorder_frame(session: &mut RecorderSession) {
-    let Some((width, height, rgba, timestamp)) =
-        crate::media_devices_web::latest_video_rgba(&session.track_id)
+    let RecorderSession::Video {
+        track_id,
+        last_timestamp,
+        frames,
+    } = session
     else {
         return;
     };
-    if timestamp == session.last_timestamp && !session.frames.is_empty() {
+    let Some((width, height, rgba, timestamp)) =
+        crate::media_devices_web::latest_video_rgba(track_id)
+    else {
+        return;
+    };
+    if timestamp == *last_timestamp && !frames.is_empty() {
         return;
     }
-    session.last_timestamp = timestamp;
-    if session.frames.len() >= MAX_RECORDED_FRAMES {
-        session.frames.remove(0);
+    *last_timestamp = timestamp;
+    if frames.len() >= MAX_RECORDED_FRAMES {
+        frames.remove(0);
     }
-    session.frames.push(RecordedFrame {
+    frames.push(RecordedFrame {
         width,
         height,
         rgba,
@@ -217,27 +249,98 @@ fn collect_recorder_frame(session: &mut RecorderSession) {
     });
 }
 
+fn collect_recorder_pcm(session: &mut RecorderSession) {
+    let RecorderSession::Audio {
+        track_id,
+        cursor,
+        samples,
+        channels,
+        sample_rate,
+    } = session
+    else {
+        return;
+    };
+    let Some(frame) = crate::audio_input::drain_pcm(track_id, cursor) else {
+        return;
+    };
+    if *sample_rate != 0 && (frame.channels != *channels || frame.sample_rate != *sample_rate) {
+        return;
+    }
+    if *sample_rate == 0 {
+        *channels = frame.channels;
+        *sample_rate = frame.sample_rate;
+    }
+    samples.extend_from_slice(&frame.samples);
+    let channel_count = (*channels).max(1) as usize;
+    let max_samples = MAX_RECORDED_AUDIO_FRAMES.saturating_mul(channel_count);
+    if samples.len() > max_samples {
+        let mut drop_n = samples.len() - max_samples;
+        drop_n -= drop_n % channel_count;
+        samples.drain(..drop_n);
+    }
+}
+
+fn collect_session(session: &mut RecorderSession) {
+    match session {
+        RecorderSession::Video { .. } => collect_recorder_frame(session),
+        RecorderSession::Audio { .. } => collect_recorder_pcm(session),
+    }
+}
+
 fn encoded_blob(recorder: &Value) -> Value {
     let mime_type = recorder.get_property("mimeType").to_js_string();
     let id = recorder_id(recorder);
-    let frames = RECORDER_SESSIONS.with(|sessions| {
-        sessions
-            .borrow_mut()
-            .get_mut(&id)
-            .map(|session| {
-                collect_recorder_frame(session);
-                session.frames.clone()
+    if is_wav_mime(&mime_type) {
+        let captured = RECORDER_SESSIONS.with(|sessions| {
+            sessions.borrow_mut().get_mut(&id).and_then(|session| {
+                collect_session(session);
+                match session {
+                    RecorderSession::Audio {
+                        samples,
+                        channels,
+                        sample_rate,
+                        ..
+                    } => Some((samples.clone(), *channels, *sample_rate)),
+                    RecorderSession::Video { .. } => None,
+                }
             })
-            .unwrap_or_default()
-    });
-    if frames.is_empty() {
-        return empty_blob(&mime_type);
-    }
-    match encode_avi(&frames) {
-        Ok(bytes) => blob_from_bytes(bytes, &mime_type),
-        Err(message) => {
-            dispatch_error(recorder, message);
-            empty_blob(&mime_type)
+        });
+        let Some((samples, channels, sample_rate)) = captured else {
+            return empty_blob(&mime_type);
+        };
+        if samples.is_empty() {
+            return empty_blob(&mime_type);
+        }
+        match encode_wav(sample_rate, channels, &samples) {
+            Ok(bytes) => blob_from_bytes(bytes, &mime_type),
+            Err(message) => {
+                dispatch_error(recorder, message);
+                empty_blob(&mime_type)
+            }
+        }
+    } else {
+        let frames = RECORDER_SESSIONS.with(|sessions| {
+            sessions
+                .borrow_mut()
+                .get_mut(&id)
+                .map(|session| {
+                    collect_session(session);
+                    match session {
+                        RecorderSession::Video { frames, .. } => frames.clone(),
+                        RecorderSession::Audio { .. } => Vec::new(),
+                    }
+                })
+                .unwrap_or_default()
+        });
+        if frames.is_empty() {
+            return empty_blob(&mime_type);
+        }
+        match encode_avi(&frames) {
+            Ok(bytes) => blob_from_bytes(bytes, &mime_type),
+            Err(message) => {
+                dispatch_error(recorder, message);
+                empty_blob(&mime_type)
+            }
         }
     }
 }
@@ -414,7 +517,53 @@ fn encode_avi(frames: &[RecordedFrame]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Pull new camera frames into any active recorders.
+fn f32_to_i16(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16
+}
+
+fn encode_wav(sample_rate: u32, channels: u16, samples: &[f32]) -> Result<Vec<u8>, String> {
+    if sample_rate == 0 || channels == 0 {
+        return Err("audio recording has invalid format".into());
+    }
+    let channel_count = channels as usize;
+    if !samples.len().is_multiple_of(channel_count) {
+        return Err("audio recording is not a whole number of frames".into());
+    }
+    let pcm: Vec<i16> = samples.iter().copied().map(f32_to_i16).collect();
+    let data_len = pcm.len() * 2;
+    let mut out = Vec::with_capacity(44 + data_len);
+    write_fourcc(&mut out, b"RIFF");
+    write_u32(&mut out, 36 + data_len as u32);
+    write_fourcc(&mut out, b"WAVE");
+    write_fourcc(&mut out, b"fmt ");
+    write_u32(&mut out, 16);
+    write_u16(&mut out, 1);
+    write_u16(&mut out, channels);
+    write_u32(&mut out, sample_rate);
+    write_u32(
+        &mut out,
+        sample_rate
+            .saturating_mul(u32::from(channels))
+            .saturating_mul(2),
+    );
+    write_u16(&mut out, channels.saturating_mul(2));
+    write_u16(&mut out, 16);
+    write_fourcc(&mut out, b"data");
+    write_u32(&mut out, data_len as u32);
+    for sample in pcm {
+        write_u16(&mut out, sample as u16);
+    }
+    Ok(out)
+}
+
+fn session_len(session: &RecorderSession) -> usize {
+    match session {
+        RecorderSession::Video { frames, .. } => frames.len(),
+        RecorderSession::Audio { samples, .. } => samples.len(),
+    }
+}
+
+/// Pull new camera frames or PCM into any active recorders.
 pub fn poll_recorders() -> usize {
     let mut collected = 0;
     let ids =
@@ -430,9 +579,9 @@ pub fn poll_recorders() -> usize {
             let id = recorder_id(&recorder);
             RECORDER_SESSIONS.with(|sessions| {
                 if let Some(session) = sessions.borrow_mut().get_mut(&id) {
-                    let before = session.frames.len();
-                    collect_recorder_frame(session);
-                    if session.frames.len() > before {
+                    let before = session_len(session);
+                    collect_session(session);
+                    if session_len(session) > before {
                         collected += 1;
                     }
                 }
@@ -463,7 +612,7 @@ pub fn media_recorder_class() -> Value {
             } else {
                 requested_mime.to_js_string()
             };
-            let Some(mime_type) = selected_mime(&requested) else {
+            let Some(mime_type) = selected_mime(&requested, &stream) else {
                 not_supported("MediaRecorder mimeType is not supported");
             };
             let recorder_key = NEXT_RECORDER.with(|next| {
@@ -502,29 +651,51 @@ pub fn media_recorder_class() -> Value {
                         invalid_state("MediaRecorder is already recording");
                     }
                     let stream = start_target.get_property("stream");
-                    let Some(track_id) = crate::media_devices_web::live_camera_track_id(&stream)
-                    else {
-                        not_supported(
-                            "MediaRecorder requires a live camera or display-capture video track",
-                        );
+                    let mime_type = start_target.get_property("mimeType").to_js_string();
+                    let session = if is_wav_mime(&mime_type) {
+                        let Some(track_id) =
+                            crate::media_devices_web::live_pcm_track_id(&stream)
+                        else {
+                            not_supported(
+                                "MediaRecorder requires a live audio track with PCM",
+                            );
+                        };
+                        let Some(source) = crate::audio_input::source_for_track(&track_id) else {
+                            not_supported(
+                                "MediaRecorder requires a live audio track with PCM",
+                            );
+                        };
+                        RecorderSession::Audio {
+                            track_id,
+                            cursor: None,
+                            samples: Vec::new(),
+                            channels: source.channels,
+                            sample_rate: source.sample_rate,
+                        }
+                    } else {
+                        let Some(track_id) =
+                            crate::media_devices_web::live_camera_track_id(&stream)
+                        else {
+                            not_supported(
+                                "MediaRecorder requires a live camera or display-capture video track",
+                            );
+                        };
+                        RecorderSession::Video {
+                            track_id,
+                            last_timestamp: -1.0,
+                            frames: Vec::new(),
+                        }
                     };
                     if args.first().is_some_and(|slice| slice.to_number() > 0.0) {
                         warning();
                     }
                     let id = recorder_id(&start_target);
                     RECORDER_SESSIONS.with(|sessions| {
-                        sessions.borrow_mut().insert(
-                            id,
-                            RecorderSession {
-                                track_id,
-                                last_timestamp: -1.0,
-                                frames: Vec::new(),
-                            },
-                        );
+                        sessions.borrow_mut().insert(id, session);
                     });
                     RECORDER_SESSIONS.with(|sessions| {
                         if let Some(session) = sessions.borrow_mut().get_mut(&id) {
-                            collect_recorder_frame(session);
+                            collect_session(session);
                         }
                     });
                     start_target.set_property("state", Value::string("recording"));
@@ -910,7 +1081,7 @@ pub fn reset() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::rc::Rc;
 
@@ -999,8 +1170,16 @@ mod tests {
             )]);
         let audio_recorder = w3cos_core::class::construct(&media_recorder_class(), vec![audio]);
         assert_eq!(
+            audio_recorder.get_property("mimeType").to_js_string(),
+            DEFAULT_AUDIO_MIME
+        );
+        assert_eq!(
             thrown_name(|| audio_recorder.call_method("start", Vec::new())),
             "NotSupportedError"
+        );
+        assert_eq!(
+            audio_recorder.get_property("state").to_js_string(),
+            "inactive"
         );
 
         let stream = crate::media_devices_web::stream_value(Vec::new());
@@ -1019,19 +1198,34 @@ mod tests {
             }),
             "NotSupportedError"
         );
+        for unsupported in ["audio/webm", "audio/ogg", "video/webm", "video/mp4"] {
+            let stream = crate::media_devices_web::stream_value(Vec::new());
+            assert_eq!(
+                thrown_name(|| {
+                    w3cos_core::class::construct(
+                        &media_recorder_class(),
+                        vec![
+                            stream,
+                            Value::object(HashMap::from([(
+                                "mimeType".into(),
+                                Value::string(unsupported),
+                            )])),
+                        ],
+                    )
+                }),
+                "NotSupportedError",
+                "{unsupported}"
+            );
+            assert!(
+                !media_recorder_class()
+                    .call_method("isTypeSupported", vec![Value::string(unsupported)])
+                    .to_bool(),
+                "{unsupported}"
+            );
+        }
         assert!(
             !media_recorder_class()
                 .call_method("isTypeSupported", vec![Value::string("")])
-                .to_bool()
-        );
-        assert!(
-            !media_recorder_class()
-                .call_method("isTypeSupported", vec![Value::string("video/webm")])
-                .to_bool()
-        );
-        assert!(
-            !media_recorder_class()
-                .call_method("isTypeSupported", vec![Value::string("video/mp4")])
                 .to_bool()
         );
         assert!(
@@ -1042,6 +1236,29 @@ mod tests {
         assert!(
             media_recorder_class()
                 .call_method("isTypeSupported", vec![Value::string("video/avi")])
+                .to_bool()
+        );
+        assert!(
+            media_recorder_class()
+                .call_method("isTypeSupported", vec![Value::string("audio/wav")])
+                .to_bool()
+        );
+        assert!(
+            media_recorder_class()
+                .call_method("isTypeSupported", vec![Value::string("audio/x-wav")])
+                .to_bool()
+        );
+        assert!(
+            media_recorder_class()
+                .call_method("isTypeSupported", vec![Value::string("AUDIO/WAV")])
+                .to_bool()
+        );
+        assert!(
+            media_recorder_class()
+                .call_method(
+                    "isTypeSupported",
+                    vec![Value::string("audio/wav; codecs=1")]
+                )
                 .to_bool()
         );
         crate::media_devices_web::reset();
@@ -1095,6 +1312,263 @@ mod tests {
             .call_method("stop", vec![]);
         crate::capability_gate::reset();
         crate::media_devices_web::reset();
+    }
+
+    fn wav_fields(bytes: &[u8]) -> (u16, u32, u16, u32, u16) {
+        assert!(bytes.len() >= 44, "{}", bytes.len());
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert_eq!(&bytes[12..16], b"fmt ");
+        assert_eq!(&bytes[36..40], b"data");
+        let format = u16::from_le_bytes(bytes[20..22].try_into().unwrap());
+        let channels = u16::from_le_bytes(bytes[22..24].try_into().unwrap());
+        let sample_rate = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        let byte_rate = u32::from_le_bytes(bytes[28..32].try_into().unwrap());
+        let block_align = u16::from_le_bytes(bytes[32..34].try_into().unwrap());
+        let bits = u16::from_le_bytes(bytes[34..36].try_into().unwrap());
+        let data_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+        let riff_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        assert_eq!(format, 1);
+        assert_eq!(bits, 16);
+        assert_eq!(byte_rate, sample_rate * u32::from(channels) * 2);
+        assert_eq!(block_align, channels * 2);
+        assert_eq!(riff_len, 36 + data_len);
+        assert_eq!(data_len as usize, bytes.len() - 44);
+        (channels, sample_rate, bits, data_len, block_align)
+    }
+
+    fn pcm_i16(bytes: &[u8]) -> Vec<i16> {
+        bytes[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| i16::from_le_bytes(*chunk))
+            .collect()
+    }
+
+    fn collect_blobs(recorder: &Value) -> Rc<RefCell<Vec<Value>>> {
+        let chunks = Rc::new(RefCell::new(Vec::new()));
+        let chunks_for_listener = Rc::clone(&chunks);
+        recorder.call_method(
+            "addEventListener",
+            vec![
+                Value::string("dataavailable"),
+                Value::function(move |_, args| {
+                    chunks_for_listener
+                        .borrow_mut()
+                        .push(args[0].get_property("data").clone());
+                    Value::Undefined
+                }),
+            ],
+        );
+        chunks
+    }
+
+    fn fixture_mic(key: &str) -> crate::audio_input::MicrophoneInfo {
+        crate::audio_input::MicrophoneInfo {
+            label: "Recorder Microphone".into(),
+            device_key: key.into(),
+            group_key: format!("group:{key}"),
+            sample_rate: 8_000,
+            channels: 1,
+            is_default: true,
+        }
+    }
+
+    fn live_microphone_stream(key: &str, samples: &[f32]) -> Value {
+        crate::capability_gate::grant("microphone");
+        let mic = fixture_mic(key);
+        crate::audio_input::set_microphone_override(Some(vec![mic.clone()]));
+        crate::audio_input::push_microphone_samples(&mic.device_key, samples);
+        let media = crate::media_devices_web::media_devices_value();
+        let (ok, stream) = settle(media.call_method(
+            "getUserMedia",
+            vec![Value::object(HashMap::from([(
+                "audio".into(),
+                Value::Bool(true),
+            )]))],
+        ));
+        assert!(ok, "{}", stream.get_property("message").to_js_string());
+        stream
+    }
+
+    fn destination_stream() -> Value {
+        let context = w3cos_core::class::construct(
+            &crate::audio_web::class_for("OfflineAudioContext"),
+            vec![
+                Value::Number(1.0),
+                Value::Number(4.0),
+                Value::Number(8_000.0),
+            ],
+        );
+        let source = context.call_method("createConstantSource", Vec::new());
+        source
+            .get_property("offset")
+            .set_property("value", Value::Number(0.5));
+        let dest = context.call_method("createMediaStreamDestination", Vec::new());
+        source.call_method("connect", vec![dest.clone()]);
+        source.call_method("start", Vec::new());
+        let rendered = Rc::new(RefCell::new(Value::Undefined));
+        let slot = Rc::clone(&rendered);
+        context
+            .call_method("startRendering", Vec::new())
+            .call_method(
+                "then",
+                vec![Value::function(move |_, args| {
+                    *slot.borrow_mut() = args.first().cloned().unwrap_or(Value::Undefined);
+                    Value::Undefined
+                })],
+            );
+        crate::jsdom::drain_microtasks();
+        assert!(!rendered.borrow().is_undefined());
+        dest.get_property("stream")
+    }
+
+    #[test]
+    fn audio_recorder_encodes_real_wav_from_injected_pcm() {
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::media_devices_web::reset();
+        reset();
+        let stream =
+            live_microphone_stream("media-test:recorder-wav", &[0.25, -0.5, 0.125, -0.125]);
+        let recorder = w3cos_core::class::construct(&media_recorder_class(), vec![stream.clone()]);
+        assert_eq!(
+            recorder.get_property("mimeType").to_js_string(),
+            DEFAULT_AUDIO_MIME
+        );
+        let chunks = collect_blobs(&recorder);
+        let stopped = Rc::new(Cell::new(false));
+        let stopped_for_listener = Rc::clone(&stopped);
+        recorder.call_method(
+            "addEventListener",
+            vec![
+                Value::string("stop"),
+                Value::function(move |_, _| {
+                    stopped_for_listener.set(true);
+                    Value::Undefined
+                }),
+            ],
+        );
+        recorder.call_method("start", Vec::new());
+        assert_eq!(recorder.get_property("state").to_js_string(), "recording");
+        recorder.call_method("pause", Vec::new());
+        assert_eq!(recorder.get_property("state").to_js_string(), "paused");
+        recorder.call_method("resume", Vec::new());
+        assert_eq!(recorder.get_property("state").to_js_string(), "recording");
+        crate::audio_input::push_microphone_samples("media-test:recorder-wav", &[0.5]);
+        assert!(poll_recorders() >= 1);
+        recorder.call_method("requestData", Vec::new());
+        recorder.call_method("stop", Vec::new());
+        assert_eq!(recorder.get_property("state").to_js_string(), "inactive");
+        assert!(stopped.get());
+        assert_eq!(chunks.borrow().len(), 2);
+        let blob = chunks.borrow()[1].clone();
+        assert_eq!(blob.get_property("type").to_js_string(), DEFAULT_AUDIO_MIME);
+        let bytes = crate::files::blob_bytes(&blob).expect("wav bytes");
+        let (channels, sample_rate, _, data_len, _) = wav_fields(&bytes);
+        assert_eq!(channels, 1);
+        assert_eq!(sample_rate, 8_000);
+        assert!(data_len > 0);
+        let pcm = pcm_i16(&bytes);
+        assert!(pcm.iter().any(|sample| *sample != 0), "{pcm:?}");
+        stream
+            .call_method("getAudioTracks", vec![])
+            .get_property("0")
+            .call_method("stop", vec![]);
+        crate::capability_gate::reset();
+        crate::media_devices_web::reset();
+    }
+
+    #[test]
+    fn audio_recorder_encodes_destination_node_pcm_as_x_wav() {
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::media_devices_web::reset();
+        reset();
+        let stream = destination_stream();
+        let recorder = w3cos_core::class::construct(
+            &media_recorder_class(),
+            vec![
+                stream,
+                Value::object(HashMap::from([(
+                    "mimeType".into(),
+                    Value::string("audio/x-wav"),
+                )])),
+            ],
+        );
+        assert_eq!(
+            recorder.get_property("mimeType").to_js_string(),
+            "audio/x-wav"
+        );
+        let chunks = collect_blobs(&recorder);
+        recorder.call_method("start", Vec::new());
+        recorder.call_method("stop", Vec::new());
+        assert_eq!(chunks.borrow().len(), 1);
+        let blob = chunks.borrow()[0].clone();
+        assert_eq!(blob.get_property("type").to_js_string(), "audio/x-wav");
+        let bytes = crate::files::blob_bytes(&blob).expect("wav bytes");
+        let (channels, sample_rate, _, data_len, _) = wav_fields(&bytes);
+        assert!(channels >= 1);
+        assert_eq!(sample_rate, 8_000);
+        assert!(data_len > 0);
+        assert!(pcm_i16(&bytes).iter().any(|sample| *sample != 0));
+        crate::media_devices_web::reset();
+    }
+
+    #[test]
+    fn audio_recorder_does_not_invent_pcm_for_host_audioinput() {
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::media_devices_web::reset();
+        reset();
+        crate::media_devices_web::set_devices(vec![crate::media_devices_web::MediaDevice {
+            device_id: "mic".into(),
+            kind: "audioinput".into(),
+            label: "Virtual microphone".into(),
+            group_id: "virtual".into(),
+        }]);
+        crate::capability_gate::grant("microphone");
+        let (ok, stream) = settle(crate::media_devices_web::media_devices_value().call_method(
+            "getUserMedia",
+            vec![Value::object(HashMap::from([(
+                "audio".into(),
+                Value::Bool(true),
+            )]))],
+        ));
+        assert!(ok, "{}", stream.get_property("message").to_js_string());
+        let track = stream
+            .call_method("getAudioTracks", vec![])
+            .get_property("0");
+        assert!(
+            crate::audio_input::source_for_track(&track.get_property("id").to_js_string())
+                .is_none()
+        );
+        let recorder = w3cos_core::class::construct(&media_recorder_class(), vec![stream]);
+        assert_eq!(
+            recorder.get_property("mimeType").to_js_string(),
+            DEFAULT_AUDIO_MIME
+        );
+        assert_eq!(
+            thrown_name(|| recorder.call_method("start", Vec::new())),
+            "NotSupportedError"
+        );
+        crate::capability_gate::reset();
+        crate::media_devices_web::reset();
+    }
+
+    #[test]
+    fn encode_wav_writes_pcm16_riff_from_real_samples() {
+        let bytes = encode_wav(8_000, 1, &[0.5, -0.5, 0.25, -0.25]).expect("wav");
+        let (channels, sample_rate, bits, data_len, block_align) = wav_fields(&bytes);
+        assert_eq!(
+            (channels, sample_rate, bits, data_len, block_align),
+            (1, 8_000, 16, 8, 2)
+        );
+        let pcm = pcm_i16(&bytes);
+        assert_eq!(pcm[0], f32_to_i16(0.5));
+        assert_eq!(pcm[1], f32_to_i16(-0.5));
+        assert!(pcm.iter().any(|sample| *sample != 0));
     }
 
     #[test]

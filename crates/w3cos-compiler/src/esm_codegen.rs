@@ -10032,6 +10032,55 @@ export function mediaDevicesHostShape() {
     supported.width + ":" + supported.echoCancellation + ":" + mediaHostLog;
 }
 export function getMediaHostLog() { return mediaHostLog; }
+let mediaRecorderLog = "";
+export function mediaRecorderWavShape() {
+  const types = [
+    MediaRecorder.isTypeSupported("audio/wav"),
+    MediaRecorder.isTypeSupported("audio/x-wav"),
+    MediaRecorder.isTypeSupported("AUDIO/WAV"),
+    MediaRecorder.isTypeSupported("audio/wav; codecs=1"),
+    MediaRecorder.isTypeSupported("audio/webm"),
+    MediaRecorder.isTypeSupported("audio/ogg"),
+    MediaRecorder.isTypeSupported("video/webm"),
+    MediaRecorder.isTypeSupported("video/mp4"),
+    MediaRecorder.isTypeSupported("video/x-msvideo")
+  ].join(":");
+  let unsupported = "";
+  try {
+    new MediaRecorder(new MediaStream(), { mimeType: "audio/webm" });
+  } catch (error) {
+    unsupported = error.name;
+  }
+  const ctx = new OfflineAudioContext(1, 4, 8000);
+  const source = ctx.createConstantSource();
+  source.offset.value = 0.5;
+  const dest = ctx.createMediaStreamDestination();
+  source.connect(dest);
+  source.start();
+  ctx.startRendering().then(() => {
+    const rec = new MediaRecorder(dest.stream);
+    rec.ondataavailable = (event) => {
+      const view = new DataView(event.data.arrayBuffer());
+      const riff = view.getUint8(0) === 82 && view.getUint8(1) === 73 &&
+        view.getUint8(2) === 70 && view.getUint8(3) === 70;
+      const wave = view.getUint8(8) === 87 && view.getUint8(9) === 65 &&
+        view.getUint8(10) === 86 && view.getUint8(11) === 69;
+      let nonzero = false;
+      for (let i = 44; i + 1 < view.byteLength; i += 2) {
+        if (view.getInt16(i, true) !== 0) nonzero = true;
+      }
+      mediaRecorderLog = rec.mimeType + ":" + event.data.type + ":" +
+        riff + ":" + wave + ":" + view.getUint16(20, true) + ":" +
+        view.getUint32(24, true) + ":" + view.getUint16(22, true) + ":" +
+        nonzero;
+    };
+    rec.onstop = () => { mediaRecorderLog += ":stop"; };
+    rec.start();
+    rec.stop();
+  });
+  return types + ":" + unsupported + ":" + typeof MediaRecorder.isTypeSupported;
+}
+export function getMediaRecorderLog() { return mediaRecorderLog; }
 let decodeLog = "";
 export function webAudioDecodeShape() {
   const samples = [16384, -16384, 8192, -8192];
@@ -11697,6 +11746,17 @@ fn main() {
     assert!(
         matches_js_string!(&r, s, s == "TypeError:NotAllowedError:NotFoundError"),
         "MediaDevices validates video, refuses display capture without a grant, and rejects a missing audio output: {r:?}"
+    );
+    let r = m0::m0_mediaRecorderWavShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "true:true:true:true:false:false:false:false:true:NotSupportedError:function"),
+        "MediaRecorder isTypeSupported WAV/AVI and unsupported MIME rejection: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getMediaRecorderLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "audio/wav:audio/wav:true:true:1:8000:2:true:stop"),
+        "MediaRecorder WAV from MediaStreamAudioDestinationNode PCM: {r:?}"
     );
     let r = m0::m0_webAudioDecodeShape(vec![]);
     assert!(

@@ -816,13 +816,24 @@ fn live_audio_tracks(stream: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn live_pcm_track_id(stream: &Value) -> Option<String> {
+pub(crate) fn live_pcm_track_id(stream: &Value) -> Option<String> {
     live_audio_tracks(stream).into_iter().find_map(|track| {
         let id = track.get_property("id").to_js_string();
         crate::audio_input::source_for_track(&id)
             .is_some()
             .then_some(id)
     })
+}
+
+pub(crate) fn stream_is_audio_only(stream: &Value) -> bool {
+    let tracks = tracks_from(stream);
+    let has_audio = tracks
+        .iter()
+        .any(|track| track.get_property("kind").to_js_string() == "audio");
+    let has_video = tracks
+        .iter()
+        .any(|track| track.get_property("kind").to_js_string() == "video");
+    has_audio && !has_video
 }
 
 fn stream_playback_graph(
