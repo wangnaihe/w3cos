@@ -10608,17 +10608,75 @@ fn constraint_validation_candidate(node: u32) -> bool {
         return false;
     }
     if tag == "input" {
-        let input_type = dom::get_attribute(node, "type")
+        let raw_type = dom::get_attribute(node, "type")
             .unwrap_or_else(|| "text".into())
             .to_ascii_lowercase();
+        let input_type = html_input_type_state(&raw_type);
         if matches!(
-            input_type.as_str(),
+            input_type,
             "hidden" | "button" | "reset" | "submit" | "image"
         ) {
             return false;
         }
     }
     true
+}
+
+fn html_input_type_state(raw: &str) -> &str {
+    match raw {
+        "hidden" | "text" | "search" | "tel" | "url" | "email" | "password" | "date" | "month"
+        | "week" | "time" | "datetime-local" | "number" | "range" | "color" | "checkbox"
+        | "radio" | "file" | "submit" | "image" | "reset" | "button" => raw,
+        _ => "text",
+    }
+}
+
+fn pattern_applies(type_state: &str) -> bool {
+    matches!(
+        type_state,
+        "text" | "search" | "url" | "tel" | "email" | "password"
+    )
+}
+
+fn split_on_commas(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(',')
+        .map(|part| part.trim_matches(|character: char| character.is_ascii_whitespace()))
+}
+
+fn value_fails_html_pattern(pattern: &str, value: &str) -> bool {
+    if !w3cos_core::regexp::compiles(pattern, "v") {
+        static WARNING: std::sync::Once = std::sync::Once::new();
+        WARNING.call_once(|| {
+            eprintln!(
+                "[w3cos] warning: HTML pattern attribute contains an invalid regular expression \
+                 and is ignored; ValidityState.patternMismatch remains false"
+            );
+        });
+        return false;
+    }
+    let anchored = format!("^(?:{pattern})$");
+    w3cos_core::regexp::is_match(&anchored, "v", value) == Some(false)
+}
+
+fn html_pattern_mismatch(node: u32, type_attr: &str, value: &str) -> bool {
+    if value.is_empty() || dom::tag_name(node) != "input" {
+        return false;
+    }
+    let type_state = html_input_type_state(type_attr);
+    if !pattern_applies(type_state) {
+        return false;
+    }
+    let Some(pattern) = dom::get_attribute(node, "pattern") else {
+        return false;
+    };
+    if type_state == "email" && dom::has_attribute(node, "multiple") {
+        split_on_commas(value)
+            .filter(|item| !item.is_empty())
+            .any(|item| value_fails_html_pattern(&pattern, item))
+    } else {
+        value_fails_html_pattern(&pattern, value)
+    }
 }
 
 fn validity_snapshot(node: u32) -> ValiditySnapshot {
@@ -10680,18 +10738,7 @@ fn validity_snapshot(node: u32) -> ValiditySnapshot {
         let quotient = (number - base) / step;
         (quotient - quotient.round()).abs() > 1e-9
     });
-    let pattern_mismatch = if !value.is_empty() && dom::has_attribute(node, "pattern") {
-        static WARNING: std::sync::Once = std::sync::Once::new();
-        WARNING.call_once(|| {
-            eprintln!(
-                "[w3cos] warning: HTML pattern constraint parsing is not yet available; \
-                 ValidityState.patternMismatch remains false"
-            );
-        });
-        false
-    } else {
-        false
-    };
+    let pattern_mismatch = html_pattern_mismatch(node, &input_type, &value);
     ValiditySnapshot {
         custom_error: get_expando(node, "__validation_message")
             .is_some_and(|message| !message.to_js_string().is_empty()),
@@ -10766,6 +10813,12 @@ fn validation_message(node: u32) -> String {
     }
     if state.type_mismatch {
         return "Please enter a valid value.".into();
+    }
+    if state.pattern_mismatch {
+        return match dom::get_attribute(node, "title").filter(|title| !title.is_empty()) {
+            Some(title) => format!("Please match the requested format: {title}"),
+            None => "Please match the requested format.".into(),
+        };
     }
     if state.too_short || state.too_long {
         return "Please use the requested length.".into();
@@ -36345,6 +36398,149 @@ try {
         assert!(validity.get_property("stepMismatch").to_bool());
         input.set_property("value", Value::string("9"));
         assert!(validity.get_property("rangeOverflow").to_bool());
+    }
+
+    #[test]
+    fn constraint_validation_honors_html_pattern_attribute() {
+        setup();
+        let document = document_value();
+        let form = document.call_method("createElement", vec![Value::string("form")]);
+        document
+            .get_property("body")
+            .call_method("appendChild", vec![form.clone()]);
+
+        let check = |input_type: &str, pattern: &str, good: &str, bad: &str| {
+            let input = document.call_method("createElement", vec![Value::string("input")]);
+            if !input_type.is_empty() {
+                input.set_property("type", Value::string(input_type));
+            }
+            input.set_property("pattern", Value::string(pattern));
+            input.set_property("value", Value::string(good));
+            let validity = input.get_property("validity");
+            assert!(
+                !validity.get_property("patternMismatch").to_bool(),
+                "{input_type:?} {good:?} should match {pattern:?}"
+            );
+            assert!(validity.get_property("valid").to_bool());
+            input.set_property("value", Value::string(bad));
+            assert!(
+                validity.get_property("patternMismatch").to_bool(),
+                "{input_type:?} {bad:?} should not match {pattern:?}"
+            );
+            assert!(!validity.get_property("valid").to_bool());
+            assert!(
+                !input
+                    .get_property("validationMessage")
+                    .to_js_string()
+                    .is_empty()
+            );
+        };
+
+        check("text", "[0-9]+", "123", "12a");
+        check("search", "[0-9]+", "123", "12a");
+        check("tel", "[0-9]+", "123", "12a");
+        check("password", "[0-9]+", "123", "12a");
+        check("", "[0-9]+", "123", "12a");
+        check("bogus", "[0-9]+", "123", "12a");
+        check(
+            "url",
+            r"https://[a-z]+\.test",
+            "https://ok.test",
+            "https://ok.test/x",
+        );
+        check("email", r"[a-z]+@[a-z]+\.test", "one@x.test", "one@x.com");
+
+        let input = document.call_method("createElement", vec![Value::string("input")]);
+        input.set_property("pattern", Value::string("[0-9]+"));
+        input.set_property("value", Value::string("abc123"));
+        let validity = input.get_property("validity");
+        assert!(
+            validity.get_property("patternMismatch").to_bool(),
+            "partial match must be anchored to the full string"
+        );
+
+        input.set_property("value", Value::string(""));
+        assert!(!validity.get_property("patternMismatch").to_bool());
+        assert!(validity.get_property("valid").to_bool());
+
+        let email = document.call_method("createElement", vec![Value::string("input")]);
+        email.set_property("type", Value::string("email"));
+        email.set_property("multiple", Value::Bool(true));
+        email.set_property("pattern", Value::string(r"[a-z]+@[a-z]+\.test"));
+        email.set_property("value", Value::string("one@x.test, two@y.test"));
+        let email_validity = email.get_property("validity");
+        assert!(!email_validity.get_property("patternMismatch").to_bool());
+        email.set_property("value", Value::string("one@x.test, two@y.com"));
+        assert!(email_validity.get_property("patternMismatch").to_bool());
+        email.set_property("value", Value::string("one@x.test,, two@y.test"));
+        assert!(!email_validity.get_property("patternMismatch").to_bool());
+
+        let invalid_pattern = document.call_method("createElement", vec![Value::string("input")]);
+        invalid_pattern.set_property("pattern", Value::string("("));
+        invalid_pattern.set_property("value", Value::string("abc"));
+        let invalid_validity = invalid_pattern.get_property("validity");
+        let mismatch = w3cos_core::catch_js(|| invalid_validity.get_property("patternMismatch"));
+        assert!(mismatch.is_ok(), "invalid pattern must not throw");
+        assert!(!mismatch.unwrap().to_bool());
+        assert!(invalid_validity.get_property("valid").to_bool());
+        assert!(
+            w3cos_core::catch_js(|| invalid_pattern.call_method("checkValidity", vec![])).is_ok()
+        );
+
+        let number = document.call_method("createElement", vec![Value::string("input")]);
+        number.set_property("type", Value::string("number"));
+        number.set_property("pattern", Value::string("[a-z]+"));
+        number.set_property("value", Value::string("12"));
+        assert!(
+            !number
+                .get_property("validity")
+                .get_property("patternMismatch")
+                .to_bool()
+        );
+        assert!(
+            number
+                .get_property("validity")
+                .get_property("valid")
+                .to_bool()
+        );
+
+        let control = document.call_method("createElement", vec![Value::string("input")]);
+        control.set_property("pattern", Value::string("[0-9]+"));
+        control.set_property("value", Value::string("abc"));
+        control.set_property("title", Value::string("digits only"));
+        form.call_method("appendChild", vec![control.clone()]);
+        let events = Rc::new(Cell::new(0));
+        let events_for_listener = Rc::clone(&events);
+        control.call_method(
+            "addEventListener",
+            vec![
+                Value::string("invalid"),
+                func(move |_, _| {
+                    events_for_listener.set(events_for_listener.get() + 1);
+                    Value::Undefined
+                }),
+            ],
+        );
+        assert!(!control.call_method("checkValidity", vec![]).to_bool());
+        assert_eq!(events.get(), 1);
+        assert!(!form.call_method("checkValidity", vec![]).to_bool());
+        assert_eq!(events.get(), 2);
+        assert_eq!(
+            control.get_property("validationMessage").to_js_string(),
+            "Please match the requested format: digits only"
+        );
+
+        let readonly = document.call_method("createElement", vec![Value::string("input")]);
+        readonly.set_property("pattern", Value::string("[0-9]+"));
+        readonly.set_property("value", Value::string("abc"));
+        readonly.set_property("readOnly", Value::Bool(true));
+        assert!(
+            !readonly
+                .get_property("validity")
+                .get_property("patternMismatch")
+                .to_bool()
+        );
+        assert!(!readonly.get_property("willValidate").to_bool());
     }
 
     #[test]

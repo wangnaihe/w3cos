@@ -7503,6 +7503,170 @@ fn main() {
     }
 
     #[test]
+    fn generated_bundle_runs_pattern_constraint_validation() {
+        let root = fixture_root("w3cos_esm_codegen_pattern_constraint");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/app.ts"),
+            r#"function checkType(type, pattern, good, bad) {
+  const input = document.createElement("input");
+  if (type !== null) input.type = type;
+  input.pattern = pattern;
+  input.value = good;
+  const ok = !input.validity.patternMismatch && input.validity.valid;
+  input.value = bad;
+  return ok && input.validity.patternMismatch && !input.validity.valid;
+}
+export function patternTypes() {
+  return [
+    checkType("text", "[0-9]+", "123", "12a"),
+    checkType("search", "[0-9]+", "123", "12a"),
+    checkType("tel", "[0-9]+", "123", "12a"),
+    checkType("password", "[0-9]+", "123", "12a"),
+    checkType("url", "https://[a-z]+\\.test", "https://ok.test", "https://ok.test/x"),
+    checkType("email", "[a-z]+@[a-z]+\\.test", "one@x.test", "one@x.com"),
+    checkType(null, "[0-9]+", "123", "12a"),
+    checkType("bogus", "[0-9]+", "123", "12a")
+  ].map((ok) => ok ? "1" : "0").join("");
+}
+export function patternAnchoredEmptyAndMultiple() {
+  const input = document.createElement("input");
+  input.pattern = "[0-9]+";
+  input.value = "abc123";
+  const anchored = input.validity.patternMismatch;
+  input.value = "";
+  const empty = input.validity.patternMismatch + ":" + input.validity.valid;
+  const email = document.createElement("input");
+  email.type = "email";
+  email.multiple = true;
+  email.pattern = "[a-z]+@[a-z]+\\.test";
+  email.value = "one@x.test, two@y.test";
+  const multiOk = !email.validity.patternMismatch;
+  email.value = "one@x.test, two@y.com";
+  const multiBad = email.validity.patternMismatch;
+  return anchored + ":" + empty + ":" + multiOk + ":" + multiBad;
+}
+export function patternInvalidIgnoredAndNumber() {
+  const input = document.createElement("input");
+  input.pattern = "(";
+  input.value = "abc";
+  let thrown = false;
+  try {
+    void input.validity.patternMismatch;
+    void input.checkValidity();
+  } catch (error) {
+    thrown = true;
+  }
+  const number = document.createElement("input");
+  number.type = "number";
+  number.pattern = "[a-z]+";
+  number.value = "12";
+  return thrown + ":" + input.validity.patternMismatch + ":" + input.validity.valid + ":" +
+    number.validity.patternMismatch + ":" + number.validity.valid;
+}
+export function patternCheckValidityAndForm() {
+  const form = document.createElement("form");
+  const input = document.createElement("input");
+  input.pattern = "[0-9]+";
+  input.value = "abc";
+  input.title = "digits only";
+  form.appendChild(input);
+  let events = 0;
+  input.addEventListener("invalid", () => { events += 1; });
+  const control = input.checkValidity();
+  const formValid = form.checkValidity();
+  return control + ":" + formValid + ":" + events + ":" +
+    input.validationMessage + ":" + input.validity.patternMismatch;
+}"#,
+        )
+        .unwrap();
+
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.ts"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.ts"));
+        let code = generate_with_bodies(&bundle);
+        assert!(
+            code.contains("w3cos_runtime::jsdom::document_value()"),
+            "bundle should reference the jsdom bridge: {code}"
+        );
+
+        let crate_dir = root.join("bundle_run");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let core_path = manifest_dir.join("../../crates/w3cos-core");
+        let runtime_path = manifest_dir.join("../../crates/w3cos-runtime");
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            runtime_fixture_manifest(
+                "pattern_constraint_run",
+                "2021",
+                &core_path,
+                &runtime_path,
+                "",
+            ),
+        )
+        .unwrap();
+        let main_rs = format!(
+            "#![allow(dead_code, unused_imports, unused_variables, unused_mut, non_upper_case_globals, unreachable_code, clippy::all)]\n{code}\n{}",
+            r#"
+fn main() {
+    let _ = run_entry();
+    let r = m0::m0_patternTypes(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "11111111",
+        "pattern matching on applicable input types: {r:?}"
+    );
+    let r = m0::m0_patternAnchoredEmptyAndMultiple(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "true:false:true:true:true",
+        "anchored, empty, and email multiple pattern checks: {r:?}"
+    );
+    let r = m0::m0_patternInvalidIgnoredAndNumber(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "false:false:true:false:true",
+        "invalid regex ignored and number type ignores pattern: {r:?}"
+    );
+    let r = m0::m0_patternCheckValidityAndForm(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "false:false:2:Please match the requested format: digits only:true",
+        "checkValidity, invalid events, and form aggregation: {r:?}"
+    );
+    println!("W3COS_PATTERN_CONSTRAINT_E2E_OK");
+}
+"#
+        );
+        std::fs::write(crate_dir.join("src/main.rs"), main_rs).unwrap();
+
+        let target_dir = manifest_dir.join("../../target");
+        let output = std::process::Command::new("cargo")
+            .arg("run")
+            .arg("--offline")
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .current_dir(&crate_dir)
+            .output()
+            .expect("cargo should be available");
+
+        assert!(
+            output.status.success(),
+            "generated pattern constraint bundle should build and run.\n--- code ---\n{code}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("W3COS_PATTERN_CONSTRAINT_E2E_OK"),
+            "pattern constraint assertions should pass: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
     fn generated_bundle_runs_jsdom_globals() {
         let root = fixture_root("w3cos_esm_codegen_globals_jsdom");
         std::fs::create_dir_all(root.join("src")).unwrap();

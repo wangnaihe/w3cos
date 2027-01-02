@@ -177,6 +177,19 @@ pub fn parts(value: &Value) -> Option<(String, String)> {
     ))
 }
 
+/// Returns whether `source` compiles as a JavaScript regular expression with `flags`.
+/// Invalid or unsupported patterns return `false` and do not throw.
+pub fn compiles(source: &str, flags: &str) -> bool {
+    build_regex(source, flags).is_some()
+}
+
+/// Returns whether `input` matches `source` compiled with `flags`.
+/// `None` means the pattern is invalid or unsupported and does not throw.
+pub fn is_match(source: &str, flags: &str, input: &str) -> Option<bool> {
+    let regex = build_regex(source, flags)?;
+    Some(regex.is_match(input).unwrap_or(false))
+}
+
 /// `String.prototype.match` for a runtime RegExp object.
 pub fn string_match(input: &str, pattern: &Value) -> Option<Value> {
     let (source, flags) = parts(pattern)?;
@@ -900,6 +913,15 @@ mod tests {
         // Recently used programs survive eviction.
         let last = format!("bounded-probe-{}", REGEX_CACHE_LIMIT + 15);
         assert!(regex_cache().contains_key(&(last, String::new())));
+    }
+
+    #[test]
+    fn compiles_and_is_match_ignore_invalid_patterns() {
+        assert!(compiles("[0-9]+", "v"));
+        assert_eq!(is_match("[0-9]+", "v", "123"), Some(true));
+        assert_eq!(is_match("^(?:[0-9]+)$", "v", "abc123"), Some(false));
+        assert!(!compiles("(", "v"));
+        assert_eq!(is_match("(", "v", "abc"), None);
     }
 
     #[test]

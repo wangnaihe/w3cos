@@ -997,9 +997,9 @@ APIs. Work is ordered by common npm usage, not by number of Rust modules.
   surface while preserving viewport, scroll and keyboard-inset synchronization.
 - [x] Add live `ValidityState` identities and control/form
   `checkValidity()`/`reportValidity()`/`setCustomValidity()` behavior for
-  required, email/URL, range, step, length and custom constraints, including
-  synchronous invalid events. Pattern parsing and native report UI remain
-  explicit warning boundaries.
+  required, email/URL, range, step, length, pattern and custom constraints,
+  including synchronous invalid events. Native report UI remains an explicit
+  warning boundary.
 - [x] Give the host-injectable Geolocation facade standard `Geolocation`,
   position, coordinates and error identities, JSON methods and error constants.
 - [x] Add `StyleSheet`, `StyleSheetList`, and `MediaList` identities,
