@@ -890,7 +890,10 @@ APIs. Work is ordered by common npm usage, not by number of Rust modules.
   percent; connect `attributeStyleMap`/`computedStyleMap()` to live
   DOM styles; connect constructable stylesheet results to CSSRule and
   CSSStyleRule identities and expose the current CSSOM rule hierarchy.
-  Specialized at-rule mutation remains pending.
+  Specialized at-rule mutation is live for `@media` / `@supports` / `@layer`
+  grouping rules and `@keyframes` / keyframe rules (`insertRule`/`deleteRule`,
+  `MediaList`, `appendRule`/`findRule`/`keyText`), including `cssText` and
+  `getComputedStyle` updates.
 - [x] Extend the DOM arena with real CDATA, processing-instruction and document
   type nodes, including cloning/serialization, XML document factories and a
   working `DOMImplementation` surface.

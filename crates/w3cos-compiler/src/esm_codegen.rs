@@ -10035,6 +10035,53 @@ export function cssomShape() {
     (sheet.media instanceof MediaList) + ":" + sheet.media.length + ":" +
     sheet.media.item(1) + ":" + errors.join(",");
 }
+export function cssomAtRuleMutationShape() {
+  const style = document.createElement("style");
+  style.textContent = "@media all { .m { color: rgb(1, 2, 3); } }" +
+    " @supports (display: flex) { .s { color: rgb(4, 5, 6); } }" +
+    " @layer theme { .l { color: rgb(7, 8, 9); } }" +
+    " @keyframes fade { from { opacity: 1; } to { opacity: 0; } }";
+  document.head.appendChild(style);
+  const sheet = style.sheet;
+  const media = sheet.cssRules[0];
+  const supports = sheet.cssRules[1];
+  const layer = sheet.cssRules[2];
+  const keyframes = sheet.cssRules[3];
+  const target = document.createElement("div");
+  target.className = "m";
+  document.body.appendChild(target);
+  const color1 = getComputedStyle(target).color;
+  media.insertRule(".n { color: rgb(10, 11, 12); }");
+  target.className = "n";
+  const color2 = getComputedStyle(target).color;
+  media.media.appendMedium("print");
+  media.media.deleteMedium("all");
+  const color3 = getComputedStyle(target).color;
+  media.media.mediaText = "all";
+  const color4 = getComputedStyle(target).color;
+  keyframes.appendRule("50% { opacity: 0.5; }");
+  const found = keyframes.findRule("0%");
+  keyframes.deleteRule("from");
+  const missing = keyframes.findRule("0%");
+  let syntax = "";
+  let indexErr = "";
+  try { media.insertRule("not a rule"); } catch (error) { syntax = error.name; }
+  try { media.deleteRule(9); } catch (error) { indexErr = error.name; }
+  return (media instanceof CSSMediaRule) + ":" +
+    (supports instanceof CSSSupportsRule) + ":" +
+    (layer instanceof CSSLayerBlockRule) + ":" +
+    (keyframes instanceof CSSKeyframesRule) + ":" +
+    (found instanceof CSSKeyframeRule) + ":" +
+    media.conditionText + ":" +
+    supports.conditionText + ":" +
+    layer.name + ":" +
+    keyframes.name + ":" +
+    found.keyText + ":" +
+    (missing === null) + ":" +
+    color1 + ":" + color2 + ":" + color3 + ":" + color4 + ":" +
+    syntax + ":" + indexErr + ":" +
+    keyframes.cssText.includes("50%");
+}
 export function collectionShape() {
   const host = document.createElement("section");
   document.body.appendChild(host);
@@ -11870,6 +11917,11 @@ fn main() {
     assert!(
         matches_js_string!(&r, s, s == "object:true:false:\\30 a\\ b:true:true:3:true:function:function:function:true:true:true:2:print:TypeError,TypeError,TypeError"),
         "CSS namespace and constructable stylesheet CSSOM shape: {r:?}"
+    );
+    let r = m0::m0_cssomAtRuleMutationShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "true:true:true:true:true:all:(display: flex):theme:fade:from:true:rgb(1, 2, 3):rgb(10, 11, 12):rgb(0, 0, 0):rgb(10, 11, 12):SyntaxError:IndexSizeError:true"),
+        "CSSOM specialized at-rule mutation, cssText, and getComputedStyle: {r:?}"
     );
     let r = m0::m0_collectionShape(vec![]);
     assert!(
