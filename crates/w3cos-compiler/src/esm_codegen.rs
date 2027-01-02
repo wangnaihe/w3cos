@@ -7667,6 +7667,141 @@ fn main() {
     }
 
     #[test]
+    fn generated_bundle_runs_css_typed_om_cross_unit_conversion() {
+        let root = fixture_root("w3cos_esm_codegen_css_typed_om_units");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/app.ts"),
+            r#"function unitString(value) {
+  return value.value + value.unit;
+}
+function throwName(run) {
+  try { run(); return ""; } catch (error) { return error.name; }
+}
+export function lengthAngleTime() {
+  const inch = CSS.in(1).to("px");
+  const summed = CSS.px(10).add(CSS.in(1)).to("px");
+  const turn = CSS.turn(1).to("deg");
+  const ms = CSS.s(1).to("ms");
+  return (inch instanceof CSSUnitValue) + ":" + unitString(inch) + ":" +
+    unitString(summed) + ":" + unitString(turn) + ":" + unitString(ms);
+}
+export function frequencyResolutionAndEquals() {
+  const hz = CSS.kHz(1).to("Hz");
+  const dppx = CSS.dpi(96).to("dppx");
+  const same = CSS.in(1).equals(CSS.px(96));
+  return unitString(hz) + ":" + unitString(dppx) + ":" + same;
+}
+export function mathToAndToSum() {
+  const product = new CSSMathProduct(CSS.px(10), CSS.number(2)).to("px");
+  const negated = new CSSMathNegate(CSS.in(1)).to("px");
+  const min = CSS.px(10).min(CSS.in(1)).to("px");
+  const max = CSS.px(10).max(CSS.in(1)).to("px");
+  const mixed = CSS.px(10).add(CSS.em(2)).toSum("px", "em");
+  return unitString(product) + ":" + unitString(negated) + ":" +
+    unitString(min) + ":" + unitString(max) + ":" +
+    (mixed instanceof CSSMathSum) + ":" +
+    unitString(mixed.values[0]) + ":" + unitString(mixed.values[1]);
+}
+export function conversionErrors() {
+  return [
+    throwName(() => CSS.em(2).to("px")),
+    throwName(() => CSS.px(10).to("%")),
+    throwName(() => CSS.px(10).to("deg")),
+    throwName(() => CSS.px(10).to("foo")),
+    throwName(() => CSS.px(10).add(CSS.em(2)).to("px")),
+    throwName(() => CSS.px(10).add(CSS.em(2)).toSum("px"))
+  ].join(":");
+}"#,
+        )
+        .unwrap();
+
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.ts"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.ts"));
+        let code = generate_with_bodies(&bundle);
+        assert!(
+            code.contains("w3cos_runtime::jsdom::window_value()"),
+            "bundle should reference the jsdom window CSS namespace: {code}"
+        );
+
+        let crate_dir = root.join("bundle_run");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let core_path = manifest_dir.join("../../crates/w3cos-core");
+        let runtime_path = manifest_dir.join("../../crates/w3cos-runtime");
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            runtime_fixture_manifest(
+                "css_typed_om_units_run",
+                "2021",
+                &core_path,
+                &runtime_path,
+                "",
+            ),
+        )
+        .unwrap();
+        let main_rs = format!(
+            "#![allow(dead_code, unused_imports, unused_variables, unused_mut, non_upper_case_globals, unreachable_code, clippy::all)]\n{code}\n{}",
+            r#"
+fn main() {
+    let _ = run_entry();
+    let r = m0::m0_lengthAngleTime(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "true:96px:106px:360deg:1000ms",
+        "absolute length/angle/time conversion: {r:?}"
+    );
+    let r = m0::m0_frequencyResolutionAndEquals(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "1000Hz:1dppx:true",
+        "frequency/resolution conversion and cross-unit equals: {r:?}"
+    );
+    let r = m0::m0_mathToAndToSum(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "20px:-96px:10px:96px:true:10px:2em",
+        "math value to() and mixed toSum: {r:?}"
+    );
+    let r = m0::m0_conversionErrors(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "TypeError:TypeError:TypeError:TypeError:TypeError:TypeError",
+        "incompatible and unknown units throw TypeError: {r:?}"
+    );
+    println!("W3COS_CSS_TYPED_OM_UNITS_E2E_OK");
+}
+"#
+        );
+        std::fs::write(crate_dir.join("src/main.rs"), main_rs).unwrap();
+
+        let target_dir = manifest_dir.join("../../target");
+        let output = std::process::Command::new("cargo")
+            .arg("run")
+            .arg("--offline")
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .current_dir(&crate_dir)
+            .output()
+            .expect("cargo should be available");
+
+        assert!(
+            output.status.success(),
+            "generated CSS Typed OM conversion bundle should build and run.\n--- code ---\n{code}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("W3COS_CSS_TYPED_OM_UNITS_E2E_OK"),
+            "CSS Typed OM conversion assertions should pass: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
     fn generated_bundle_runs_jsdom_globals() {
         let root = fixture_root("w3cos_esm_codegen_globals_jsdom");
         std::fs::create_dir_all(root.join("src")).unwrap();
