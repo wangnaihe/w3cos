@@ -1039,10 +1039,13 @@ APIs. Work is ordered by common npm usage, not by number of Rust modules.
   as bare ESM globals.
 - [x] Connect the CSS Font Loading API to the native registry: `FontFace`
   descriptors/status/`load()`/`loaded`, `FontFaceSet` add/delete/clear/check/
-  load/iteration/ready, ArrayBuffer and local/file sources, constructor
-  identity, and reset behavior. Dynamic Browser documents route network font
-  URLs through the shared Browser transport; ordinary AOT without an active
-  Browser document rejects them with an explicit one-time host-adapter warning.
+  load/iteration/ready, ArrayBuffer, local/file/`data:` sources, constructor
+  identity, and reset behavior. Programmatic `http:`/`https:` `url()` sources
+  fetch real font bytes through the shared Fetch/ureq client (relative URLs
+  resolve against the page Fetch document/base URL; multi-source lists fall
+  through). Transport/HTTP failures reject `NetworkError` and set `status` to
+  `"error"`. Dynamic Browser documents keep CORS/Cookie/cache/MIME on the
+  shared transport. WOFF/WOFF2 decompression remains `dynamic-js`.
 - [x] Replace the `scrollIntoView()` no-op with scroll-container discovery,
   boolean/options overloads, block/inline start/center/end/nearest alignment,
   `container: nearest`, viewport fallback, and scroll events. Smooth behavior
@@ -2499,10 +2502,12 @@ W3COS.
     while owner removal/navigation releases them and cancelled loads become
     failed event entries.
   - [x] Route programmatic HTTP(S) `FontFace` sources through the shared
-    Browser Fetch/CORS/Cookie/cache transport. Relative URLs resolve against
-    the active document, font requests omit credentials, enforce response MIME
-    and decoded-size limits, reuse ETag revalidation, then register canonical
-    sfnt bytes through the same `FontRegistry` used by CSS and native callers.
+    Fetch/ureq client. Ordinary AOT fetches `http:`/`https:` `url()` sources
+    without a Browser document. When a dynamic Browser document is active,
+    the same sources keep CORS/Cookie/cache, omit credentials, enforce response
+    MIME and decoded-size limits, and reuse ETag revalidation, then register
+    canonical sfnt bytes through the same `FontRegistry` used by CSS and native
+    callers. Relative URLs resolve against the page Fetch document/base URL.
   - [x] Add text/glyph-demand font loading. Stylesheet `@font-face`
     declarations and stable `document.fonts` identities are registered without
     downloading their sources. The shared `FontRegistry` requests only faces

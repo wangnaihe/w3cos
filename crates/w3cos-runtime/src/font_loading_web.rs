@@ -24,7 +24,6 @@ thread_local! {
     static READY_CYCLE: RefCell<Option<ReadyCycle>> = const { RefCell::new(None) };
     static CYCLE_LOADED_FACES: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
     static CYCLE_FAILED_FACES: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
-    static URL_WARNING_EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct ReadyCycle {
@@ -40,8 +39,63 @@ fn resolved(value: Value) -> Value {
     w3cos_core::promise::resolve(vec![value])
 }
 
-fn rejected(message: impl Into<String>) -> Value {
-    w3cos_core::promise::reject(vec![Value::string(&message.into())])
+#[derive(Clone, Debug)]
+struct FontFaceLoadError {
+    name: &'static str,
+    message: String,
+}
+
+impl FontFaceLoadError {
+    fn network(message: impl Into<String>) -> Self {
+        Self {
+            name: "NetworkError",
+            message: message.into(),
+        }
+    }
+
+    fn syntax(message: impl Into<String>) -> Self {
+        Self {
+            name: "SyntaxError",
+            message: message.into(),
+        }
+    }
+
+    fn security(message: impl Into<String>) -> Self {
+        Self {
+            name: "SecurityError",
+            message: message.into(),
+        }
+    }
+}
+
+fn rejected_exception(name: &str, message: &str) -> Value {
+    w3cos_core::promise::reject(vec![w3cos_core::web::dom_exception_instance(message, name)])
+}
+
+fn rejected_load_error(error: &FontFaceLoadError) -> Value {
+    rejected_exception(error.name, &error.message)
+}
+
+fn face_load_error(face: &Value) -> FontFaceLoadError {
+    let name = face.get_property("__w3cos_error_name").to_js_string();
+    let message = face.get_property("__w3cos_error_message").to_js_string();
+    match name.as_str() {
+        "SyntaxError" => FontFaceLoadError::syntax(if message.is_empty() {
+            "FontFace failed to load".to_string()
+        } else {
+            message
+        }),
+        "SecurityError" => FontFaceLoadError::security(if message.is_empty() {
+            "FontFace failed to load".to_string()
+        } else {
+            message
+        }),
+        _ => FontFaceLoadError::network(if message.is_empty() {
+            "FontFace failed to load".to_string()
+        } else {
+            message
+        }),
+    }
 }
 
 fn pending_ready_cycle() -> ReadyCycle {
@@ -207,6 +261,263 @@ fn display_from_str(value: &str) -> FontDisplay {
     }
 }
 
+enum CssFontSrc {
+    Local(String),
+    Url(String),
+}
+
+const FONT_ACCEPT: &str = "font/woff2,font/woff,font/ttf,font/otf";
+const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
+
+fn split_top_level_comma(source: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut quote = None;
+    let mut start = 0usize;
+    for (index, ch) in source.char_indices() {
+        match ch {
+            '"' | '\'' if quote == Some(ch) => quote = None,
+            '"' | '\'' if quote.is_none() => quote = Some(ch),
+            '(' if quote.is_none() => depth += 1,
+            ')' if quote.is_none() => depth -= 1,
+            ',' if quote.is_none() && depth == 0 => {
+                out.push(&source[start..index]);
+                start = index + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    out.push(&source[start..]);
+    out
+}
+
+fn parse_css_function<'a>(source: &'a str, name: &str) -> Option<(String, &'a str)> {
+    let source = source.trim_start();
+    let open = source.find('(')?;
+    if !source[..open].trim().eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let mut quote = None;
+    let mut depth = 0i32;
+    for (offset, character) in source[open..].char_indices() {
+        match character {
+            '"' | '\'' if quote == Some(character) => quote = None,
+            '"' | '\'' if quote.is_none() => quote = Some(character),
+            '(' if quote.is_none() => depth += 1,
+            ')' if quote.is_none() => {
+                depth -= 1;
+                if depth == 0 {
+                    let inner = source[open + 1..open + offset].trim();
+                    let value = inner
+                        .trim_matches(|character| character == '"' || character == '\'')
+                        .to_string();
+                    let rest = &source[open + offset + character.len_utf8()..];
+                    return Some((value, rest));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_css_font_sources(source: &str) -> Vec<CssFontSrc> {
+    split_top_level_comma(source)
+        .into_iter()
+        .filter_map(|candidate| {
+            let candidate = candidate.trim();
+            if candidate.is_empty() {
+                return None;
+            }
+            if let Some((name, _)) = parse_css_function(candidate, "local") {
+                return Some(CssFontSrc::Local(name));
+            }
+            let (href, _) = parse_css_function(candidate, "url")?;
+            if href.is_empty() {
+                return None;
+            }
+            Some(CssFontSrc::Url(href))
+        })
+        .collect()
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_bytes(value: &str) -> Vec<u8> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex_val(bytes[index + 1]), hex_val(bytes[index + 2]))
+        {
+            decoded.push((high << 4) | low);
+            index += 3;
+            continue;
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    decoded
+}
+
+fn decode_standard_base64(value: &str) -> Option<Vec<u8>> {
+    fn val(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let filtered = value
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect::<Vec<_>>();
+    if filtered.is_empty() || filtered.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(filtered.len() / 4 * 3);
+    for chunk in filtered.chunks_exact(4) {
+        let (a, b, c, d) = (chunk[0], chunk[1], chunk[2], chunk[3]);
+        let av = val(a)?;
+        let bv = val(b)?;
+        out.push((av << 2) | (bv >> 4));
+        if c != b'=' {
+            let cv = val(c)?;
+            out.push((bv << 4) | (cv >> 2));
+            if d != b'=' {
+                let dv = val(d)?;
+                out.push((cv << 6) | dv);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn decode_font_data_url(url: &str) -> Result<Vec<u8>, FontFaceLoadError> {
+    let payload = url
+        .strip_prefix("data:")
+        .ok_or_else(|| FontFaceLoadError::syntax("invalid FontFace data URL"))?;
+    let (header, data) = payload
+        .split_once(',')
+        .ok_or_else(|| FontFaceLoadError::syntax("invalid FontFace data URL"))?;
+    if header.to_ascii_lowercase().contains(";base64") {
+        decode_standard_base64(data)
+            .ok_or_else(|| FontFaceLoadError::syntax("invalid FontFace data URL encoding"))
+    } else {
+        Ok(percent_decode_bytes(data))
+    }
+}
+
+fn decode_fetched_font_bytes(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, FontFaceLoadError> {
+    if bytes.is_empty() {
+        return Err(FontFaceLoadError::syntax("FontFace source is empty"));
+    }
+    let decoded = crate::font_face::normalize_font_bytes_with_limit(bytes, max_bytes)
+        .map_err(FontFaceLoadError::syntax)?;
+    if decoded.is_empty() {
+        return Err(FontFaceLoadError::syntax("FontFace source is empty"));
+    }
+    fontdue::Font::from_bytes(decoded.as_slice(), fontdue::FontSettings::default())
+        .map_err(|error| FontFaceLoadError::syntax(error.to_string()))?;
+    Ok(decoded)
+}
+
+fn fetch_http_font_bytes(url: &str) -> Result<Vec<u8>, FontFaceLoadError> {
+    #[cfg(feature = "dynamic-js")]
+    if let Some((allow_network, max_source_bytes)) =
+        crate::dynamic_script::active_document_font_fetch_limits()
+    {
+        if !allow_network {
+            return Err(FontFaceLoadError::security(
+                "network loading is disabled by ScriptPolicy",
+            ));
+        }
+        let (bytes, content_type, final_url) =
+            crate::fetch::fetch_page_font_bytes(url, max_source_bytes)
+                .map_err(FontFaceLoadError::network)?;
+        if !crate::dynamic_script::is_supported_font_mime_type(&content_type) {
+            return Err(FontFaceLoadError::network(format!(
+                "FontFace MIME check failed for {}: received {}",
+                final_url,
+                if content_type.is_empty() || content_type == "null" {
+                    "<missing>"
+                } else {
+                    &content_type
+                }
+            )));
+        }
+        return decode_fetched_font_bytes(&bytes, max_source_bytes);
+    }
+
+    let mut options = crate::fetch::FetchOptions::default();
+    options
+        .headers
+        .insert("Accept".to_string(), FONT_ACCEPT.to_string());
+    let response = crate::fetch::fetch(url, options);
+    if !response.ok {
+        if response.status == 0 {
+            return Err(FontFaceLoadError::network(format!(
+                "FontFace fetch failed: {}",
+                response.status_text
+            )));
+        }
+        return Err(FontFaceLoadError::network(format!(
+            "FontFace fetch failed with status {} {}",
+            response.status, response.status_text
+        )));
+    }
+    let body = response
+        .array_buffer()
+        .map_err(FontFaceLoadError::network)?;
+    decode_fetched_font_bytes(&body, MAX_FONT_BYTES)
+}
+
+fn load_url_source(requested_url: &str) -> Result<FontSource, FontFaceLoadError> {
+    if requested_url.starts_with("data:") {
+        let bytes = decode_font_data_url(requested_url)?;
+        return decode_fetched_font_bytes(&bytes, MAX_FONT_BYTES).map(FontSource::Bytes);
+    }
+    let resolved =
+        crate::fetch::resolve_page_fetch_url(requested_url).map_err(FontFaceLoadError::network)?;
+    let parsed = url::Url::parse(&resolved).ok();
+    let scheme = parsed
+        .as_ref()
+        .map(|url| url.scheme().to_string())
+        .unwrap_or_default();
+    if matches!(scheme.as_str(), "http" | "https") {
+        return fetch_http_font_bytes(&resolved).map(FontSource::Bytes);
+    }
+    let path = if let Some(path) = requested_url.strip_prefix("file://") {
+        PathBuf::from(path)
+    } else if scheme == "file" {
+        parsed
+            .and_then(|url| url.to_file_path().ok())
+            .unwrap_or_else(|| PathBuf::from(requested_url))
+    } else {
+        PathBuf::from(requested_url)
+    };
+    let path_source = FontSource::Path(path.clone());
+    if crate::font_face::source_bytes(&path_source).is_some_and(|bytes| !bytes.is_empty()) {
+        return Ok(path_source);
+    }
+    Err(FontFaceLoadError::network(format!(
+        "font load error {}",
+        path.display()
+    )))
+}
+
 fn source_from_value(value: &Value) -> Result<FontSource, String> {
     if let Some(bytes) = w3cos_core::binary::bytes_of(value) {
         return Ok(FontSource::Bytes(bytes));
@@ -228,21 +539,6 @@ fn source_from_value(value: &Value) -> Result<FontSource, String> {
             .trim()
             .trim_matches('"')
             .trim_matches('\'');
-        if url.starts_with("http://") || url.starts_with("https://") {
-            URL_WARNING_EMITTED.with(|warned| {
-                if !warned.replace(true) {
-                    eprintln!(
-                        "[w3cos] warning: FontFace network URL loading requires an active \
-                         dynamic Browser document; use ArrayBuffer, local(), file://, or a \
-                         local path in ordinary AOT"
-                    );
-                }
-            });
-            return Err(
-                "NetworkError: FontFace network URL loading requires an active Browser document"
-                    .into(),
-            );
-        }
         return Ok(FontSource::Path(PathBuf::from(
             url.strip_prefix("file://").unwrap_or(url),
         )));
@@ -250,90 +546,60 @@ fn source_from_value(value: &Value) -> Result<FontSource, String> {
     Ok(FontSource::Local(source))
 }
 
-#[cfg(feature = "dynamic-js")]
-fn url_source(value: &Value) -> Option<String> {
+fn resolve_face_source(value: &Value) -> Result<FontSource, FontFaceLoadError> {
+    if let Some(bytes) = w3cos_core::binary::bytes_of(value) {
+        return Ok(FontSource::Bytes(bytes));
+    }
     let source = value.to_js_string();
-    let source = source.trim().strip_prefix("url(")?;
-    let closing = source.find(')')?;
-    Some(
-        source[..closing]
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'')
-            .to_string(),
-    )
-}
-
-#[cfg(feature = "dynamic-js")]
-fn browser_network_source(value: &Value) -> Result<Option<FontSource>, String> {
-    let Some(requested_url) = url_source(value) else {
-        return Ok(None);
-    };
-    let resolved_url = crate::fetch::resolve_page_fetch_url(&requested_url)?;
-    let parsed = url::Url::parse(&resolved_url)
-        .map_err(|error| format!("NetworkError: invalid FontFace URL: {error}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Ok(None);
+    let sources = parse_css_font_sources(&source);
+    if sources.is_empty() {
+        return source_from_value(value).map_err(FontFaceLoadError::network);
     }
-    let Some((allow_network, max_source_bytes)) =
-        crate::dynamic_script::active_document_font_fetch_limits()
-    else {
-        return Err(
-            "NetworkError: FontFace network URL loading requires an active Browser document".into(),
-        );
-    };
-    if !allow_network {
-        return Err("SecurityError: network loading is disabled by ScriptPolicy".into());
-    }
-    let (bytes, content_type, final_url) =
-        crate::fetch::fetch_page_font_bytes(&resolved_url, max_source_bytes)
-            .map_err(|error| format!("NetworkError: {error}"))?;
-    if !crate::dynamic_script::is_supported_font_mime_type(&content_type) {
-        return Err(format!(
-            "NetworkError: FontFace MIME check failed for {}: received {}",
-            final_url,
-            if content_type.is_empty() || content_type == "null" {
-                "<missing>"
-            } else {
-                &content_type
+    let sole_local = matches!(sources.as_slice(), [CssFontSrc::Local(_)]);
+    let mut last_error = None;
+    for src in sources {
+        match src {
+            CssFontSrc::Local(name) => {
+                if sole_local {
+                    return Ok(FontSource::Local(name));
+                }
+                if crate::font_face::source_bytes(&FontSource::Local(name.clone()))
+                    .is_some_and(|bytes| !bytes.is_empty())
+                {
+                    return Ok(FontSource::Local(name));
+                }
+                last_error = Some(FontFaceLoadError::network(format!(
+                    "local font {name:?} is unavailable"
+                )));
             }
-        ));
+            CssFontSrc::Url(url) => match load_url_source(&url) {
+                Ok(source) => return Ok(source),
+                Err(error) => last_error = Some(error),
+            },
+        }
     }
-    crate::font_face::normalize_font_bytes_with_limit(&bytes, max_source_bytes)
-        .map(FontSource::Bytes)
-        .map(Some)
-        .map_err(|error| format!("NetworkError: FontFace decode failed: {error}"))
+    Err(last_error.unwrap_or_else(|| FontFaceLoadError::syntax("FontFace source list is empty")))
 }
 
-fn load_face(face: &Value) -> Result<(), String> {
+fn fail_face(face: &Value, error: FontFaceLoadError) -> FontFaceLoadError {
+    face.set_property("status", Value::string("error"));
+    face.set_property("__w3cos_error_name", Value::string(error.name));
+    face.set_property("__w3cos_error_message", Value::string(&error.message));
+    FontFaceSet::global().mark_ready();
+    finish_font_loading(Vec::new(), vec![face.clone()]);
+    error
+}
+
+fn load_face(face: &Value) -> Result<(), FontFaceLoadError> {
     if face.get_property("status").to_js_string() == "loaded" {
         return Ok(());
     }
     begin_font_loading(vec![face.clone()]);
     FontFaceSet::global().mark_loading();
     face.set_property("status", Value::string("loading"));
-    let source_value = face.get_property("__w3cos_source");
-    #[cfg(feature = "dynamic-js")]
-    let source = match browser_network_source(&source_value)
-        .and_then(|network| network.map_or_else(|| source_from_value(&source_value), Ok))
-    {
+    let source = match resolve_face_source(&face.get_property("__w3cos_source")) {
         Ok(source) => source,
-        Err(error) => {
-            face.set_property("status", Value::string("error"));
-            FontFaceSet::global().mark_ready();
-            finish_font_loading(Vec::new(), vec![face.clone()]);
-            return Err(error);
-        }
-    };
-    #[cfg(not(feature = "dynamic-js"))]
-    let source = match source_from_value(&source_value) {
-        Ok(source) => source,
-        Err(error) => {
-            face.set_property("status", Value::string("error"));
-            FontFaceSet::global().mark_ready();
-            finish_font_loading(Vec::new(), vec![face.clone()]);
-            return Err(error);
-        }
+        Err(error) => return Err(fail_face(face, error)),
     };
     let native = FontFace {
         family: face.get_property("family").to_js_string(),
@@ -352,10 +618,16 @@ fn load_face(face: &Value) -> Result<(), String> {
             Ok(())
         }
         Err(error) => {
-            face.set_property("status", Value::string("error"));
-            FontFaceSet::global().mark_ready();
-            finish_font_loading(Vec::new(), vec![face.clone()]);
-            Err(error)
+            let load_error = if error.contains("decode")
+                || error.contains("WOFF")
+                || error.contains("truncated")
+                || error.contains("exceeds source limit")
+            {
+                FontFaceLoadError::syntax(error)
+            } else {
+                FontFaceLoadError::network(error)
+            };
+            Err(fail_face(face, load_error))
         }
     }
 }
@@ -363,7 +635,7 @@ fn load_face(face: &Value) -> Result<(), String> {
 fn stylesheet_face_loaded_promise(face: &Value) -> Value {
     match face.get_property("status").to_js_string().as_str() {
         "loaded" => resolved(face.clone()),
-        "error" => rejected("NetworkError: FontFace failed to load"),
+        "error" => rejected_load_error(&face_load_error(face)),
         _ => {
             let face = face.clone();
             font_face_set_value().get_property("ready").call_method(
@@ -372,7 +644,7 @@ fn stylesheet_face_loaded_promise(face: &Value) -> Value {
                     if face.get_property("status").to_js_string() == "loaded" {
                         face.clone()
                     } else {
-                        rejected("NetworkError: FontFace failed to load")
+                        rejected_load_error(&face_load_error(&face))
                     }
                 })],
             )
@@ -433,7 +705,7 @@ fn create_font_face_value(
             } else {
                 match load_face(&face_for_load) {
                     Ok(()) => resolved(face_for_load.clone()),
-                    Err(error) => rejected(error),
+                    Err(error) => rejected_load_error(&error),
                 }
             }
         }),
@@ -445,11 +717,11 @@ fn create_font_face_value(
             if stylesheet_connected {
                 stylesheet_face_loaded_promise(&face_for_loaded)
             } else if face_for_loaded.get_property("status").to_js_string() == "error" {
-                rejected("NetworkError: FontFace failed to load")
+                rejected_load_error(&face_load_error(&face_for_loaded))
             } else {
                 match load_face(&face_for_loaded) {
                     Ok(()) => resolved(face_for_loaded.clone()),
-                    Err(error) => rejected(error),
+                    Err(error) => rejected_load_error(&error),
                 }
             }
         }),
@@ -815,7 +1087,7 @@ pub fn font_face_set_value() -> Value {
                     } else {
                         match load_face(face) {
                             Ok(()) => promises.push(resolved(face.clone())),
-                            Err(error) => return rejected(error),
+                            Err(error) => return rejected_load_error(&error),
                         }
                     }
                 }
@@ -899,6 +1171,87 @@ pub fn reset() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    use crate::jsdom::{document_value, drain_microtasks, reset_bridge, window_value};
+
+    const TEST_FONT: &[u8] = include_bytes!("../assets/Inter-Regular.ttf");
+
+    fn setup_js() {
+        crate::dom::reset_document();
+        reset_bridge();
+        crate::cookie_store_web::reset();
+        reset();
+    }
+
+    fn construct_face(family: &str, source: &str) -> Value {
+        w3cos_core::class::construct(
+            &window_value().get_property("FontFace"),
+            vec![Value::string(family), Value::string(source)],
+        )
+    }
+
+    fn read_http_request(stream: &mut TcpStream) -> String {
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            bytes.push(byte[0]);
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn write_http_response(stream: &mut TcpStream, status: u16, reason: &str, body: &[u8]) {
+        write!(
+            stream,
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: font/ttf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        let _ = stream.write_all(body);
+    }
+
+    fn request_path(request: &str) -> &str {
+        request.split_whitespace().nth(1).unwrap_or(request)
+    }
+
+    fn rejected_name(promise: &Value) -> String {
+        drain_microtasks();
+        match w3cos_core::promise::status(promise) {
+            Some(w3cos_core::promise::PromiseStatus::Rejected(error)) => {
+                error.get_property("name").to_js_string()
+            }
+            Some(w3cos_core::promise::PromiseStatus::Pending) => {
+                panic!("expected a rejected FontFace promise, got pending")
+            }
+            Some(w3cos_core::promise::PromiseStatus::Fulfilled(_)) => {
+                panic!("expected a rejected FontFace promise, got fulfilled")
+            }
+            None => panic!("expected a rejected FontFace promise, got none"),
+        }
+    }
+
+    fn await_loaded(promise: &Value) -> Value {
+        drain_microtasks();
+        match w3cos_core::promise::status(promise) {
+            Some(w3cos_core::promise::PromiseStatus::Fulfilled(value)) => value,
+            Some(w3cos_core::promise::PromiseStatus::Pending) => {
+                panic!("expected a fulfilled FontFace promise, got pending")
+            }
+            Some(w3cos_core::promise::PromiseStatus::Rejected(error)) => panic!(
+                "expected a fulfilled FontFace promise, got {} {}",
+                error.get_property("name").to_js_string(),
+                error.get_property("message").to_js_string()
+            ),
+            None => panic!("expected a fulfilled FontFace promise, got none"),
+        }
+    }
 
     #[test]
     fn stylesheet_readiness_waits_for_the_font_load_it_discovers() {
@@ -925,5 +1278,188 @@ mod tests {
             Some(w3cos_core::promise::PromiseStatus::Fulfilled(_))
         ));
         reset();
+    }
+
+    #[test]
+    fn network_url_font_face_load_fetches_bytes_and_resolves_ready() {
+        setup_js();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind font fixture");
+        let address = listener.local_addr().expect("font fixture address");
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept font request");
+            let request = read_http_request(&mut socket);
+            assert!(request.starts_with("GET /Inter-Regular.ttf "), "{request}");
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("accept: font/woff2,font/woff,font/ttf,font/otf")
+            );
+            write_http_response(&mut socket, 200, "OK", TEST_FONT);
+        });
+
+        let fonts = document_value().get_property("fonts");
+        let face = construct_face(
+            "W3COS Network Absolute",
+            &format!("url(http://{address}/Inter-Regular.ttf)"),
+        );
+        fonts.call_method("add", vec![face.clone()]);
+        let loaded = face.call_method("load", vec![]);
+        let face_value = await_loaded(&loaded);
+        assert_eq!(face_value.get_property("status").to_js_string(), "loaded");
+        assert_eq!(face.get_property("status").to_js_string(), "loaded");
+        drain_microtasks();
+        assert!(matches!(
+            w3cos_core::promise::status(&face.get_property("loaded")),
+            Some(w3cos_core::promise::PromiseStatus::Fulfilled(_))
+        ));
+        drain_microtasks();
+        assert!(matches!(
+            w3cos_core::promise::status(&fonts.get_property("ready")),
+            Some(w3cos_core::promise::PromiseStatus::Fulfilled(_))
+        ));
+        assert!(
+            crate::font_face::FontRegistry::global()
+                .resolve(
+                    "W3COS Network Absolute",
+                    FontWeight::NORMAL,
+                    FontFaceStyle::Normal,
+                )
+                .is_some()
+        );
+        server.join().expect("font fixture completed");
+    }
+
+    #[test]
+    fn relative_font_face_url_resolves_against_document_base() {
+        setup_js();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind relative font fixture");
+        let address = listener
+            .local_addr()
+            .expect("relative font fixture address");
+        crate::cookie_store_web::set_active_url(&format!("http://{address}/pages/index.html"));
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept relative font request");
+            let request = read_http_request(&mut socket);
+            assert_eq!(request_path(&request), "/pages/fonts/ok.ttf", "{request}");
+            write_http_response(&mut socket, 200, "OK", TEST_FONT);
+        });
+
+        let fonts = document_value().get_property("fonts");
+        let face = construct_face(
+            "W3COS Network Relative",
+            "url(\"fonts/ok.ttf\") format(\"truetype\")",
+        );
+        fonts.call_method("add", vec![face.clone()]);
+        let loaded = face.call_method("load", vec![]);
+        await_loaded(&loaded);
+        assert_eq!(face.get_property("status").to_js_string(), "loaded");
+        server.join().expect("relative font fixture completed");
+    }
+
+    #[test]
+    fn http_404_and_unreachable_font_face_reject_network_error() {
+        setup_js();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind 404 font fixture");
+        let address = listener.local_addr().expect("404 font fixture address");
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept 404 font request");
+            let request = read_http_request(&mut socket);
+            assert!(request.starts_with("GET /missing.ttf "), "{request}");
+            write_http_response(&mut socket, 404, "Not Found", b"");
+        });
+
+        let missing = construct_face(
+            "W3COS Network Missing",
+            &format!("url(\"http://{address}/missing.ttf\")"),
+        );
+        let missing_load = missing.call_method("load", vec![]);
+        assert_eq!(rejected_name(&missing_load), "NetworkError");
+        assert_eq!(missing.get_property("status").to_js_string(), "error");
+        let loaded_again = missing.get_property("loaded");
+        assert_eq!(rejected_name(&loaded_again), "NetworkError");
+        server.join().expect("404 font fixture completed");
+
+        let closed = TcpListener::bind("127.0.0.1:0").expect("bind unreachable font fixture");
+        let unreachable = closed.local_addr().expect("unreachable font address");
+        drop(closed);
+        let face = construct_face(
+            "W3COS Network Unreachable",
+            &format!("url(http://{unreachable}/gone.ttf)"),
+        );
+        let load = face.call_method("load", vec![]);
+        let error_name = rejected_name(&load);
+        assert_eq!(error_name, "NetworkError");
+        assert_eq!(face.get_property("status").to_js_string(), "error");
+        drain_microtasks();
+        match w3cos_core::promise::status(&load) {
+            Some(w3cos_core::promise::PromiseStatus::Rejected(error)) => {
+                assert!(w3cos_core::class::instance_of(
+                    &error,
+                    &window_value().get_property("DOMException")
+                ));
+            }
+            Some(w3cos_core::promise::PromiseStatus::Pending) => {
+                panic!("expected DOMException rejection, got pending")
+            }
+            Some(w3cos_core::promise::PromiseStatus::Fulfilled(_)) => {
+                panic!("expected DOMException rejection, got fulfilled")
+            }
+            None => panic!("expected DOMException rejection, got none"),
+        }
+    }
+
+    #[test]
+    fn multi_source_font_face_skips_404_and_loads_the_next_url() {
+        setup_js();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fallback font fixture");
+        let address = listener
+            .local_addr()
+            .expect("fallback font fixture address");
+        let server = std::thread::spawn(move || {
+            let (mut missing, _) = listener.accept().expect("accept missing fallback source");
+            let request = read_http_request(&mut missing);
+            assert!(request.starts_with("GET /missing.ttf "), "{request}");
+            write_http_response(&mut missing, 404, "Not Found", b"");
+            drop(missing);
+
+            let (mut ok, _) = listener.accept().expect("accept valid fallback source");
+            let request = read_http_request(&mut ok);
+            assert!(request.starts_with("GET /ok.ttf "), "{request}");
+            write_http_response(&mut ok, 200, "OK", TEST_FONT);
+        });
+
+        let fonts = document_value().get_property("fonts");
+        let face = construct_face(
+            "W3COS Network Fallback",
+            &format!(
+                "local(\"Definitely Missing W3COS Font Face\"), \
+                 url(\"http://{address}/missing.ttf\"), \
+                 url(\"http://{address}/ok.ttf\")"
+            ),
+        );
+        fonts.call_method("add", vec![face.clone()]);
+        let loaded = fonts.call_method(
+            "load",
+            vec![Value::string("12px \"W3COS Network Fallback\"")],
+        );
+        let faces = await_loaded(&loaded);
+        assert_eq!(faces.get_property("length").to_number(), 1.0);
+        assert_eq!(face.get_property("status").to_js_string(), "loaded");
+        drain_microtasks();
+        assert!(matches!(
+            w3cos_core::promise::status(&fonts.get_property("ready")),
+            Some(w3cos_core::promise::PromiseStatus::Fulfilled(_))
+        ));
+        server.join().expect("fallback font fixture completed");
+    }
+
+    #[test]
+    fn parse_css_font_sources_keeps_url_and_local_candidates() {
+        let sources = parse_css_font_sources(
+            "local(\"Missing\"), url(\"http://example.test/a.ttf\") format(\"truetype\"), url('fonts/b.woff2')",
+        );
+        assert!(matches!(&sources[0], CssFontSrc::Local(name) if name == "Missing"));
+        assert!(matches!(&sources[1], CssFontSrc::Url(url) if url == "http://example.test/a.ttf"));
+        assert!(matches!(&sources[2], CssFontSrc::Url(url) if url == "fonts/b.woff2"));
     }
 }
