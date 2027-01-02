@@ -1836,7 +1836,7 @@ fn parse_src_list(val: &str) -> Vec<FontSource> {
     out
 }
 
-fn source_bytes(src: &FontSource) -> Option<Vec<u8>> {
+pub(crate) fn source_bytes(src: &FontSource) -> Option<Vec<u8>> {
     match src {
         FontSource::Bytes(bytes) => Some(bytes.clone()),
         FontSource::Path(path) => read_font_path(path),

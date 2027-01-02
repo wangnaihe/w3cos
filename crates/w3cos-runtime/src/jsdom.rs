@@ -36228,7 +36228,7 @@ try {
             &window.get_property("FontFace"),
             vec![
                 Value::string("W3cosUnavailableNetworkFixture"),
-                Value::string("url(\"https://example.test/font.woff2\")"),
+                Value::string("url(\"http://127.0.0.1:1/font.woff2\")"),
             ],
         );
         fonts.call_method("add", vec![face.clone()]);
