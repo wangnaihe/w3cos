@@ -21,6 +21,8 @@
 //! so this demo never requires a desktop session),
 //! Web Share (`NotAllowedError` without activation; host injection; never a
 //! fabricated success),
+//! window.alert/confirm/prompt host injection (native dialogs are skipped so
+//! this demo never waits for a click),
 //! Compute Pressure live CPU telemetry (or the host-injection path when
 //! this platform has no `/proc` / host_statistics / GetSystemTimes source),
 //! Network Information live connection type (or the static snapshot when
@@ -33,7 +35,7 @@
 //!
 //! ```sh
 //! DISPLAY=:1 cargo +stable run -p w3cos-runtime --example native_gaps \
-//!   --no-default-features --features cpu-render,web-sensors,web-serial,web-midi,web-geolocation,web-bluetooth,web-gamepad,web-media-advanced,web-device-access,host-speech-synthesis,host-web-share,host-media-session,host-permissions
+//!   --no-default-features --features cpu-render,web-sensors,web-serial,web-midi,web-geolocation,web-bluetooth,web-gamepad,web-media-advanced,web-device-access,host-speech-synthesis,host-web-share,host-media-session,host-permissions,host-window-dialogs
 //! ```
 //!
 //! The HID and USB probes do not grant `hid` or `usb`, so `requestDevice`
@@ -87,6 +89,35 @@ fn await_value(promise: Value) -> Result<Value, String> {
         return Err(error);
     }
     ok.borrow().clone().ok_or_else(|| "unresolved".into())
+}
+
+fn window_dialogs_probe() -> (String, bool) {
+    w3cos_runtime::window_dialogs_host::reset();
+    let window = jsdom::window_value();
+    w3cos_runtime::window_dialogs_host::install_unavailable();
+    let missing = window.call_method("confirm", vec![Value::string("fallback?")]);
+    w3cos_runtime::window_dialogs_host::install_confirm(true);
+    let accepted = window.call_method("confirm", vec![Value::string("ok?")]);
+    w3cos_runtime::window_dialogs_host::install_prompt(Some("typed"));
+    let entered = window.call_method("prompt", vec![Value::string("name"), Value::string("Ada")]);
+    w3cos_runtime::window_dialogs_host::install_prompt(None);
+    let cancelled = window.call_method("prompt", vec![Value::string("name")]);
+    w3cos_runtime::window_dialogs_host::reset();
+    let backend = w3cos_runtime::window_dialogs_host::backend_name();
+    let ok = missing == Value::Bool(false)
+        && accepted == Value::Bool(true)
+        && entered == Value::string("typed")
+        && cancelled == Value::Null;
+    (
+        format!(
+            "{backend} {}/{}/{}/{}",
+            missing.to_js_string(),
+            accepted.to_js_string(),
+            entered.to_js_string(),
+            cancelled.to_js_string()
+        ),
+        ok,
+    )
 }
 
 fn web_share_probe() -> (String, bool) {
@@ -1041,6 +1072,8 @@ fn main() {
     row("Badging", &badging.0, badging.1);
     let (share_text, share_ok) = web_share_probe();
     row("webShare", &share_text, share_ok);
+    let (dialogs_text, dialogs_ok) = window_dialogs_probe();
+    row("windowDialogs", &dialogs_text, dialogs_ok);
     let (media_session_text, media_session_ok) = media_session_probe();
     row("mediaSession", &media_session_text, media_session_ok);
     row("hid", &hid.0, hid.1);

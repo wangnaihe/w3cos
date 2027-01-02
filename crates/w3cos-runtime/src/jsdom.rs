@@ -1106,6 +1106,22 @@ fn warn_host_api(name: &'static str, fallback: &'static str) {
     });
 }
 
+fn dialog_message(args: &[Value]) -> String {
+    if args.is_empty() {
+        String::new()
+    } else {
+        arg(args, 0).to_js_string()
+    }
+}
+
+fn prompt_default(args: &[Value]) -> String {
+    if args.len() < 2 {
+        String::new()
+    } else {
+        arg(args, 1).to_js_string()
+    }
+}
+
 fn known_expando(key: &str) -> Option<u8> {
     Some(match key {
         "ownerDocument" => 1,
@@ -24073,25 +24089,45 @@ fn build_window_value() -> Value {
     insert_window_prop(
         &mut props,
         "alert",
-        func(|_, _| {
-            warn_host_api("window.alert()", "undefined");
-            Value::Undefined
+        func(|_, args| {
+            let message = dialog_message(&args);
+            match crate::window_dialogs_host::alert(&message) {
+                Ok(()) => Value::Undefined,
+                Err(crate::window_dialogs_host::DialogError::Unsupported(_)) => {
+                    warn_host_api("window.alert()", "undefined");
+                    Value::Undefined
+                }
+            }
         }),
     );
     insert_window_prop(
         &mut props,
         "confirm",
-        func(|_, _| {
-            warn_host_api("window.confirm()", "false");
-            Value::Bool(false)
+        func(|_, args| {
+            let message = dialog_message(&args);
+            match crate::window_dialogs_host::confirm(&message) {
+                Ok(accepted) => Value::Bool(accepted),
+                Err(crate::window_dialogs_host::DialogError::Unsupported(_)) => {
+                    warn_host_api("window.confirm()", "false");
+                    Value::Bool(false)
+                }
+            }
         }),
     );
     insert_window_prop(
         &mut props,
         "prompt",
-        func(|_, _| {
-            warn_host_api("window.prompt()", "null");
-            Value::Null
+        func(|_, args| {
+            let message = dialog_message(&args);
+            let default = prompt_default(&args);
+            match crate::window_dialogs_host::prompt(&message, &default) {
+                Ok(Some(text)) => Value::string(&text),
+                Ok(None) => Value::Null,
+                Err(crate::window_dialogs_host::DialogError::Unsupported(_)) => {
+                    warn_host_api("window.prompt()", "null");
+                    Value::Null
+                }
+            }
         }),
     );
     insert_window_prop(
@@ -25185,6 +25221,7 @@ pub fn reset_bridge() {
     crate::trusted_types_web::reset();
     crate::media_session_host::reset();
     crate::web_share::reset();
+    crate::window_dialogs_host::reset();
     crate::user_activation_web::reset();
     crate::launch_handler_web::reset_realm();
     crate::navigation_web::reset_realm();
