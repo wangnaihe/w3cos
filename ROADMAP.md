@@ -508,12 +508,15 @@ precede ecosystem breadth or migration tooling.
   Cookie
   selection now matches request host/domain, path and secure scheme; network
   `HttpOnly` cookies remain request-visible but hidden from script, and
-  `Max-Age`/RFC `Expires` support expiry/deletion. Domain attributes are checked
+  `Max-Age`/RFC `Expires` plus `cookieStore.set({ expires })` implement real
+  expiry/deletion (lazy purge on read; `Max-Age` beats `Expires`; past timestamps
+  delete). Domain attributes are checked
   against the Mozilla Public Suffix List, and module subresource requests enforce
   schemeful-site Strict/Lax/None delivery. Storage quotas, the encrypted
   profile-partitioning contract, and an Apple Keychain protector are implemented;
   the remaining platform credential-store protectors, full Cookie Store option
-  fidelity and service-worker delivery remain pending with a warning.
+  fidelity, CHIPS partitioning, and service-worker delivery remain pending with a
+  warning.
 - [x] Expose the Sanitizer API (`Sanitizer`, `Element.setHTML()`,
   `Document.parseHTML()`) over an inert parser that removes active elements,
   inline event handlers, and `javascript:` URLs. Explicit `setHTMLUnsafe()` /

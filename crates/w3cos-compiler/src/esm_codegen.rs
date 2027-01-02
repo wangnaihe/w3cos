@@ -8324,6 +8324,52 @@ export function cookieStoreShape() {
 export function getCookieStoreLog() {
   return cookieStoreLog + ":" + cookieChangeCount + ":" + document.cookie;
 }
+let cookieExpiryLog = "";
+export function cookieExpiryShape() {
+  const past = Date.now() - 60 * 1000;
+  const future = Date.now() + 60 * 60 * 1000;
+  document.cookie = "gone=1; Max-Age=0";
+  document.cookie = "keep=1; Max-Age=60";
+  document.cookie = "expired=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT";
+  document.cookie = "alive=1; Expires=Wed, 09 Jun 2038 10:18:14 GMT";
+  document.cookie = "override=live; Max-Age=60; Expires=Thu, 01 Jan 1970 00:00:00 GMT";
+  const visible = document.cookie;
+  const sync = (visible.indexOf("keep=1") >= 0) + ":" +
+    (visible.indexOf("gone=") < 0) + ":" +
+    (visible.indexOf("expired=") < 0) + ":" +
+    (visible.indexOf("alive=1") >= 0) + ":" +
+    (visible.indexOf("override=live") >= 0);
+  cookieStore.set({ name: "future-cookie", value: "yes", expires: future })
+    .then(() => cookieStore.get("future-cookie"))
+    .then((cookie) => {
+      cookieExpiryLog = cookie.name + ":" + (cookie.expires > Date.now());
+      return cookieStore.getAll();
+    }).then((cookies) => {
+      let found = false;
+      for (let i = 0; i < cookies.length; i++) {
+        if (cookies[i].name === "future-cookie" && cookies[i].expires > Date.now()) {
+          found = true;
+        }
+      }
+      cookieExpiryLog += ":" + found;
+      return cookieStore.set({ name: "future-cookie", value: "no", expires: past });
+    }).then(() => cookieStore.get("future-cookie"))
+    .then((cookie) => {
+      cookieExpiryLog += ":" + (cookie === null);
+      return cookieStore.set({ name: "session-cookie", value: "live", expires: null });
+    }).then(() => cookieStore.get("session-cookie"))
+    .then((cookie) => {
+      cookieExpiryLog += ":" + cookie.value + ":" + (cookie.expires === null);
+      document.cookie = "keep=1; Max-Age=0";
+      document.cookie = "alive=1; Max-Age=0";
+      document.cookie = "override=live; Max-Age=0";
+      document.cookie = "session-cookie=live; Max-Age=0";
+    });
+  return sync;
+}
+export function getCookieExpiryLog() {
+  return cookieExpiryLog + ":" + document.cookie;
+}
 export function sanitizerShape() {
   const sanitizer = new Sanitizer();
   const cleaned = sanitizer.sanitizeFor("div",
@@ -11050,6 +11096,17 @@ fn main() {
     assert!(
         matches_js_string!(&r, s, s == "bundle-cookie:aligned:1:2:"),
         "cookieStore CRUD, document.cookie synchronization and change events: {r:?}"
+    );
+    let r = m0::m0_cookieExpiryShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "true:true:true:true:true"),
+        "document.cookie Max-Age/Expires visibility: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getCookieExpiryLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "future-cookie:true:true:true:live:true:"),
+        "cookieStore.set expires future/past/null and document.cookie cleanup: {r:?}"
     );
     let r = m0::m0_sanitizerShape(vec![]);
     assert!(

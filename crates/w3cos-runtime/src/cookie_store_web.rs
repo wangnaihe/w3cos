@@ -20,6 +20,46 @@ thread_local! {
     static PERSISTENCE_WARNING_EMITTED: Cell<bool> = const { Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static NOW_OVERRIDE: Cell<Option<SystemTime>> = const { Cell::new(None) };
+}
+
+fn cookie_now() -> SystemTime {
+    #[cfg(test)]
+    if let Some(now) = NOW_OVERRIDE.with(Cell::get) {
+        return now;
+    }
+    SystemTime::now()
+}
+
+#[cfg(test)]
+fn set_now_for_tests(now: Option<SystemTime>) {
+    NOW_OVERRIDE.with(|slot| slot.set(now));
+}
+
+fn unix_ms_from_system_time(time: SystemTime) -> f64 {
+    match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(duration) => duration.as_millis() as f64,
+        Err(error) => -(error.duration().as_millis() as f64),
+    }
+}
+
+fn system_time_from_unix_ms(ms: f64) -> Option<SystemTime> {
+    if !ms.is_finite() {
+        return None;
+    }
+    system_time_from_unix_ms_i128(ms.round() as i128)
+}
+
+fn system_time_from_unix_ms_i128(millis: i128) -> Option<SystemTime> {
+    if millis >= 0 {
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(u64::try_from(millis).ok()?))
+    } else {
+        SystemTime::UNIX_EPOCH.checked_sub(Duration::from_millis(u64::try_from(-millis).ok()?))
+    }
+}
+
 const PERSISTENT_COOKIE_SCHEMA_VERSION: u32 = 1;
 const MAX_COOKIE_NAME_VALUE_BYTES: usize = 4_096;
 const MAX_COOKIES_PER_SITE: usize = 180;
@@ -372,7 +412,7 @@ fn load_persistent_cookies(config: &PersistenceConfig) -> std::io::Result<Vec<Co
             "unsupported persistent cookie schema version",
         ));
     }
-    let now = SystemTime::now();
+    let now = cookie_now();
     let mut cookies = file
         .cookies
         .into_iter()
@@ -409,7 +449,7 @@ fn flush_persistent_cookies() -> std::io::Result<()> {
     let Some(config) = PERSISTENCE_CONFIG.with(|slot| slot.borrow().clone()) else {
         return Ok(());
     };
-    let now = SystemTime::now();
+    let now = cookie_now();
     let cookies = COOKIES.with(|cookies| {
         cookies
             .borrow()
@@ -640,7 +680,7 @@ fn visible_cookies_for_request(
     let Some(request) = parse_request_url(url) else {
         return Vec::new();
     };
-    let now = SystemTime::now();
+    let now = cookie_now();
     let (matches, removed_expired) = COOKIES.with(|cookies| {
         let mut cookies = cookies.borrow_mut();
         let previous_len = cookies.len();
@@ -759,7 +799,7 @@ pub(crate) fn urls_are_corp_same_site(initiator_url: &str, response_url: &str) -
 }
 
 pub(crate) fn snapshot() -> CookieSnapshot {
-    let now = SystemTime::now();
+    let now = cookie_now();
     let (snapshot, removed_expired) = COOKIES.with(|cookies| {
         let mut cookies = cookies.borrow_mut();
         let previous_len = cookies.len();
@@ -805,7 +845,7 @@ impl CookieSnapshot {
         let Some(request) = parse_request_url(url) else {
             return String::new();
         };
-        matching_cookies(&self.cookies, &request, true, SystemTime::now(), context)
+        matching_cookies(&self.cookies, &request, true, cookie_now(), context)
             .into_iter()
             .map(|cookie| format!("{}={}", cookie.name, cookie.value))
             .collect::<Vec<_>>()
@@ -848,12 +888,9 @@ pub fn cookie_header_for_origin(origin: &str) -> String {
 }
 
 fn cookie_value(cookie: &CookieEntry) -> Value {
-    let expires = cookie
-        .expires_at
-        .and_then(|expires_at| expires_at.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map_or(Value::Null, |duration| {
-            Value::Number(duration.as_secs_f64() * 1_000.0)
-        });
+    let expires = cookie.expires_at.map_or(Value::Null, |expires_at| {
+        Value::Number(unix_ms_from_system_time(expires_at))
+    });
     let same_site = match cookie.same_site {
         CookieSameSite::Strict => "strict",
         CookieSameSite::Lax => "lax",
@@ -977,7 +1014,7 @@ fn parse_cookie_assignment(url: &str, assignment: &str, from_http: bool) -> Opti
             "path" if attribute_value.starts_with('/') => path = attribute_value.to_string(),
             "secure" => secure = true,
             "httponly" if from_http => http_only = true,
-            "max-age" => max_age = attribute_value.parse::<i64>().ok(),
+            "max-age" => max_age = parse_max_age(attribute_value),
             "expires" => expires = parse_cookie_date(attribute_value),
             "samesite" => {
                 same_site = match attribute_value.to_ascii_lowercase().as_str() {
@@ -996,10 +1033,9 @@ fn parse_cookie_assignment(url: &str, assignment: &str, from_http: bool) -> Opti
     if same_site == CookieSameSite::None && !secure {
         return None;
     }
+    let now = cookie_now();
     let expires_at = match max_age {
-        Some(seconds) if seconds > 0 => {
-            SystemTime::now().checked_add(Duration::from_secs(seconds as u64))
-        }
+        Some(seconds) if seconds > 0 => now.checked_add(Duration::from_secs(seconds as u64)),
         Some(_) => None,
         None => expires,
     };
@@ -1016,7 +1052,7 @@ fn parse_cookie_assignment(url: &str, assignment: &str, from_http: bool) -> Opti
     };
     Some(
         if max_age.is_some_and(|seconds| seconds <= 0)
-            || expires_at.is_some_and(|expires_at| expires_at <= SystemTime::now())
+            || expires_at.is_some_and(|expires_at| expires_at <= now)
         {
             CookieMutation::Remove(cookie)
         } else {
@@ -1025,7 +1061,25 @@ fn parse_cookie_assignment(url: &str, assignment: &str, from_http: bool) -> Opti
     )
 }
 
+fn parse_max_age(value: &str) -> Option<i64> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
 fn parse_cookie_date(value: &str) -> Option<SystemTime> {
+    parse_http_cookie_date(value)
+        .or_else(|| parse_iso_cookie_date(value))
+        .or_else(|| parse_unix_ms_cookie_date(value))
+}
+
+fn parse_http_cookie_date(value: &str) -> Option<SystemTime> {
     let tokens = value
         .split(|character: char| !character.is_ascii_alphanumeric() && character != ':')
         .filter(|token| !token.is_empty());
@@ -1109,6 +1163,100 @@ fn parse_cookie_date(value: &str) -> Option<SystemTime> {
     }
 }
 
+fn parse_iso_cookie_date(value: &str) -> Option<SystemTime> {
+    let value = value.trim();
+    let value = value
+        .strip_suffix(" GMT")
+        .or_else(|| value.strip_suffix(" UTC"))
+        .or_else(|| value.strip_suffix(" gmt"))
+        .or_else(|| value.strip_suffix(" utc"))
+        .unwrap_or(value);
+    let (date, rest) = value.split_once('T').or_else(|| value.split_once(' '))?;
+    let mut date_parts = date.split('-');
+    let year = date_parts.next()?.parse::<i64>().ok()?;
+    let month = date_parts.next()?.parse::<u32>().ok()?;
+    let day = date_parts.next()?.parse::<u32>().ok()?;
+    if date_parts.next().is_some() {
+        return None;
+    }
+    let rest = rest
+        .strip_suffix('Z')
+        .or_else(|| rest.strip_suffix('z'))
+        .unwrap_or(rest);
+    let (time, offset_seconds) = split_iso_time_offset(rest)?;
+    let mut time_parts = time.split(':');
+    let hour = time_parts.next()?.parse::<u32>().ok()?;
+    let minute = time_parts.next()?.parse::<u32>().ok()?;
+    let second_part = time_parts.next().unwrap_or("0");
+    if time_parts.next().is_some() {
+        return None;
+    }
+    let (second, millis) = if let Some((seconds, fraction)) = second_part.split_once('.') {
+        let millis = match fraction.len() {
+            0 => 0,
+            1 => fraction.parse::<u32>().ok()? * 100,
+            2 => fraction.parse::<u32>().ok()? * 10,
+            _ => fraction.get(..3)?.parse::<u32>().ok()?,
+        };
+        (seconds.parse::<u32>().ok()?, millis)
+    } else {
+        (second_part.parse::<u32>().ok()?, 0)
+    };
+    if year < 1601
+        || hour > 23
+        || minute > 59
+        || second > 59
+        || millis > 999
+        || !valid_cookie_date(year, month, day)
+    {
+        return None;
+    }
+    let seconds = i128::from(days_from_civil(year, month, day))
+        .checked_mul(86_400)?
+        .checked_add(i128::from(hour) * 3_600)?
+        .checked_add(i128::from(minute) * 60)?
+        .checked_add(i128::from(second))?
+        .checked_sub(i128::from(offset_seconds))?;
+    let millis = seconds
+        .checked_mul(1_000)?
+        .checked_add(i128::from(millis))?;
+    system_time_from_unix_ms_i128(millis)
+}
+
+fn split_iso_time_offset(value: &str) -> Option<(&str, i64)> {
+    if value.is_empty() {
+        return Some(("00:00:00", 0));
+    }
+    let bytes = value.as_bytes();
+    let Some(index) = (1..bytes.len())
+        .rev()
+        .find(|&index| matches!(bytes[index], b'+' | b'-'))
+    else {
+        return Some((value, 0));
+    };
+    let sign = if bytes[index] == b'+' { 1 } else { -1 };
+    let offset = &value[index + 1..];
+    let mut parts = offset.split(':');
+    let hours = parts.next()?.parse::<i64>().ok()?;
+    let minutes = parts.next().map_or(Some(0), |part| part.parse().ok())?;
+    if parts.next().is_some() || hours > 23 || minutes > 59 {
+        return None;
+    }
+    Some((&value[..index], sign * (hours * 3_600 + minutes * 60)))
+}
+
+fn parse_unix_ms_cookie_date(value: &str) -> Option<SystemTime> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    system_time_from_unix_ms_i128(value.parse().ok()?)
+}
+
 fn valid_cookie_date(year: i64, month: u32, day: u32) -> bool {
     let leap = year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0);
     let days = match month {
@@ -1141,6 +1289,66 @@ pub fn set_cookie_assignment_for_url(url: &str, assignment: &str, from_http: boo
 
 fn set_cookie(name: &str, value: &str) {
     set_document_cookie(&format!("{name}={value}; Path=/"));
+}
+
+fn coerce_dom_high_res_time_stamp(value: &Value) -> Option<f64> {
+    let ms = if value.is_number() {
+        value.to_number()
+    } else if value.is_object() {
+        let slot = value.get_property("__w3cos_date_milliseconds");
+        if slot.is_number() {
+            slot.to_number()
+        } else if value.get_property("getTime").is_callable() {
+            value.call_method("getTime", vec![]).to_number()
+        } else {
+            value.to_number()
+        }
+    } else {
+        value.to_number()
+    };
+    ms.is_finite().then_some(ms)
+}
+
+fn cookie_store_expires(value: &Value) -> Option<SystemTime> {
+    if value.is_undefined() || value.is_null() {
+        return None;
+    }
+    coerce_dom_high_res_time_stamp(value).and_then(system_time_from_unix_ms)
+}
+
+fn cookie_entry_for_document(name: &str, value: &str) -> Option<CookieEntry> {
+    let request = parse_request_url(&current_url())?;
+    if name.is_empty() || name.len().saturating_add(value.len()) > MAX_COOKIE_NAME_VALUE_BYTES {
+        return None;
+    }
+    Some(CookieEntry {
+        name: name.to_string(),
+        value: value.to_string(),
+        domain: request.host,
+        host_only: true,
+        path: "/".to_string(),
+        secure: false,
+        http_only: false,
+        expires_at: None,
+        same_site: CookieSameSite::Lax,
+    })
+}
+
+fn set_cookie_init(name: &str, value: &str, expires_value: &Value) {
+    let expires_at = cookie_store_expires(expires_value);
+    if expires_at.is_some_and(|expires_at| expires_at <= cookie_now()) {
+        delete_cookie(name);
+        return;
+    }
+    if expires_at.is_none() {
+        set_cookie(name, value);
+        return;
+    }
+    let Some(mut cookie) = cookie_entry_for_document(name, value) else {
+        return;
+    };
+    cookie.expires_at = expires_at;
+    store_cookie(cookie);
 }
 
 fn store_cookie(cookie: CookieEntry) {
@@ -1228,10 +1436,11 @@ pub fn cookie_store_value() -> Value {
         WARNING_EMITTED.with(|warned| {
             if !warned.replace(true) {
                 eprintln!(
-                    "[w3cos] warning: cookieStore uses the shared URL-matched cookie backend; \
-                     persistence requires an embedder data directory; encrypted multi-profile \
-                     persistence additionally requires a platform CookiePersistenceProtector, and \
-                     service-worker delivery remains pending"
+                    "[w3cos] warning: cookieStore uses the shared URL-matched cookie backend with \
+                     real expires/Max-Age expiry; persistence requires an embedder data directory; \
+                     encrypted multi-profile persistence additionally requires a platform \
+                     CookiePersistenceProtector; CHIPS partitioning and service-worker delivery \
+                     remain pending"
                 );
             }
         });
@@ -1287,7 +1496,11 @@ pub fn cookie_store_value() -> Value {
                     )
                 };
                 if !name.is_empty() && name != "undefined" {
-                    set_cookie(&name, &value);
+                    if first.is_string() {
+                        set_cookie(&name, &value);
+                    } else {
+                        set_cookie_init(&name, &value, &first.get_property("expires"));
+                    }
                 }
                 w3cos_core::promise::resolve(vec![Value::Undefined])
             }),
@@ -1370,6 +1583,8 @@ pub fn reset() {
     COOKIES.with(|cookies| cookies.borrow_mut().clear());
     PERSISTENCE_CONFIG.with(|config| *config.borrow_mut() = None);
     PERSISTENCE_WARNING_EMITTED.with(|warned| warned.set(false));
+    #[cfg(test)]
+    NOW_OVERRIDE.with(|slot| slot.set(None));
     reset_document_context();
 }
 
@@ -1625,10 +1840,21 @@ mod tests {
         let imf = parse_cookie_date("Wed, 09 Jun 2038 10:18:14 GMT").expect("IMF-fixdate");
         let rfc850 = parse_cookie_date("Wednesday, 09-Jun-38 10:18:14 GMT").expect("RFC 850 date");
         let asctime = parse_cookie_date("Wed Jun  9 10:18:14 2038").expect("asctime date");
+        let iso = parse_cookie_date("2038-06-09T10:18:14.000Z").expect("ISO-8601 date");
         assert_eq!(imf, rfc850);
         assert_eq!(imf, asctime);
+        assert_eq!(imf, iso);
+        assert_eq!(
+            parse_cookie_date("0").expect("unix milliseconds"),
+            SystemTime::UNIX_EPOCH
+        );
         assert!(parse_cookie_date("Wed, 31 Feb 2038 10:18:14 GMT").is_none());
         assert!(parse_cookie_date("Wed, 09 Jun 1500 10:18:14 GMT").is_none());
+        assert!(parse_max_age("60").is_some_and(|seconds| seconds == 60));
+        assert!(parse_max_age("-1").is_some_and(|seconds| seconds == -1));
+        assert!(parse_max_age("1.5").is_none());
+        assert!(parse_max_age("60abc").is_none());
+        assert!(parse_max_age("+60").is_none());
     }
 
     #[test]
@@ -1998,6 +2224,213 @@ mod tests {
 
         assert!(set_persistence_dir(directory.path().to_path_buf()).is_err());
         assert_eq!(cookie_header_for_url(url), "live=yes");
+        reset();
+    }
+
+    fn await_cookie_get(store: &Value, name: &str) -> Value {
+        let found = Rc::new(RefCell::new(Value::Undefined));
+        let found_for_then = Rc::clone(&found);
+        store
+            .call_method("get", vec![Value::string(name)])
+            .call_method(
+                "then",
+                vec![Value::function(move |_, args| {
+                    *found_for_then.borrow_mut() = args[0].clone();
+                    Value::Undefined
+                })],
+            );
+        w3cos_core::promise::drain_microtasks();
+        found.borrow().clone()
+    }
+
+    fn await_cookie_get_all(store: &Value) -> Value {
+        let found = Rc::new(RefCell::new(Value::Undefined));
+        let found_for_then = Rc::clone(&found);
+        store.call_method("getAll", vec![]).call_method(
+            "then",
+            vec![Value::function(move |_, args| {
+                *found_for_then.borrow_mut() = args[0].clone();
+                Value::Undefined
+            })],
+        );
+        w3cos_core::promise::drain_microtasks();
+        found.borrow().clone()
+    }
+
+    fn cookie_init(name: &str, value: &str, expires: Value) -> Value {
+        Value::object(HashMap::from([
+            ("name".into(), Value::string(name)),
+            ("value".into(), Value::string(value)),
+            ("expires".into(), expires),
+        ]))
+    }
+
+    #[test]
+    fn document_cookie_expires_and_max_age_follow_rfc6265() {
+        reset();
+        set_active_url("https://maps.example.test/app/index.html");
+
+        set_document_cookie("future=keep; Path=/; Expires=Wed, 09 Jun 2038 10:18:14 GMT");
+        assert_eq!(document_cookie(), "future=keep");
+        set_document_cookie("future=gone; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(document_cookie(), "");
+
+        set_document_cookie("session=live; Path=/");
+        set_document_cookie("session=gone; Path=/; Max-Age=0");
+        assert_eq!(document_cookie(), "");
+
+        set_document_cookie("session=live; Path=/");
+        set_document_cookie("session=gone; Path=/; Max-Age=-5");
+        assert_eq!(document_cookie(), "");
+
+        set_document_cookie("keep=1; Path=/; Max-Age=60");
+        assert_eq!(document_cookie(), "keep=1");
+
+        set_document_cookie(
+            "override=live; Path=/; Max-Age=60; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        );
+        assert!(document_cookie().contains("override=live"));
+        set_document_cookie(
+            "override=gone; Path=/; Max-Age=0; Expires=Wed, 09 Jun 2038 10:18:14 GMT",
+        );
+        assert!(!document_cookie().contains("override="));
+
+        set_document_cookie(
+            "invalid=live; Path=/; Max-Age=1.5; Expires=Wed, 09 Jun 2038 10:18:14 GMT",
+        );
+        assert!(document_cookie().contains("invalid=live"));
+        set_document_cookie(
+            "invalid=gone; Path=/; Max-Age=not-an-integer; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        );
+        assert!(!document_cookie().contains("invalid="));
+        reset();
+    }
+
+    #[test]
+    fn cookie_store_set_preserves_expires_and_deletes_expired_entries() {
+        crate::jsdom::reset_bridge();
+        reset();
+        set_active_url("https://maps.example.test/app/index.html");
+        let store = cookie_store_value();
+        let changes = Rc::new(RefCell::new(Vec::<Value>::new()));
+        let changes_for_listener = Rc::clone(&changes);
+        store.call_method(
+            "addEventListener",
+            vec![
+                Value::string("change"),
+                Value::function(move |_, args| {
+                    changes_for_listener.borrow_mut().push(args[0].clone());
+                    Value::Undefined
+                }),
+            ],
+        );
+
+        let future_ms = unix_ms_from_system_time(cookie_now()) + 60_000.0;
+        store.call_method(
+            "set",
+            vec![cookie_init("future", "yes", Value::Number(future_ms))],
+        );
+        crate::jsdom::drain_microtasks();
+        let found = await_cookie_get(&store, "future");
+        assert_eq!(found.get_property("name"), Value::string("future"));
+        assert_eq!(found.get_property("value"), Value::string("yes"));
+        assert_eq!(found.get_property("expires").to_number(), future_ms);
+        let all = await_cookie_get_all(&store);
+        assert_eq!(all.get_property("length"), Value::Number(1.0));
+        assert_eq!(
+            all.get_property("0").get_property("expires").to_number(),
+            future_ms
+        );
+
+        store.call_method(
+            "set",
+            vec![cookie_init(
+                "dated",
+                "yes",
+                w3cos_core::web::date_value(future_ms),
+            )],
+        );
+        crate::jsdom::drain_microtasks();
+        assert_eq!(
+            await_cookie_get(&store, "dated")
+                .get_property("expires")
+                .to_number(),
+            future_ms
+        );
+
+        store.call_method("set", vec![cookie_init("session", "live", Value::Null)]);
+        crate::jsdom::drain_microtasks();
+        let session = await_cookie_get(&store, "session");
+        assert_eq!(session.get_property("value"), Value::string("live"));
+        assert!(session.get_property("expires").is_null());
+        assert!(document_cookie().contains("session=live"));
+
+        let before_delete = changes.borrow().len();
+        store.call_method(
+            "set",
+            vec![cookie_init(
+                "future",
+                "no",
+                Value::Number(future_ms - 120_000.0),
+            )],
+        );
+        crate::jsdom::drain_microtasks();
+        assert!(await_cookie_get(&store, "future").is_null());
+        assert!(!document_cookie().contains("future="));
+        let last = changes.borrow()[before_delete].clone();
+        assert_eq!(
+            last.get_property("deleted").get_property("length"),
+            Value::Number(1.0)
+        );
+        assert_eq!(
+            last.get_property("changed").get_property("length"),
+            Value::Number(0.0)
+        );
+        assert_eq!(
+            last.get_property("deleted")
+                .get_property("0")
+                .get_property("name"),
+            Value::string("future")
+        );
+        reset();
+    }
+
+    #[test]
+    fn expired_cookies_are_hidden_after_the_test_clock_advances() {
+        crate::jsdom::reset_bridge();
+        reset();
+        set_active_url("https://maps.example.test/app/index.html");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        set_now_for_tests(Some(t0));
+        let store = cookie_store_value();
+
+        set_document_cookie("doc=live; Path=/; Max-Age=30");
+        let expires_ms = unix_ms_from_system_time(t0) + 30_000.0;
+        store.call_method(
+            "set",
+            vec![cookie_init("api", "live", Value::Number(expires_ms))],
+        );
+        crate::jsdom::drain_microtasks();
+        assert_eq!(document_cookie(), "doc=live; api=live");
+        assert_eq!(
+            await_cookie_get(&store, "doc").get_property("value"),
+            Value::string("live")
+        );
+        assert_eq!(
+            await_cookie_get(&store, "api")
+                .get_property("expires")
+                .to_number(),
+            expires_ms
+        );
+
+        set_now_for_tests(Some(t0 + Duration::from_secs(31)));
+        assert_eq!(document_cookie(), "");
+        assert!(await_cookie_get(&store, "doc").is_null());
+        assert!(await_cookie_get(&store, "api").is_null());
+        assert_eq!(
+            await_cookie_get_all(&store).get_property("length"),
+            Value::Number(0.0)
+        );
         reset();
     }
 }
